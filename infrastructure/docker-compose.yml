@@ -60,7 +60,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health/live"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -94,7 +94,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health/live"]
       interval: 10s
       timeout: 5s
       retries: 12
@@ -132,7 +132,7 @@ services:
     security_opt: ["no-new-privileges:true"]
     cap_drop: ["ALL"]
     healthcheck:
-      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      test: ["CMD", "curl", "-fsS", "http://localhost:8080/health/live"]
       interval: 10s
       timeout: 5s
       retries: 12

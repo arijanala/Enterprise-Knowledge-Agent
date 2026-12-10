@@ -97,7 +97,7 @@ COPY --from=build --chown=app:app /out/worker ./
 ENV Worker__MetricsUrl=http://+:8080
 USER app
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://localhost:8180/health/live >/dev/null || exit 1
+    CMD curl -fsS http://localhost:8080/health/live >/dev/null || exit 1
 ENTRYPOINT ["dotnet", "KnowledgeAgent.Worker.dll"]
 
 # ---------- UI image ----------
@@ -106,7 +106,7 @@ COPY --from=build --chown=app:app /out/ui ./
 ENV DataProtection__KeysPath=/home/app/.aspnet/DataProtection-Keys
 USER app
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://localhost:8180/health/live >/dev/null || exit 1
+    CMD curl -fsS http://localhost:8080/health/live >/dev/null || exit 1
 ENTRYPOINT ["dotnet", "KnowledgeAgent.Ui.dll"]
 
 # ---------- API image (includes the OpenCode CLI) ----------
@@ -115,5 +115,5 @@ COPY --from=build --chown=app:app /out/api ./
 ENV OpenCode__Executable=/usr/local/bin/opencode
 USER app
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-    CMD curl -fsS http://localhost:8180/health/live >/dev/null || exit 1
+    CMD curl -fsS http://localhost:8080/health/live >/dev/null || exit 1
 ENTRYPOINT ["dotnet", "KnowledgeAgent.Api.dll"]

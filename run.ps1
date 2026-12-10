@@ -211,7 +211,7 @@ function Start-ManagedProcess([string]$Name, [string]$DllPath, [string]$WorkingD
 $ApiPort = [int](Get-EnvFileSetting 'API_PORT' '6224')
 $WorkerPort = [int](Get-EnvFileSetting 'WORKER_PORT' '6225')
 $UiPort = [int](Get-EnvFileSetting 'UI_PORT' '3101')
-$KeycloakPort = [int](Get-EnvFileSetting 'KEYCLOAK_PORT' '8080')
+$KeycloakPort = [int](Get-EnvFileSetting 'KEYCLOAK_PORT' '8180')
 $ApiUrl = "http://localhost:$ApiPort"
 $WorkerUrl = "http://localhost:$WorkerPort"
 $UiUrl = "http://localhost:$UiPort"
