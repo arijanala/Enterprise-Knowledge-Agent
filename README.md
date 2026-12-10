@@ -219,6 +219,7 @@ The authorization, approval, persistence and guardrail code is real; the side ef
 - [Security model](docs/security.md)
 - [Evaluation](docs/evaluation.md)
 - [Operations](docs/operations.md)
+- [Next steps](docs/next-steps.md)
 
 ## Repository layout
 
