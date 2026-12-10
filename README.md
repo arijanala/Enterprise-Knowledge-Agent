@@ -110,8 +110,8 @@ Two different accounts are both named `admin`; they are not interchangeable:
 | Application sign-in through the UI, `http://localhost:3101` (`knowledge-agent` realm) | `admin` | `admin` |
 
 The console account is the bootstrap admin and is created as a *temporary* admin, so its first login
-asks for a new password. The application users are imported from the realm file and have no such
-step.
+asks for a new password. That change lives in the `keycloak-data` volume and therefore survives
+restarts; the application users are imported from the realm file and have no such step.
 
 Host mode:
 
@@ -129,6 +129,13 @@ answers nothing inside the application containers. A healthcheck aimed at the wr
 healthy API `unhealthy`, and because the worker and UI wait for `service_healthy` the stack aborts
 with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
 `docker compose -f infrastructure/docker-compose.yml --profile app ps`.
+
+State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Grafana and Keycloak.
+`\.\run.ps1 -Stop` stops the containers and keeps them, so runs, uploaded documents, the realm and any
+console password change are still there on the next `\.\run.ps1`. `\.\run.ps1 -Stop -RemoveVolumes`
+deletes every volume instead: that data is dropped, the schema is migrated again, the seed corpus is
+re-ingested and the realm is re-imported with the credentials above. It is the only way to get back
+to a clean install.
 
 ## API
 
