@@ -204,7 +204,11 @@ services:
       KC_HOSTNAME: "${KEYCLOAK_HOSTNAME:-http://localhost:8180}"
       KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
     ports: ["127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"]
-    volumes: ["./keycloak:/opt/keycloak/data/import:ro"]
+    volumes:
+      # start-dev keeps its embedded H2 database under /opt/keycloak/data. Without this volume
+      # every container recreation re-imports the realm and loses console password changes.
+      - "keycloak-data:/opt/keycloak/data"
+      - "./keycloak:/opt/keycloak/data/import:ro"
     healthcheck:
       # The Keycloak image has no curl/wget; check that the HTTP port is accepting connections.
       test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
@@ -252,6 +256,7 @@ services:
     depends_on: [prometheus]
 
 volumes:
+  keycloak-data: {}
   postgres-data: {}
   qdrant-data: {}
   embedding-cache: {}

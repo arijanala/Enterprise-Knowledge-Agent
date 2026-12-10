@@ -41,10 +41,12 @@ separate account with a separate password, and the two are easy to confuse.
 
 `KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` (from `KEYCLOAK_ADMIN` and
 `KEYCLOAK_ADMIN_PASSWORD`) create the console account as a *temporary* admin, so its first console
-login forces a password change. Keycloak has no named volume, so recreating the container resets that
-account to the environment values. Application users come from
-`infrastructure/keycloak/knowledge-agent-realm.json` and are re-imported whenever the realm is
-recreated.
+login forces a password change. Keycloak keeps its state in the `keycloak-data` volume, so the realm,
+the application users and any console password change survive container recreation and
+`.\run.ps1 -Stop`. Only `-RemoveVolumes` deletes that volume; it re-imports the realm and resets the
+console admin to the environment values, which is the intended way to get back to a clean state.
+Application users come from `infrastructure/keycloak/knowledge-agent-realm.json` and are imported
+whenever the realm does not already exist.
 
 A rejected console login means the wrong realm or the wrong password: the console URL must contain
 `/admin/master/console/`, and the application `admin`/`admin` does not work there. Keycloak records
