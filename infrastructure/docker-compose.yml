@@ -238,6 +238,9 @@ services:
     ports: ["127.0.0.1:9190:9090"]
     extra_hosts: ["host.docker.internal:host-gateway"]
     volumes:
+      # The image declares /prometheus as an anonymous volume, so without a named one the whole
+      # TSDB (metric history and alert for: timers) is discarded on every recreate.
+      - "prometheus-data:/prometheus"
       - "./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
       - "./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro"
 
@@ -257,6 +260,7 @@ services:
 
 volumes:
   keycloak-data: {}
+  prometheus-data: {}
   postgres-data: {}
   qdrant-data: {}
   embedding-cache: {}

@@ -130,7 +130,8 @@ healthy API `unhealthy`, and because the worker and UI wait for `service_healthy
 with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
 `docker compose -f infrastructure/docker-compose.yml --profile app ps`.
 
-State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Grafana and Keycloak.
+State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Grafana, Prometheus and
+Keycloak.
 `\.\run.ps1 -Stop` stops the containers and keeps them, so runs, uploaded documents, the realm and any
 console password change are still there on the next `\.\run.ps1`. `\.\run.ps1 -Stop -RemoveVolumes`
 deletes every volume instead: that data is dropped, the schema is migrated again, the seed corpus is
