@@ -1,0 +1,273 @@
+using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Domain;
+using Microsoft.EntityFrameworkCore;
+
+namespace KnowledgeAgent.Infrastructure;
+
+/// <summary>
+/// Durable trajectory store. Each step is written as it happens, so a run that stops for approval or
+/// dies with the host can still be inspected and resumed from its recorded position.
+/// </summary>
+public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStore
+{
+    public async Task SaveRunAsync(AgentRun run, CancellationToken ct)
+    {
+        var row = await db.AgentRuns.SingleOrDefaultAsync(x => x.Id == run.Id, ct);
+        if (row is null)
+        {
+            row = new AgentRunRow { Id = run.Id };
+            db.AgentRuns.Add(row);
+        }
+
+        row.TenantId = run.TenantId;
+        row.CreatedBy = run.CreatedBy;
+        row.Goal = run.Goal;
+        row.Status = run.Status;
+        row.StepsUsed = run.StepsUsed;
+        row.MaxSteps = run.MaxSteps;
+        row.CreatedAt = run.CreatedAt;
+        row.UpdatedAt = run.UpdatedAt;
+        row.CompletedAt = run.CompletedAt;
+        row.Answer = run.Answer;
+        row.FailureReason = run.FailureReason;
+        row.ScopeUserIds = run.ScopeUserIds;
+        row.ScopeGroups = run.ScopeGroups;
+        row.ScopeRoles = run.ScopeRoles;
+        row.ScopeIsAdministrator = run.ScopeIsAdministrator;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<AgentRun?> GetRunAsync(Guid id, string tenantId, CancellationToken ct)
+    {
+        var row = await db.AgentRuns.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == id && x.TenantId == tenantId, ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task AppendStepAsync(AgentStep step, CancellationToken ct)
+    {
+        db.AgentSteps.Add(new AgentStepRow
+        {
+            Id = step.Id,
+            RunId = step.RunId,
+            Sequence = step.Sequence,
+            Kind = step.Kind,
+            Summary = step.Summary,
+            ToolName = step.ToolName,
+            ToolArguments = step.ToolArguments,
+            ToolResult = step.ToolResult,
+            CreatedAt = step.CreatedAt
+        });
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct) =>
+        await db.AgentSteps.AsNoTracking()
+            .Where(x => x.RunId == runId)
+            .OrderBy(x => x.Sequence)
+            .Select(x => new AgentStep(x.Id, x.RunId, x.Sequence, x.Kind, x.Summary,
+                x.ToolName, x.ToolArguments, x.ToolResult, x.CreatedAt))
+            .ToListAsync(ct);
+
+    public async Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct)
+    {
+        var row = await db.AgentApprovals.SingleOrDefaultAsync(x => x.Id == request.Id, ct);
+        if (row is null)
+        {
+            row = new ApprovalRow { Id = request.Id };
+            db.AgentApprovals.Add(row);
+        }
+
+        row.RunId = request.RunId;
+        row.TenantId = request.TenantId;
+        row.ToolName = request.ToolName;
+        row.ArgumentsHash = request.ArgumentsHash;
+        row.Arguments = request.Arguments;
+        row.RequestedBy = request.RequestedBy;
+        row.Decision = request.Decision;
+        row.CreatedAt = request.CreatedAt;
+        row.DecidedBy = request.DecidedBy;
+        row.DecidedAt = request.DecidedAt;
+        row.Comment = request.Comment;
+        row.ExecutedAt = request.ExecutedAt;
+        row.PolicyFingerprint = request.PolicyFingerprint;
+        await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct)
+    {
+        var row = await db.AgentApprovals.AsNoTracking()
+            .Where(x => x.RunId == runId && x.ToolName == toolName && x.ArgumentsHash == argumentsHash)
+            .OrderByDescending(x => x.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct)
+    {
+        var row = await db.AgentApprovals.AsNoTracking()
+            .Where(x => x.RunId == runId)
+            .OrderByDescending(x => x.CreatedAt)
+            .FirstOrDefaultAsync(ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct)
+    {
+        var query = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
+        if (!string.IsNullOrWhiteSpace(createdBy)) query = query.Where(x => x.CreatedBy == createdBy);
+        var rows = await query.OrderByDescending(x => x.CreatedAt).Take(take).ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
+    public async Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
+    {
+        var rows = await db.AgentApprovals.AsNoTracking()
+            .Where(x => x.RunId == runId)
+            .OrderBy(x => x.CreatedAt)
+            .ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
+    public async Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct)
+    {
+        var rows = await db.AgentApprovals.AsNoTracking()
+            .Where(x => x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending)
+            .OrderBy(x => x.CreatedAt)
+            .Take(take)
+            .ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
+    public async Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct)
+    {
+        var row = await db.AgentApprovals.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == approvalId && x.TenantId == tenantId, ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task<IReadOnlyList<AgentRun>> FailStaleRunningAsync(
+        DateTimeOffset staleBefore, string failureReason, DateTimeOffset now, CancellationToken ct)
+    {
+        var candidates = await db.AgentRuns.AsNoTracking()
+            .Where(x => x.Status == AgentRunStatus.Running && (x.UpdatedAt ?? x.CreatedAt) < staleBefore)
+            .OrderBy(x => x.CreatedAt)
+            .Take(MaxRecoveryBatch)
+            .Select(x => x.Id)
+            .ToListAsync(ct);
+        if (candidates.Count == 0) return [];
+
+        var recoveredIds = new List<Guid>(candidates.Count);
+        foreach (var id in candidates)
+        {
+            // Conditional update: a replica that already recovered the run, or a run that just made
+            // progress, loses the race and is left alone.
+            var affected = await db.AgentRuns
+                .Where(x => x.Id == id && x.Status == AgentRunStatus.Running &&
+                            (x.UpdatedAt ?? x.CreatedAt) < staleBefore)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, AgentRunStatus.Failed)
+                    .SetProperty(x => x.FailureReason, failureReason)
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)now)
+                    .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+            if (affected == 0) continue;
+            recoveredIds.Add(id);
+            // The run is over; an approval for it must not stay actionable in the inbox.
+            await db.AgentApprovals.Where(a => a.RunId == id && a.Decision == ApprovalDecision.Pending)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(a => a.Decision, ApprovalDecision.Rejected)
+                    .SetProperty(a => a.DecidedBy, "system")
+                    .SetProperty(a => a.DecidedAt, (DateTimeOffset?)now)
+                    .SetProperty(a => a.Comment, "Run interrupted."), ct);
+        }
+
+        if (recoveredIds.Count == 0) return [];
+        var rows = await db.AgentRuns.AsNoTracking()
+            .Where(x => recoveredIds.Contains(x.Id))
+            .OrderBy(x => x.CreatedAt)
+            .ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
+    public async Task<bool> TouchRunningAsync(Guid id, string tenantId, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == AgentRunStatus.Running)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.UpdatedAt, (DateTimeOffset?)updatedAt), ct);
+        return affected > 0;
+    }
+
+    public async Task<AgentRun?> CancelAsync(
+        Guid id, string tenantId, string? createdBy, DateTimeOffset now, CancellationToken ct)
+    {
+        var query = db.AgentRuns.Where(x => x.Id == id && x.TenantId == tenantId &&
+            (x.Status == AgentRunStatus.Running || x.Status == AgentRunStatus.WaitingForApproval ||
+             x.Status == AgentRunStatus.Queued));
+        if (createdBy is not null) query = query.Where(x => x.CreatedBy == createdBy);
+
+        var affected = await query.ExecuteUpdateAsync(setters => setters
+            .SetProperty(x => x.Status, AgentRunStatus.Cancelled)
+            .SetProperty(x => x.FailureReason, "cancelled_by_user")
+            .SetProperty(x => x.CompletedAt, (DateTimeOffset?)now)
+            .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        if (affected == 0) return null;
+        await db.AgentApprovals.Where(a => a.RunId == id && a.Decision == ApprovalDecision.Pending)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(a => a.Decision, ApprovalDecision.Rejected)
+                .SetProperty(a => a.DecidedBy, "system")
+                .SetProperty(a => a.DecidedAt, (DateTimeOffset?)now)
+                .SetProperty(a => a.Comment, "Run cancelled."), ct);
+        return await GetRunAsync(id, tenantId, ct);
+    }
+
+    public async Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        // Claim with a conditional update: a second worker that selected the same row loses the
+        // race and simply polls again, so a run is never executed twice.
+        var candidate = await db.AgentRuns.AsNoTracking()
+            .Where(x => x.Status == AgentRunStatus.Queued)
+            .OrderBy(x => x.CreatedAt)
+            .Select(x => (Guid?)x.Id)
+            .FirstOrDefaultAsync(ct);
+        if (candidate is null) return null;
+
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == candidate.Value && x.Status == AgentRunStatus.Queued)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.Running)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        if (affected == 0) return null;
+
+        var row = await db.AgentRuns.AsNoTracking().SingleOrDefaultAsync(x => x.Id == candidate.Value, ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task<int> PurgeFinishedAsync(DateTimeOffset olderThan, CancellationToken ct) =>
+        await db.AgentRuns.Where(x => x.CompletedAt != null && x.CompletedAt < olderThan)
+            .ExecuteDeleteAsync(ct);
+
+    public async Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        var pending = await db.AgentApprovals.CountAsync(x => x.Decision == ApprovalDecision.Pending, ct);
+        var running = await db.AgentRuns.CountAsync(x => x.Status == AgentRunStatus.Running, ct);
+        if (running == 0) return new AgentBacklog(pending, 0, 0);
+
+        var oldest = await db.AgentRuns.Where(x => x.Status == AgentRunStatus.Running)
+            .Select(x => x.UpdatedAt ?? x.CreatedAt)
+            .OrderBy(x => x)
+            .FirstAsync(ct);
+        return new AgentBacklog(pending, running, Math.Max(0, (now - oldest).TotalSeconds));
+    }
+
+    private const int MaxRecoveryBatch = 500;
+
+    private static ApprovalRequest Map(ApprovalRow row) => new(
+        row.Id, row.RunId, row.TenantId, row.ToolName, row.ArgumentsHash, row.Arguments, row.RequestedBy,
+        row.Decision, row.CreatedAt, row.DecidedBy, row.DecidedAt, row.Comment, row.ExecutedAt,
+        row.PolicyFingerprint);
+
+    private static AgentRun Map(AgentRunRow row) => new(
+        row.Id, row.TenantId, row.CreatedBy, row.Goal, row.Status, row.StepsUsed, row.MaxSteps,
+        row.CreatedAt, row.UpdatedAt, row.CompletedAt, row.Answer, row.FailureReason,
+        row.ScopeUserIds, row.ScopeGroups, row.ScopeRoles, row.ScopeIsAdministrator);
+}

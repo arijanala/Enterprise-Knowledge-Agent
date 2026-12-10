@@ -1,0 +1,165 @@
+@page
+@model IndexModel
+@{
+    ViewData["Title"] = Model.IsSignedIn ? "Workspace" : "A governed agent for internal operations";
+}
+
+@if (!Model.IsSignedIn)
+{
+    <section class="hero">
+        <span class="eyebrow">Tool calling · planning · human approval</span>
+        <h1>An agent that plans,<br />calls tools, and asks before it acts.</h1>
+        <p class="hero-lead">
+            KnowledgeAgent runs a bounded plan against internal runbooks and service state. Every
+            passage it reads is filtered by tenant and ACL first, every tool call is recorded, and
+            anything that changes a system waits for a person to approve it.
+        </p>
+        <div class="hero-actions">
+            <a class="btn btn-primary btn-large" asp-page="/SignIn">Sign in with Keycloak</a>
+            <a class="btn btn-quiet btn-large" href="#demo-accounts">Try a demo account</a>
+        </div>
+    </section>
+
+    <section class="grid grid-3">
+        <article class="card">
+            <h2>Plan, then act</h2>
+            <p>The agent picks a tool per step, observes the result and stops when its budget is spent.</p>
+        </article>
+        <article class="card">
+            <h2>Read only what you may read</h2>
+            <p>Retrieval rechecks PostgreSQL grants before a passage ever reaches the model.</p>
+        </article>
+        <article class="card">
+            <h2>Approve what changes</h2>
+            <p>Side-effecting tools block until a second person approves or rejects the call.</p>
+        </article>
+    </section>
+
+    <section class="card" id="demo-accounts">
+        <div class="section-heading">
+            <div>
+                <h2>Demo accounts</h2>
+                <p class="muted">The local Keycloak realm ships with these development-only users.</p>
+            </div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>User</th>
+                        <th>Password</th>
+                        <th>Role</th>
+                        <th>Group</th>
+                        <th>Notes</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    <tr>
+                        <td><code>alice</code></td>
+                        <td><code>alice</code></td>
+                        <td>employee</td>
+                        <td>engineering</td>
+                        <td>Starts runs, reads engineering runbooks</td>
+                    </tr>
+                    <tr>
+                        <td><code>bob</code></td>
+                        <td><code>bob</code></td>
+                        <td>employee</td>
+                        <td>hr</td>
+                        <td>Cannot read engineering runbooks</td>
+                    </tr>
+                    <tr>
+                        <td><code>admin</code></td>
+                        <td><code>admin</code></td>
+                        <td>administrator</td>
+                        <td>—</td>
+                        <td>Approves privileged tool calls</td>
+                    </tr>
+                    <tr>
+                        <td><code>tenant-b-alice</code></td>
+                        <td><code>alice</code></td>
+                        <td>employee</td>
+                        <td>engineering</td>
+                        <td>Tenant B isolation check</td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+}
+else
+{
+    @if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+    {
+        <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+    }
+
+    <section class="page-heading">
+        <div>
+            <span class="eyebrow">Signed in</span>
+            <h1>Agent workspace</h1>
+            <p class="muted">
+                Tenant <strong>@User.FindFirst("tenant_id")?.Value</strong> ·
+                roles <strong>@(string.Join(", ", User.FindAll("roles").Select(claim => claim.Value)))</strong>
+            </p>
+        </div>
+        @if (Model.IsAdministrator)
+        {
+            <a class="btn btn-quiet" asp-page="/Approvals">Approval inbox</a>
+        }
+    </section>
+
+    <section class="card">
+        <h2>Start a run</h2>
+        <p class="muted">
+            Describe the outcome, not the steps. The agent chooses tools, and a privileged action
+            pauses until an administrator approves it.
+        </p>
+        <form method="post">
+            <textarea asp-for="Goal" rows="3" required minlength="5" maxlength="2000"
+                      placeholder="payments-api is returning 503s. What should I check, and open a ticket."></textarea>
+            <button class="btn btn-primary" type="submit">Run agent</button>
+        </form>
+    </section>
+
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>Recent runs</h2>
+                <p class="muted">@(Model.IsAdministrator ? "Every run in this tenant." : "Your runs in this tenant.")</p>
+            </div>
+        </div>
+        @if (Model.Runs.Count == 0)
+        {
+            <p class="muted">No runs yet. Start one above.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Started</th>
+                            <th>Goal</th>
+                            <th>Status</th>
+                            <th>Steps</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var run in Model.Runs)
+                        {
+                            <tr>
+                                <td>@run.CreatedAt.ToString("u")</td>
+                                <td>@run.Goal</td>
+                                <td>@run.Status</td>
+                                <td>@run.StepsUsed / @run.MaxSteps</td>
+                                <td><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+}

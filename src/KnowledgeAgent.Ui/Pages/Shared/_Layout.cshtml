@@ -1,0 +1,80 @@
+@using Microsoft.AspNetCore.Authentication
+@{
+    var signedIn = User.Identity?.IsAuthenticated == true;
+    var isAdmin = User.IsInRole("administrator");
+    var tenant = User.FindFirst("tenant_id")?.Value;
+    var displayName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "Signed in";
+}
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>@ViewData["Title"] · KnowledgeAgent</title>
+    <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
+</head>
+<body>
+    <header class="topbar">
+        <div class="topbar-inner">
+            <a class="brand" asp-page="/Index" aria-label="KnowledgeAgent home">
+                <span class="brand-mark" aria-hidden="true">K</span>
+                <span class="brand-text">KnowledgeAgent</span>
+            </a>
+
+            @if (signedIn)
+            {
+                <nav class="nav" aria-label="Main navigation">
+                    <a asp-page="/Index" class="nav-link">Workspace</a>
+                    @if (isAdmin)
+                    {
+                        <a asp-page="/Approvals" class="nav-link">Approvals</a>
+                        <a asp-page="/Documents" class="nav-link">Documents</a>
+                    }
+                </nav>
+            }
+
+            <div class="account">
+                @if (signedIn)
+                {
+                    <span class="account-name" title="@User.Identity?.Name">@displayName</span>
+                    @if (!string.IsNullOrWhiteSpace(tenant))
+                    {
+                        <span class="badge badge-tenant">@tenant</span>
+                    }
+                    @if (isAdmin)
+                    {
+                        <span class="badge badge-admin">admin</span>
+                    }
+                    <form method="post" asp-page="/SignOut" class="inline-form" data-signout>
+                        <button type="submit" class="btn btn-quiet btn-small" data-signout-button>Sign out</button>
+                    </form>
+                }
+                else
+                {
+                    <a class="btn btn-primary btn-small" asp-page="/SignIn">Sign in</a>
+                }
+            </div>
+        </div>
+    </header>
+
+    <main class="container">
+        @if (TempData["Message"] is string message)
+        {
+            <div class="alert alert-success" role="status">@message</div>
+        }
+        @if (TempData["Error"] is string error)
+        {
+            <div class="alert alert-error" role="alert">@error</div>
+        }
+        @RenderBody()
+    </main>
+
+    <footer class="footer">
+        <span>KnowledgeAgent · governed tool use with Keycloak, PostgreSQL and Qdrant</span>
+        <span>Every tool call is scoped to your tenant, ACL and approval.</span>
+    </footer>
+
+    <script src="~/js/site.js" asp-append-version="true"></script>
+    @await RenderSectionAsync("Scripts", required: false)
+</body>
+</html>

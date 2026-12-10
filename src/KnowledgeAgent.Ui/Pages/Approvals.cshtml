@@ -1,0 +1,66 @@
+@page
+@model ApprovalsModel
+@{
+    ViewData["Title"] = "Approval inbox";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Administrator</span>
+        <h1>Approval inbox</h1>
+        <p class="muted">
+            Privileged tool calls waiting for a decision in this tenant. The requester cannot approve
+            their own call.
+        </p>
+    </div>
+</section>
+
+@if (Model.Pending.Count == 0)
+{
+    <section class="card">
+        <p class="muted">Nothing is waiting for approval.</p>
+    </section>
+}
+else
+{
+    <section class="card">
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Requested</th>
+                        <th>Tool</th>
+                        <th>Arguments</th>
+                        <th>Requester</th>
+                        <th>Decision</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var approval in Model.Pending)
+                    {
+                        <tr>
+                            <td>@approval.CreatedAt.ToString("u")</td>
+                            <td><code>@approval.ToolName</code></td>
+                            <td><pre>@approval.Arguments</pre></td>
+                            <td>@approval.RequestedBy</td>
+                            <td>
+                                <form method="post" asp-page-handler="Decide"
+                                      asp-route-runId="@approval.RunId" asp-route-approvalId="@approval.Id">
+                                    <input type="text" name="comment" maxlength="1024" placeholder="Reason" />
+                                    <button class="btn btn-primary btn-small" type="submit" name="decision" value="approve">Approve</button>
+                                    <button class="btn btn-quiet btn-small" type="submit" name="decision" value="reject">Reject</button>
+                                </form>
+                                <a asp-page="/Run" asp-route-id="@approval.RunId">Open timeline →</a>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    </section>
+}

@@ -1,0 +1,777 @@
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+using KnowledgeAgent.Application.Prompts;
+using KnowledgeAgent.Domain;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace KnowledgeAgent.Application.Agent;
+
+public interface IAgentRunner
+{
+    Task<AgentRun> StartAsync(StartAgentRun command, string userId, AccessScope scope, CancellationToken ct);
+    Task<AgentRun> ResumeAsync(Guid runId, string userId, AccessScope scope, CancellationToken ct);
+}
+
+/// <summary>
+/// The bounded plan-act-observe loop. Each turn asks the model for exactly one action, applies the
+/// guardrails, records the step, and stops at a step or time budget. Nothing here trusts the model:
+/// tool names, arguments and approvals are validated against the registry and the store.
+/// </summary>
+public sealed class AgentRunner(
+    IAgentRunStore runs,
+    IToolRegistry tools,
+    IAgentModel model,
+    IOptions<AgentOptions> options,
+    TimeProvider clock,
+    ILogger<AgentRunner> logger,
+    IPromptRegistry? prompts = null) : IAgentRunner
+{
+    private IPromptRegistry Prompts => prompts ?? PromptRegistry.Default;
+
+    public const int MinGoalLength = 5;
+
+    public async Task<AgentRun> StartAsync(StartAgentRun command, string userId, AccessScope scope, CancellationToken ct)
+    {
+        var goal = (command.Goal ?? string.Empty).Trim();
+        var settings = options.Value;
+        if (goal.Length is < MinGoalLength || goal.Length > settings.MaxGoalChars)
+            throw new DocumentValidationException(
+                $"A goal must be between {MinGoalLength} and {settings.MaxGoalChars} characters.");
+
+        var now = clock.GetUtcNow();
+        var run = new AgentRun(Guid.NewGuid(), scope.TenantId, userId, goal, AgentRunStatus.Running,
+            StepsUsed: 0, MaxSteps: settings.MaxSteps, CreatedAt: now, UpdatedAt: now,
+            ScopeUserIds: scope.UserIds.ToArray(),
+            ScopeGroups: scope.Groups.ToArray(),
+            ScopeRoles: scope.Roles.ToArray(),
+            ScopeIsAdministrator: scope.IsAdministrator);
+        await runs.SaveRunAsync(run, ct);
+        AgentTelemetry.RunsStarted.Add(1);
+        logger.LogInformation("Agent run {RunId} started (tenant {TenantId}, max steps {MaxSteps})",
+            run.Id, scope.TenantId, run.MaxSteps);
+        return await ExecuteAsync(run, userId, scope, resumePendingCall: false, ct);
+    }
+
+    public async Task<AgentRun> ResumeAsync(Guid runId, string userId, AccessScope scope, CancellationToken ct)
+    {
+        var run = await runs.GetRunAsync(runId, scope.TenantId, ct)
+                  ?? throw new ResourceNotFoundException("The agent run was not found.");
+        if (run.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
+            return run;
+
+        logger.LogInformation("Agent run {RunId} resumed", run.Id);
+        // Persist the running state first: the conditional heartbeat only touches running rows.
+        var resumed = run with { Status = AgentRunStatus.Running, UpdatedAt = clock.GetUtcNow() };
+        await runs.SaveRunAsync(resumed, ct);
+        return await ExecuteAsync(resumed, userId, scope, resumePendingCall: true, ct);
+    }
+
+    private async Task<AgentRun> ExecuteAsync(
+        AgentRun run, string userId, AccessScope scope, bool resumePendingCall, CancellationToken ct)
+    {
+        using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.run");
+        activity?.SetTag("agent.run.id", run.Id);
+        activity?.SetTag("agent.prompt.version", Prompts.AgentSystem.Version);
+        var startedAt = clock.GetUtcNow();
+        var result = await ExecuteCoreAsync(run, userId, scope, resumePendingCall, ct);
+        activity?.SetTag("agent.run.outcome", result.Status.ToString());
+        activity?.SetTag("agent.run.steps", result.StepsUsed);
+        if (result.FailureReason is not null) activity?.SetTag("agent.run.failure_reason", result.FailureReason);
+        RecordExecution(result, startedAt);
+        return result;
+    }
+
+    private async Task<AgentRun> ExecuteCoreAsync(
+        AgentRun run, string userId, AccessScope scope, bool resumePendingCall, CancellationToken ct)
+    {
+        var settings = options.Value;
+        var steps = (await runs.ListStepsAsync(run.Id, ct)).OrderBy(step => step.Sequence).ToList();
+        var sequence = steps.Count == 0 ? 0 : steps[^1].Sequence;
+        var decisions = run.StepsUsed;
+        var delegations = 0;
+        // The budget bounds one driving call, not wall-clock time spent waiting for a queue slot or
+        // a human approval. Otherwise a run paused for ten minutes would fail the moment it resumed.
+        var deadline = clock.GetUtcNow().AddSeconds(settings.TimeoutSeconds);
+        string? lastError = null;
+
+        if (resumePendingCall)
+        {
+            var resumed = await ResumePendingCallAsync(run, userId, scope, steps, sequence, ct);
+            if (resumed.Waiting) return resumed.Run;
+            sequence = resumed.Sequence;
+            lastError = resumed.Error;
+        }
+
+        while (decisions < run.MaxSteps)
+        {
+            if (clock.GetUtcNow() > deadline)
+                return await FailAsync(run, "time_budget_exhausted", decisions, ct);
+
+            // Heartbeat before the slow part of the turn so a live run never looks abandoned to the
+            // recovery sweep. A failed heartbeat means the run was cancelled or recovered elsewhere.
+            var heartbeat = clock.GetUtcNow();
+            if (!await runs.TouchRunningAsync(run.Id, scope.TenantId, heartbeat, ct))
+                return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+            run = run with { UpdatedAt = heartbeat };
+
+            var request = new AgentModelRequest(
+                AgentPromptBuilder.BuildSystemPrompt(
+                    ToolCatalog(settings), SpecialistCatalog(settings), Prompts.AgentSystem.Text),
+                AgentPromptBuilder.BuildUserPrompt(run.Goal, steps, lastError));
+
+            AgentModelResponse response;
+            using var modelActivity = AgentTelemetry.ActivitySource.StartActivity("agent.model");
+            var modelStartedAt = clock.GetUtcNow();
+            try
+            {
+                response = await model.CompleteAsync(request, ct);
+                modelActivity?.SetTag("agent.model.name", response.Model);
+                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "error"));
+                // Never log the goal or observations; the goal can contain user data.
+                logger.LogWarning("Agent model call failed for run {RunId}: {ErrorType}", run.Id, ex.GetType().Name);
+                return await FailAsync(run, "model_unavailable", decisions, ct);
+            }
+            finally
+            {
+                AgentTelemetry.ModelDuration.Record((clock.GetUtcNow() - modelStartedAt).TotalSeconds);
+            }
+
+            // A cancel can arrive while the model is thinking; stop before acting on its answer.
+            if (await runs.GetRunAsync(run.Id, scope.TenantId, ct) is { Status: AgentRunStatus.Cancelled } cancelled)
+                return cancelled;
+
+            decisions++;
+            var decision = AgentDecisionParser.Parse(response.Text);
+            if (decision.Kind != AgentDecisionKind.Invalid && !string.IsNullOrWhiteSpace(decision.Thought))
+                await AppendAsync(run, ++sequence, AgentStepKind.Thought,
+                    Truncate(decision.Thought.Trim(), settings.MaxObservationChars), null, null, null, steps, ct);
+
+            if (decision.Kind == AgentDecisionKind.Invalid)
+            {
+                RecordGuardrail("invalid_json");
+                lastError = decision.Error;
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail,
+                    decision.Error ?? "Invalid model response.", null, null, null, steps, ct);
+                continue;
+            }
+
+            if (decision.Kind == AgentDecisionKind.Answer)
+            {
+                var answer = decision.Answer!.Trim();
+                await AppendAsync(run, ++sequence, AgentStepKind.Answer, answer, null, null, null, steps, ct);
+                var completed = run with
+                {
+                    Status = AgentRunStatus.Completed,
+                    Answer = answer,
+                    StepsUsed = decisions,
+                    UpdatedAt = clock.GetUtcNow(),
+                    CompletedAt = clock.GetUtcNow()
+                };
+                await runs.SaveRunAsync(completed, ct);
+                logger.LogInformation("Agent run {RunId} completed in {Steps} decisions", run.Id, decisions);
+                return completed;
+            }
+
+            if (decision.Kind == AgentDecisionKind.ParallelTools)
+            {
+                var calls = decision.Calls ?? [];
+                var problem = ValidateParallelCalls(calls, settings, out var batch);
+                if (problem is not null)
+                {
+                    RecordGuardrail("invalid_parallel_batch");
+                    lastError = problem;
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, problem, null, null, null, steps, ct);
+                    continue;
+                }
+
+                sequence = await ExecuteParallelAsync(run, userId, scope, batch, sequence, steps, ct);
+                run = run with { StepsUsed = decisions, UpdatedAt = clock.GetUtcNow() };
+                await runs.SaveRunAsync(run, ct);
+                continue;
+            }
+
+            if (decision.Kind == AgentDecisionKind.Delegate)
+            {
+                var specialist = SpecialistCatalog(settings)
+                    .FirstOrDefault(agent => string.Equals(agent.Name, decision.Agent, StringComparison.OrdinalIgnoreCase));
+                if (specialist is null)
+                {
+                    RecordGuardrail("unknown_specialist");
+                    lastError = $"Unknown specialist '{decision.Agent}'. Delegate only to a listed specialist.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        decision.Agent, null, null, steps, ct);
+                    continue;
+                }
+
+                if (delegations >= MaxDelegations)
+                {
+                    RecordGuardrail("delegation_budget_exhausted");
+                    lastError = "No further delegation is allowed; use the findings you already have.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        specialist.Name, null, null, steps, ct);
+                    continue;
+                }
+
+                delegations++;
+                AgentTelemetry.Delegations.Add(1, new KeyValuePair<string, object?>("agent", specialist.Name));
+                var delegation = await RunSubAgentAsync(run, userId, scope, specialist, decision.Task!,
+                    decisions, sequence, steps, ct);
+                sequence = delegation.Sequence;
+                decisions += delegation.Decisions;
+                lastError = delegation.Error;
+                await AppendAsync(run, ++sequence, AgentStepKind.SubAgent,
+                    Truncate($"{specialist.Name}: {delegation.Answer}", settings.MaxObservationChars),
+                    specialist.Name, decision.Task, delegation.Answer, steps, ct);
+                run = run with { StepsUsed = Math.Min(decisions, run.MaxSteps), UpdatedAt = clock.GetUtcNow() };
+                await runs.SaveRunAsync(run, ct);
+                continue;
+            }
+
+            var tool = tools.Find(decision.Tool!);
+            if (tool is null)
+            {
+                RecordGuardrail("unknown_tool");
+                lastError = $"Unknown tool '{decision.Tool}'. Use one of the listed tools.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError, decision.Tool, null, null, steps, ct);
+                continue;
+            }
+
+            if (!IsAllowed(settings, tool.Descriptor.Name))
+            {
+                RecordGuardrail("tool_disabled");
+                lastError = $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                    tool.Descriptor.Name, null, null, steps, ct);
+                continue;
+            }
+
+            var arguments = decision.Arguments ?? new Dictionary<string, string>();
+            var missing = tool.Descriptor.Parameters
+                .Where(parameter => parameter.Required &&
+                                    (!arguments.TryGetValue(parameter.Name, out var value) || string.IsNullOrWhiteSpace(value)))
+                .Select(parameter => parameter.Name)
+                .ToArray();
+            if (missing.Length > 0)
+            {
+                RecordGuardrail("missing_arguments");
+                lastError = $"Missing required argument(s): {string.Join(", ", missing)}.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                    tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                continue;
+            }
+
+            ApprovalRequest? approval = null;
+            if (tool.Descriptor.RequiresApproval)
+            {
+                var hash = HashArguments(arguments);
+                approval = await runs.FindApprovalAsync(run.Id, tool.Descriptor.Name, hash, ct);
+
+                if (approval is null)
+                {
+                    var pending = new ApprovalRequest(Guid.NewGuid(), run.Id, scope.TenantId,
+                        tool.Descriptor.Name, hash, Serialize(arguments), userId,
+                        ApprovalDecision.Pending, clock.GetUtcNow(),
+                        PolicyFingerprint: ToolPolicy.Fingerprint(tool.Descriptor, settings));
+                    await runs.SaveApprovalAsync(pending, ct);
+                    AgentTelemetry.ApprovalsRequested.Add(1,
+                        new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
+                    await AppendAsync(run, ++sequence, AgentStepKind.Approval,
+                        $"Approval requested for '{tool.Descriptor.Name}'.", tool.Descriptor.Name,
+                        Serialize(arguments), null, steps, ct);
+
+                    var waiting = run with
+                    {
+                        Status = AgentRunStatus.WaitingForApproval,
+                        StepsUsed = decisions,
+                        UpdatedAt = clock.GetUtcNow()
+                    };
+                    await runs.SaveRunAsync(waiting, ct);
+                    logger.LogInformation("Agent run {RunId} waiting for approval of {Tool}", run.Id, tool.Descriptor.Name);
+                    return waiting;
+                }
+
+                if (approval.Decision == ApprovalDecision.Pending)
+                {
+                    await runs.SaveRunAsync(run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = decisions }, ct);
+                    return run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = decisions };
+                }
+
+                if (approval.Decision == ApprovalDecision.Rejected)
+                {
+                    RecordGuardrail("approval_rejected");
+                    lastError = $"Tool '{tool.Descriptor.Name}' was rejected. Do not retry it; explain the blocker instead.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    continue;
+                }
+
+                if (approval.ExecutedAt is not null)
+                {
+                    RecordGuardrail("already_executed");
+                    lastError = $"Tool '{tool.Descriptor.Name}' was already executed for this request. Do not repeat it.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, null, null, steps, ct);
+                    continue;
+                }
+            }
+
+            sequence = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
+            run = run with { StepsUsed = decisions, UpdatedAt = clock.GetUtcNow() };
+            await runs.SaveRunAsync(run, ct);
+        }
+
+        return await FailAsync(run, "step_budget_exhausted", decisions, ct);
+    }
+
+    /// <summary>
+    /// Applies the decision that paused the run: an approved call runs once, a rejected one becomes a
+    /// guardrail, and a still-pending one leaves the run waiting. This is why the stored arguments,
+    /// not the model, decide what executes after an approval.
+    /// </summary>
+    private async Task<(bool Waiting, AgentRun Run, int Sequence, string? Error)> ResumePendingCallAsync(
+        AgentRun run, string userId, AccessScope scope, List<AgentStep> steps, int sequence, CancellationToken ct)
+    {
+        var settings = options.Value;
+        var approval = await runs.GetLatestApprovalAsync(run.Id, ct);
+        if (approval is null)
+            return (false, run, sequence, null);
+
+        if (approval.Decision == ApprovalDecision.Pending)
+            return (true, run with { Status = AgentRunStatus.WaitingForApproval }, sequence, null);
+
+        if (approval.Decision == ApprovalDecision.Rejected)
+        {
+            RecordGuardrail("approval_rejected");
+            var error = $"Tool '{approval.ToolName}' was rejected. Do not retry it; explain the blocker instead.";
+            await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error, approval.ToolName, null, null, steps, ct);
+            return (false, run, sequence, error);
+        }
+
+        if (approval.ExecutedAt is not null)
+        {
+            RecordGuardrail("already_executed");
+            return (false, run, sequence, $"Tool '{approval.ToolName}' was already executed. Do not repeat it.");
+        }
+
+        var tool = tools.Find(approval.ToolName);
+        if (tool is null)
+        {
+            RecordGuardrail("unknown_tool");
+            var error = $"Unknown tool '{approval.ToolName}'.";
+            await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error, approval.ToolName, null, null, steps, ct);
+            return (false, run, sequence, error);
+        }
+
+        if (!ToolPolicy.IsAllowed(settings, tool.Descriptor.Name))
+        {
+            RecordGuardrail("tool_disabled");
+            var error = $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+            await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error,
+                tool.Descriptor.Name, null, null, steps, ct);
+            return (false, run, sequence, error);
+        }
+
+        // Re-authorize the decision against the tool's policy as it exists now. A decision made
+        // before a deployment cannot execute under different privileges; it goes back to pending.
+        if (tool.Descriptor.RequiresApproval)
+        {
+            var fingerprint = ToolPolicy.Fingerprint(tool.Descriptor, settings);
+            if (approval.PolicyFingerprint is not null && approval.PolicyFingerprint != fingerprint)
+            {
+                RecordGuardrail("approval_stale");
+                await runs.SaveApprovalAsync(approval with
+                {
+                    Decision = ApprovalDecision.Pending,
+                    DecidedBy = null,
+                    DecidedAt = null,
+                    Comment = null,
+                    PolicyFingerprint = fingerprint
+                }, ct);
+                const string message = "The tool's approval policy changed; a person must approve it again.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Approval, message,
+                    approval.ToolName, null, null, steps, ct);
+                var waiting = run with
+                {
+                    Status = AgentRunStatus.WaitingForApproval,
+                    UpdatedAt = clock.GetUtcNow()
+                };
+                await runs.SaveRunAsync(waiting, ct);
+                logger.LogWarning("Approval for {Tool} on run {RunId} became stale", approval.ToolName, run.Id);
+                return (true, waiting, sequence, null);
+            }
+            if (approval.PolicyFingerprint is null)
+                approval = approval with { PolicyFingerprint = fingerprint };
+        }
+
+        var arguments = DeserializeArguments(approval.Arguments);
+        sequence = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
+        return (false, run, sequence, null);
+    }
+
+    private async Task<int> ExecuteToolAsync(
+        AgentRun run, IAgentTool tool, IReadOnlyDictionary<string, string> arguments, ApprovalRequest? approval,
+        string userId, AccessScope scope, int sequence, List<AgentStep> steps, CancellationToken ct)
+    {
+        using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.tool");
+        activity?.SetTag("agent.tool.name", tool.Descriptor.Name);
+        await AppendAsync(run, ++sequence, AgentStepKind.ToolCall, $"Calling {tool.Descriptor.Name}.",
+            tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+
+        ToolResult result;
+        var toolStartedAt = clock.GetUtcNow();
+        try
+        {
+            result = await tool.InvokeAsync(arguments,
+                new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+        }
+        catch (OperationCanceledException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Tool {Tool} failed for run {RunId}: {ErrorType}",
+                tool.Descriptor.Name, run.Id, ex.GetType().Name);
+            result = ToolResult.Fail($"The tool '{tool.Descriptor.Name}' failed. Try another approach.");
+        }
+
+        var outcome = result.Succeeded ? "succeeded" : "failed";
+        activity?.SetTag("agent.tool.outcome", outcome);
+        AgentTelemetry.ToolCalls.Add(1, new TagList
+        {
+            { "tool", tool.Descriptor.Name },
+            { "outcome", outcome }
+        });
+        AgentTelemetry.ToolDuration.Record((clock.GetUtcNow() - toolStartedAt).TotalSeconds,
+            new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
+
+        var observation = Truncate(result.Observation, options.Value.MaxObservationChars);
+        await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
+            tool.Descriptor.Name, null, observation, steps, ct);
+
+        // Mark the approved invocation consumed so a repeated model request cannot run it twice.
+        if (approval is not null)
+            await runs.SaveApprovalAsync(approval with { ExecutedAt = clock.GetUtcNow() }, ct);
+
+        return sequence;
+    }
+
+    private const int MaxDelegations = 2;
+    private const int SubAgentMaxSteps = 3;
+
+    /// <summary>Specialists whose tools survive this environment's allow-list.</summary>
+    private static IReadOnlyList<SubAgentDescriptor> SpecialistCatalog(AgentOptions settings) =>
+        SubAgentCatalog.Defaults
+            .Where(agent => agent.Tools.Any(name => ToolPolicy.IsAllowed(settings, name)))
+            .ToArray();
+
+    /// <summary>
+    /// A parallel batch is all-or-nothing: one unknown, disabled, privileged or malformed call rejects
+    /// the batch before anything runs, so a batch can never smuggle an approval past the gate.
+    /// </summary>
+    private string? ValidateParallelCalls(
+        IReadOnlyList<AgentToolCall> calls,
+        AgentOptions settings,
+        out IReadOnlyList<(IAgentTool Tool, IReadOnlyDictionary<string, string> Arguments)> batch)
+    {
+        batch = [];
+        if (calls.Count is 0 or > AgentDecisionParser.MaxParallelCalls)
+            return $"A parallel batch needs between 1 and {AgentDecisionParser.MaxParallelCalls} calls.";
+
+        var validated = new List<(IAgentTool, IReadOnlyDictionary<string, string>)>(calls.Count);
+        foreach (var call in calls)
+        {
+            var tool = tools.Find(call.Tool);
+            if (tool is null) return $"Unknown tool '{call.Tool}' in the batch.";
+            if (!IsAllowed(settings, tool.Descriptor.Name))
+                return $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+            if (tool.Descriptor.RequiresApproval)
+                return $"Tool '{tool.Descriptor.Name}' requires approval and cannot run in a parallel batch.";
+
+            var missing = tool.Descriptor.Parameters
+                .Where(parameter => parameter.Required &&
+                                    (!call.Arguments.TryGetValue(parameter.Name, out var value) || string.IsNullOrWhiteSpace(value)))
+                .Select(parameter => parameter.Name)
+                .ToArray();
+            if (missing.Length > 0)
+                return $"Missing required argument(s) for '{tool.Descriptor.Name}': {string.Join(", ", missing)}.";
+
+            validated.Add((tool, call.Arguments));
+        }
+
+        batch = validated;
+        return null;
+    }
+
+    /// <summary>
+    /// Runs read-only calls concurrently but records them in request order, so the trajectory stays
+    /// deterministic and the dense sequence never races.
+    /// </summary>
+    private async Task<int> ExecuteParallelAsync(
+        AgentRun run, string userId, AccessScope scope,
+        IReadOnlyList<(IAgentTool Tool, IReadOnlyDictionary<string, string> Arguments)> batch,
+        int sequence, List<AgentStep> steps, CancellationToken ct)
+    {
+        var outcomes = await Task.WhenAll(batch.Select(async item =>
+        {
+            using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.tool");
+            activity?.SetTag("agent.tool.name", item.Tool.Descriptor.Name);
+            var startedAt = clock.GetUtcNow();
+            ToolResult result;
+            try
+            {
+                result = await item.Tool.InvokeAsync(item.Arguments,
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Parallel tool {Tool} failed for run {RunId}: {ErrorType}",
+                    item.Tool.Descriptor.Name, run.Id, ex.GetType().Name);
+                result = ToolResult.Fail($"The tool '{item.Tool.Descriptor.Name}' failed. Try another approach.");
+            }
+
+            var outcome = result.Succeeded ? "succeeded" : "failed";
+            activity?.SetTag("agent.tool.outcome", outcome);
+            AgentTelemetry.ToolCalls.Add(1, new TagList
+            {
+                { "tool", item.Tool.Descriptor.Name },
+                { "outcome", outcome }
+            });
+            AgentTelemetry.ToolDuration.Record((clock.GetUtcNow() - startedAt).TotalSeconds,
+                new KeyValuePair<string, object?>("tool", item.Tool.Descriptor.Name));
+            return (item.Tool, item.Arguments, Observation: Truncate(result.Observation, options.Value.MaxObservationChars));
+        }));
+
+        foreach (var outcome in outcomes)
+        {
+            await AppendAsync(run, ++sequence, AgentStepKind.ToolCall,
+                $"Calling {outcome.Tool.Descriptor.Name} in a parallel batch.",
+                outcome.Tool.Descriptor.Name, Serialize(outcome.Arguments), null, steps, ct);
+            await AppendAsync(run, ++sequence, AgentStepKind.Observation, outcome.Observation,
+                outcome.Tool.Descriptor.Name, null, outcome.Observation, steps, ct);
+        }
+        return sequence;
+    }
+
+    /// <summary>
+    /// A bounded nested loop with only the specialist's read-only tools. It cannot approve, cannot
+    /// delegate again and cannot call anything outside its own catalog, so the parent stays the only
+    /// place privilege is decided.
+    /// </summary>
+    private async Task<(int Sequence, int Decisions, string Answer, string? Error)> RunSubAgentAsync(
+        AgentRun run, string userId, AccessScope scope, SubAgentDescriptor specialist, string task,
+        int decisions, int sequence, List<AgentStep> steps, CancellationToken ct)
+    {
+        var settings = options.Value;
+        var available = specialist.Tools
+            .Select(name => tools.Find(name))
+            .Where(tool => tool is not null)
+            .Cast<IAgentTool>()
+            .Where(tool => !tool.Descriptor.RequiresApproval && IsAllowed(settings, tool.Descriptor.Name))
+            .ToArray();
+
+        if (available.Length == 0)
+            return (sequence, 0, "No read-only tool is available to this specialist.", "specialist_unavailable");
+
+        var system = AgentPromptBuilder.BuildSubAgentSystemPrompt(
+            specialist, available.Select(tool => tool.Descriptor).ToArray(), Prompts.SubAgent.Text);
+        var transcript = new List<string>();
+        var used = 0;
+
+        while (used < SubAgentMaxSteps)
+        {
+            if (decisions + used >= run.MaxSteps)
+                return (sequence, used, "The specialist ran out of budget before answering.", "step_budget_exhausted");
+
+            AgentModelResponse response;
+            try
+            {
+                response = await model.CompleteAsync(new AgentModelRequest(
+                    system, AgentPromptBuilder.BuildSubAgentUserPrompt(task, transcript)), ct);
+                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "error"));
+                logger.LogWarning("Specialist {Agent} model call failed for run {RunId}: {ErrorType}",
+                    specialist.Name, run.Id, ex.GetType().Name);
+                return (sequence, used, "The specialist's model call failed.", "model_unavailable");
+            }
+            used++;
+
+            var decision = AgentDecisionParser.Parse(response.Text);
+            if (decision.Kind == AgentDecisionKind.Answer)
+                return (sequence, used, Truncate(decision.Answer!.Trim(), settings.MaxObservationChars), null);
+
+            if (decision.Kind != AgentDecisionKind.Tool)
+            {
+                const string rejected = "Specialists may only make a single read-only tool call or answer.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail,
+                    $"{specialist.Name} rejected an action: {rejected}", specialist.Name, null, null, steps, ct);
+                transcript.Add($"rejected: {rejected}");
+                continue;
+            }
+
+            var tool = available.FirstOrDefault(candidate =>
+                string.Equals(candidate.Descriptor.Name, decision.Tool, StringComparison.OrdinalIgnoreCase));
+            if (tool is null)
+            {
+                var error = $"Tool '{decision.Tool}' is not available to {specialist.Name}.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error,
+                    decision.Tool, null, null, steps, ct);
+                transcript.Add($"rejected: {error}");
+                continue;
+            }
+
+            var arguments = decision.Arguments ?? new Dictionary<string, string>();
+            var missing = tool.Descriptor.Parameters
+                .Where(parameter => parameter.Required &&
+                                    (!arguments.TryGetValue(parameter.Name, out var value) || string.IsNullOrWhiteSpace(value)))
+                .Select(parameter => parameter.Name)
+                .ToArray();
+            if (missing.Length > 0)
+            {
+                var error = $"Missing required argument(s): {string.Join(", ", missing)}.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error,
+                    tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                transcript.Add($"rejected: {error}");
+                continue;
+            }
+
+            await AppendAsync(run, ++sequence, AgentStepKind.ToolCall,
+                $"Calling {tool.Descriptor.Name} for {specialist.Name}.",
+                tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+
+            ToolResult result;
+            try
+            {
+                result = await tool.InvokeAsync(arguments,
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+            }
+            catch (OperationCanceledException)
+            {
+                throw;
+            }
+            catch (Exception ex)
+            {
+                logger.LogWarning("Specialist tool {Tool} failed for run {RunId}: {ErrorType}",
+                    tool.Descriptor.Name, run.Id, ex.GetType().Name);
+                result = ToolResult.Fail($"The tool '{tool.Descriptor.Name}' failed. Try another approach.");
+            }
+
+            AgentTelemetry.ToolCalls.Add(1, new TagList
+            {
+                { "tool", tool.Descriptor.Name },
+                { "outcome", result.Succeeded ? "succeeded" : "failed" }
+            });
+            var observation = Truncate(result.Observation, settings.MaxObservationChars);
+            await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
+                tool.Descriptor.Name, null, observation, steps, ct);
+            transcript.Add($"{tool.Descriptor.Name} -> {Truncate(observation, 600)}");
+        }
+
+        return (sequence, used, "The specialist reached its step budget without an answer.",
+            "specialist_budget_exhausted");
+    }
+
+    private IReadOnlyList<ToolDescriptor> ToolCatalog(AgentOptions settings) =>
+        IsAllowListEmpty(settings)
+            ? tools.List()
+            : tools.List().Where(descriptor => IsAllowed(settings, descriptor.Name)).ToArray();
+
+    private static bool IsAllowListEmpty(AgentOptions settings) => settings.AllowedTools.Length == 0;
+
+    private static bool IsAllowed(AgentOptions settings, string name) =>
+        ToolPolicy.IsAllowed(settings, name);
+
+    /// <summary>
+    /// Emits one observation per driving call (start or resume). Outcome and failure reason are the
+    /// only labels; the run id, tenant and goal never reach a metric.
+    /// </summary>
+    private void RecordExecution(AgentRun run, DateTimeOffset startedAt)
+    {
+        var outcome = run.Status switch
+        {
+            AgentRunStatus.Completed => "completed",
+            AgentRunStatus.WaitingForApproval => "waiting_for_approval",
+            AgentRunStatus.Failed => "failed",
+            AgentRunStatus.Cancelled => "cancelled",
+            _ => "running"
+        };
+        var tags = new TagList
+        {
+            { "outcome", outcome },
+            { "reason", run.FailureReason ?? "none" }
+        };
+        AgentTelemetry.RunsFinished.Add(1, tags);
+        AgentTelemetry.ExecutionDuration.Record((clock.GetUtcNow() - startedAt).TotalSeconds, tags);
+        AgentTelemetry.RunSteps.Record(run.StepsUsed, tags);
+    }
+
+    private static void RecordGuardrail(string reason) =>
+        AgentTelemetry.Guardrails.Add(1, new KeyValuePair<string, object?>("reason", reason));
+
+    private async Task<AgentRun> FailAsync(AgentRun run, string reason, int decisions, CancellationToken ct)
+    {
+        var failed = run with
+        {
+            Status = AgentRunStatus.Failed,
+            FailureReason = reason,
+            StepsUsed = decisions,
+            UpdatedAt = clock.GetUtcNow(),
+            CompletedAt = clock.GetUtcNow()
+        };
+        await runs.SaveRunAsync(failed, ct);
+        logger.LogInformation("Agent run {RunId} stopped: {Reason}", run.Id, reason);
+        return failed;
+    }
+
+    private async Task AppendAsync(
+        AgentRun run, int sequence, AgentStepKind kind, string summary,
+        string? toolName, string? arguments, string? result, List<AgentStep> steps, CancellationToken ct)
+    {
+        var step = new AgentStep(Guid.NewGuid(), run.Id, sequence, kind, summary,
+            toolName, arguments, result, clock.GetUtcNow());
+        await runs.AppendStepAsync(step, ct);
+        steps.Add(step);
+    }
+
+    internal static string HashArguments(IReadOnlyDictionary<string, string> arguments)
+    {
+        var canonical = string.Join("\n", arguments
+            .OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .Select(pair => $"{pair.Key.ToLowerInvariant()}={pair.Value}"));
+        return Convert.ToHexString(SHA256.HashData(Encoding.UTF8.GetBytes(canonical))).ToLowerInvariant();
+    }
+
+    private static string Serialize(IReadOnlyDictionary<string, string> arguments) =>
+        JsonSerializer.Serialize(arguments.OrderBy(pair => pair.Key, StringComparer.OrdinalIgnoreCase)
+            .ToDictionary(pair => pair.Key, pair => pair.Value));
+
+    private static IReadOnlyDictionary<string, string> DeserializeArguments(string json)
+    {
+        try
+        {
+            return JsonSerializer.Deserialize<Dictionary<string, string>>(json)
+                   ?? new Dictionary<string, string>();
+        }
+        catch (JsonException)
+        {
+            return new Dictionary<string, string>();
+        }
+    }
+
+    private static string Truncate(string value, int maxChars) =>
+        value.Length <= maxChars ? value : string.Concat(value.AsSpan(0, maxChars), "…");
+}

@@ -1,0 +1,159 @@
+using System.Net;
+using System.Net.Http.Headers;
+using System.Net.Http.Json;
+using System.Text.Json;
+using KnowledgeAgent.Ui.Models;
+
+namespace KnowledgeAgent.Ui.Services;
+
+public sealed class ApiException(int statusCode, string message) : Exception(message)
+{
+    public int StatusCode { get; } = statusCode;
+}
+
+/// <summary>
+/// Typed client for the agent API, called server-side with the user's bearer token so tokens never
+/// reach the browser. The timeout is generous because a run may hold a model call for a minute.
+/// </summary>
+public sealed class ApiClient(HttpClient http, TokenService tokens)
+{
+    private static readonly JsonSerializerOptions JsonOptions = new(JsonSerializerDefaults.Web);
+
+    public Task<AgentRunDto> StartRunAsync(string goal, CancellationToken cancellationToken = default) =>
+        SendAsync<AgentRunDto>(HttpMethod.Post, "api/agent/runs",
+            JsonContent.Create(new { goal }, options: JsonOptions), cancellationToken);
+
+    public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(CancellationToken cancellationToken = default) =>
+        await SendListAsync<AgentRunDto>("api/agent/runs?take=20", cancellationToken);
+
+    public async Task<AgentRunDetailDto?> GetRunAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Get, $"api/agent/runs/{id}", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<AgentRunDetailDto>(JsonOptions, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<ApprovalDto>> ListPendingApprovalsAsync(CancellationToken cancellationToken = default) =>
+        await SendListAsync<ApprovalDto>("api/agent/approvals", cancellationToken);
+
+    public Task<AgentRunDto> DecideAsync(
+        Guid runId, Guid approvalId, string decision, string? comment, CancellationToken cancellationToken = default) =>
+        SendAsync<AgentRunDto>(HttpMethod.Post, $"api/agent/runs/{runId}/approvals/{approvalId}",
+            JsonContent.Create(new { decision, comment }, options: JsonOptions), cancellationToken);
+
+    public Task<AgentRunDto> CancelRunAsync(Guid runId, CancellationToken cancellationToken = default) =>
+        SendAsync<AgentRunDto>(HttpMethod.Post, $"api/agent/runs/{runId}/cancel", content: null, cancellationToken);
+
+    /// <summary>
+    /// Opens the run's event stream. The caller owns and disposes the response; headers are read
+    /// before the body, so the client timeout does not cut a long run short.
+    /// </summary>
+    public async Task<HttpResponseMessage> OpenRunEventsAsync(
+        Guid runId, int after, CancellationToken cancellationToken = default)
+    {
+        var request = new HttpRequestMessage(HttpMethod.Get, $"api/agent/runs/{runId}/events?after={after}");
+        request.Headers.Authorization = new AuthenticationHeaderValue(
+            "Bearer", await tokens.GetAccessTokenAsync(cancellationToken));
+        return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+    }
+
+    // ------------------------------------------------------------ documents (administrator)
+
+    public async Task<AdminDocumentPageDto> ListDocumentsAsync(
+        string? query = null, CancellationToken cancellationToken = default)
+    {
+        var path = string.IsNullOrWhiteSpace(query)
+            ? "api/admin/documents"
+            : $"api/admin/documents?query={Uri.EscapeDataString(query)}";
+        return await SendAsync<AdminDocumentPageDto>(HttpMethod.Get, path, null, cancellationToken);
+    }
+
+    public async Task UploadDocumentAsync(
+        Stream content, string fileName, string? contentType, string? department,
+        CancellationToken cancellationToken = default)
+    {
+        using var form = new MultipartFormDataContent();
+        var file = new StreamContent(content);
+        file.Headers.ContentType = new MediaTypeHeaderValue(
+            string.IsNullOrWhiteSpace(contentType) ? "application/octet-stream" : contentType);
+        form.Add(file, "file", fileName);
+        if (!string.IsNullOrWhiteSpace(department)) form.Add(new StringContent(department), "department");
+
+        using var response = await SendCoreAsync(HttpMethod.Post, "api/admin/documents", form, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task DeleteDocumentAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Delete, $"api/admin/documents/{id}", null, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    public async Task ReplaceGrantsAsync(
+        Guid id, IReadOnlyList<DocumentGrantDto> grants, CancellationToken cancellationToken = default)
+    {
+        var payload = new { grants = grants.Select(grant => new { grant.PrincipalType, grant.PrincipalId }) };
+        using var response = await SendCoreAsync(HttpMethod.Put, $"api/admin/documents/{id}/grants",
+            JsonContent.Create(payload, options: JsonOptions), cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    private async Task<T> SendAsync<T>(
+        HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken)
+    {
+        using var response = await SendCoreAsync(method, path, content, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<T>(JsonOptions, cancellationToken)
+            ?? throw new ApiException(502, "The API returned an empty response.");
+    }
+
+    private async Task<IReadOnlyList<T>> SendListAsync<T>(string path, CancellationToken cancellationToken)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Get, path, null, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<List<T>>(JsonOptions, cancellationToken) ?? [];
+    }
+
+    private async Task<HttpResponseMessage> SendCoreAsync(
+        HttpMethod method, string path, HttpContent? content, CancellationToken cancellationToken)
+    {
+        using var request = new HttpRequestMessage(method, path) { Content = content };
+        request.Headers.Authorization = new AuthenticationHeaderValue(
+            "Bearer", await tokens.GetAccessTokenAsync(cancellationToken));
+        return await http.SendAsync(request, HttpCompletionOption.ResponseContentRead, cancellationToken);
+    }
+
+    private static async Task EnsureSuccessAsync(HttpResponseMessage response, CancellationToken cancellationToken)
+    {
+        if (response.IsSuccessStatusCode) return;
+
+        var statusCode = (int)response.StatusCode;
+        var message = string.IsNullOrWhiteSpace(response.ReasonPhrase)
+            ? "The agent API rejected the request."
+            : response.ReasonPhrase!;
+
+        try
+        {
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(cancellationToken));
+            var root = document.RootElement;
+            if (root.TryGetProperty("detail", out var detail) && detail.ValueKind == JsonValueKind.String)
+                message = detail.GetString()!;
+            else if (root.TryGetProperty("errors", out var errors) && errors.ValueKind == JsonValueKind.Object)
+            {
+                var first = errors.EnumerateObject().FirstOrDefault();
+                if (first.Value.ValueKind == JsonValueKind.Array && first.Value.GetArrayLength() > 0)
+                    message = first.Value[0].GetString() ?? message;
+            }
+            else if (root.TryGetProperty("title", out var title) && title.ValueKind == JsonValueKind.String)
+                message = title.GetString()!;
+        }
+        catch (JsonException)
+        {
+            // Keep the HTTP reason phrase when the body is not JSON.
+        }
+
+        response.Dispose();
+        throw new ApiException(statusCode, message);
+    }
+}

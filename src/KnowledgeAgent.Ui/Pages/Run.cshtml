@@ -1,0 +1,172 @@
+@page
+@model RunModel
+@{
+    ViewData["Title"] = "Run timeline";
+    var run = Model.Detail?.Run;
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+@if (run is null)
+{
+    <section class="card">
+        <h1>Run not found</h1>
+        <p class="muted">It may belong to another tenant or another user.</p>
+        <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
+    </section>
+}
+else
+{
+    <section class="page-heading">
+        <div>
+            <span class="eyebrow">@run.Status</span>
+            <h1>Run timeline</h1>
+            <p class="muted">
+                Started by @run.CreatedBy · @run.StepsUsed of @run.MaxSteps steps ·
+                @run.CreatedAt.ToString("u")
+            </p>
+        </div>
+        <div>
+            @if (Model.CanCancel)
+            {
+                <form method="post" asp-page-handler="Cancel" asp-route-id="@run.Id">
+                    <button class="btn btn-quiet" type="submit">Cancel run</button>
+                </form>
+            }
+            <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
+        </div>
+    </section>
+
+    <section class="card">
+        <h2>Goal</h2>
+        <p>@run.Goal</p>
+
+        @if (!string.IsNullOrWhiteSpace(run.Answer))
+        {
+            <h2>Answer</h2>
+            <p>@run.Answer</p>
+        }
+
+        @if (!string.IsNullOrWhiteSpace(run.FailureReason))
+        {
+            <div class="alert alert-error" role="alert">
+                The run stopped: <strong>@run.FailureReason</strong>
+            </div>
+        }
+    </section>
+
+    @if (Model.PendingApprovals.Count > 0)
+    {
+        <section class="card">
+            <h2>Approval required</h2>
+            <p class="muted">
+                A privileged tool call is blocked until a second person decides. The approved
+                arguments are exactly the ones recorded here.
+            </p>
+            @foreach (var approval in Model.PendingApprovals)
+            {
+                <div class="card card-muted">
+                    <p>
+                        <strong>@approval.ToolName</strong> requested by <code>@approval.RequestedBy</code>
+                        at @approval.CreatedAt.ToString("u")
+                    </p>
+                    <pre>@approval.Arguments</pre>
+                    @if (Model.IsAdministrator)
+                    {
+                        <form method="post" asp-page-handler="Decide" asp-route-id="@run.Id"
+                              asp-route-approvalId="@approval.Id">
+                            <input type="text" name="comment" maxlength="1024" placeholder="Reason (optional)" />
+                            <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+                            <button class="btn btn-quiet" type="submit" name="decision" value="reject">Reject</button>
+                        </form>
+                    }
+                    else
+                    {
+                        <p class="muted">An administrator must decide this request.</p>
+                    }
+                </div>
+            }
+        </section>
+    }
+
+    <section class="card">
+        <h2>Steps</h2>
+        @if (Model.Detail!.Steps.Count == 0)
+        {
+            <p class="muted">No steps recorded yet.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table id="steps">
+                    <thead>
+                        <tr>
+                            <th>#</th>
+                            <th>Step</th>
+                            <th>Detail</th>
+                            <th>When</th>
+                        </tr>
+                    </thead>
+                    <tbody id="steps-body">
+                        @foreach (var step in Model.Detail.Steps)
+                        {
+                            <tr>
+                                <td>@step.Sequence</td>
+                                <td>
+                                    @step.Kind
+                                    @if (!string.IsNullOrWhiteSpace(step.ToolName))
+                                    {
+                                        <span> · @step.ToolName</span>
+                                    }
+                                </td>
+                                <td><pre>@step.Summary</pre></td>
+                                <td>@step.CreatedAt.ToString("u")</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+
+    @if (run.Status is "Queued" or "Running" or "WaitingForApproval")
+    {
+        <script>
+            (() => {
+                if (!window.EventSource) return;
+                const after = @(Model.Detail!.Steps.LastOrDefault()?.Sequence ?? 0);
+                const source = new EventSource('/Run?handler=Events&id=@run.Id&after=' + after);
+
+                source.addEventListener('step', event => {
+                    const step = JSON.parse(event.data);
+                    const body = document.getElementById('steps-body');
+                    if (!body) return;
+                    const row = document.createElement('tr');
+                    const label = step.kind + (step.toolName ? ' · ' + step.toolName : '');
+                    const cells = [String(step.sequence), label, step.summary, step.createdAt];
+                    cells.forEach((value, index) => {
+                        const cell = document.createElement('td');
+                        if (index === 2) {
+                            const pre = document.createElement('pre');
+                            pre.textContent = value ?? '';
+                            cell.appendChild(pre);
+                        } else {
+                            cell.textContent = value ?? '';
+                        }
+                        row.appendChild(cell);
+                    });
+                    body.appendChild(row);
+                    window.scrollTo(0, document.body.scrollHeight);
+                });
+
+                // Status changes (queued to running, approval pending) and the final state are
+                // rendered server-side, so reload when they happen.
+                source.addEventListener('status', () => { source.close(); location.reload(); });
+                source.addEventListener('end', () => { source.close(); location.reload(); });
+            })();
+        </script>
+    }
+}

@@ -1,0 +1,258 @@
+using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Domain;
+
+namespace KnowledgeAgent.Infrastructure;
+
+/// <summary>
+/// In-memory trajectory store for tests and local exploration. It mirrors the PostgreSQL semantics:
+/// last write wins per run, steps append in sequence order, one approval per invocation.
+/// </summary>
+public sealed class InMemoryAgentRunStore : IAgentRunStore
+{
+    private readonly object _gate = new();
+    private readonly Dictionary<Guid, AgentRun> _runs = [];
+    private readonly List<AgentStep> _steps = [];
+    private readonly List<ApprovalRequest> _approvals = [];
+
+    public Task SaveRunAsync(AgentRun run, CancellationToken ct)
+    {
+        lock (_gate) _runs[run.Id] = run;
+        return Task.CompletedTask;
+    }
+
+    public Task<AgentRun?> GetRunAsync(Guid id, string tenantId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult(_runs.TryGetValue(id, out var run) && run.TenantId == tenantId ? run : null);
+    }
+
+    public Task AppendStepAsync(AgentStep step, CancellationToken ct)
+    {
+        lock (_gate) _steps.Add(step);
+        return Task.CompletedTask;
+    }
+
+    public Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<AgentStep>>(
+                _steps.Where(step => step.RunId == runId).OrderBy(step => step.Sequence).ToArray());
+    }
+
+    public Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var index = _approvals.FindIndex(entry => entry.Id == request.Id);
+            if (index >= 0) _approvals[index] = request;
+            else _approvals.Add(request);
+        }
+        return Task.CompletedTask;
+    }
+
+    public Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var match = _approvals
+                .Where(entry => entry.RunId == runId && entry.ToolName == toolName && entry.ArgumentsHash == argumentsHash)
+                .OrderByDescending(entry => entry.CreatedAt)
+                .FirstOrDefault();
+            return Task.FromResult(match);
+        }
+    }
+
+    public Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var match = _approvals
+                .Where(entry => entry.RunId == runId)
+                .OrderByDescending(entry => entry.CreatedAt)
+                .FirstOrDefault();
+            return Task.FromResult(match);
+        }
+    }
+
+    public Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var runs = _runs.Values
+                .Where(run => run.TenantId == tenantId &&
+                              (string.IsNullOrWhiteSpace(createdBy) || run.CreatedBy == createdBy))
+                .OrderByDescending(run => run.CreatedAt)
+                .Take(take)
+                .ToArray();
+            return Task.FromResult<IReadOnlyList<AgentRun>>(runs);
+        }
+    }
+
+    public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<ApprovalRequest>>(
+                _approvals.Where(entry => entry.RunId == runId).OrderBy(entry => entry.CreatedAt).ToArray());
+    }
+
+    public Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<ApprovalRequest>>(_approvals
+                .Where(entry => entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending)
+                .OrderBy(entry => entry.CreatedAt)
+                .Take(take)
+                .ToArray());
+    }
+
+    public Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var match = _approvals.FirstOrDefault(entry => entry.Id == approvalId && entry.TenantId == tenantId);
+            return Task.FromResult(match);
+        }
+    }
+
+    public Task<IReadOnlyList<AgentRun>> FailStaleRunningAsync(
+        DateTimeOffset staleBefore, string failureReason, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var recovered = new List<AgentRun>();
+            foreach (var (id, run) in _runs.ToArray())
+            {
+                if (run.Status != AgentRunStatus.Running || (run.UpdatedAt ?? run.CreatedAt) >= staleBefore)
+                    continue;
+                var failed = run with
+                {
+                    Status = AgentRunStatus.Failed,
+                    FailureReason = failureReason,
+                    UpdatedAt = now,
+                    CompletedAt = now
+                };
+                _runs[id] = failed;
+                VoidPendingApprovals(id, now, "Run interrupted.");
+                recovered.Add(failed);
+            }
+            return Task.FromResult<IReadOnlyList<AgentRun>>(recovered);
+        }
+    }
+
+    public Task<bool> TouchRunningAsync(Guid id, string tenantId, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId ||
+                run.Status != AgentRunStatus.Running)
+                return Task.FromResult(false);
+            _runs[id] = run with { UpdatedAt = updatedAt };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<AgentRun?> CancelAsync(
+        Guid id, string tenantId, string? createdBy, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId ||
+                (createdBy is not null && run.CreatedBy != createdBy) ||
+                run.Status is not (AgentRunStatus.Running or AgentRunStatus.WaitingForApproval or AgentRunStatus.Queued))
+                return Task.FromResult<AgentRun?>(null);
+
+            var cancelled = run with
+            {
+                Status = AgentRunStatus.Cancelled,
+                FailureReason = "cancelled_by_user",
+                UpdatedAt = now,
+                CompletedAt = now
+            };
+            _runs[id] = cancelled;
+            VoidPendingApprovals(id, now, "Run cancelled.");
+            return Task.FromResult<AgentRun?>(cancelled);
+        }
+    }
+
+    public Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var next = _runs.Values
+                .Where(run => run.Status == AgentRunStatus.Queued)
+                .OrderBy(run => run.CreatedAt)
+                .FirstOrDefault();
+            if (next is null) return Task.FromResult<AgentRun?>(null);
+
+            var claimed = next with { Status = AgentRunStatus.Running, UpdatedAt = now };
+            _runs[claimed.Id] = claimed;
+            return Task.FromResult<AgentRun?>(claimed);
+        }
+    }
+
+    public Task<int> PurgeFinishedAsync(DateTimeOffset olderThan, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var expired = _runs.Values
+                .Where(run => run.CompletedAt is not null && run.CompletedAt < olderThan)
+                .Select(run => run.Id)
+                .ToHashSet();
+            foreach (var id in expired) _runs.Remove(id);
+            _steps.RemoveAll(step => expired.Contains(step.RunId));
+            _approvals.RemoveAll(approval => expired.Contains(approval.RunId));
+            return Task.FromResult(expired.Count);
+        }
+    }
+
+    public Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var pending = _approvals.Count(approval => approval.Decision == ApprovalDecision.Pending);
+            var running = _runs.Values.Where(run => run.Status == AgentRunStatus.Running).ToArray();
+            var oldestAge = running.Length == 0
+                ? 0
+                : running.Max(run => Math.Max(0, (now - (run.UpdatedAt ?? run.CreatedAt)).TotalSeconds));
+            return Task.FromResult(new AgentBacklog(pending, running.Length, oldestAge));
+        }
+    }
+
+    private void VoidPendingApprovals(Guid runId, DateTimeOffset now, string comment)
+    {
+        for (var index = 0; index < _approvals.Count; index++)
+        {
+            if (_approvals[index].RunId != runId || _approvals[index].Decision != ApprovalDecision.Pending)
+                continue;
+            _approvals[index] = _approvals[index] with
+            {
+                Decision = ApprovalDecision.Rejected,
+                DecidedBy = "system",
+                DecidedAt = now,
+                Comment = comment
+            };
+        }
+    }
+
+    /// <summary>Test hook: decide a pending approval the way the phase-4 endpoint will.</summary>
+    public void Decide(ApprovalRequest request, ApprovalDecision decision, string decidedBy, string? comment = null, DateTimeOffset? decidedAt = null)
+    {
+        lock (_gate)
+        {
+            var index = _approvals.FindIndex(entry => entry.Id == request.Id);
+            if (index < 0) throw new InvalidOperationException("Approval not found.");
+            _approvals[index] = _approvals[index] with
+            {
+                Decision = decision,
+                DecidedBy = decidedBy,
+                DecidedAt = decidedAt ?? DateTimeOffset.UtcNow,
+                Comment = comment
+            };
+        }
+    }
+
+    public IReadOnlyList<ApprovalRequest> Approvals
+    {
+        get { lock (_gate) return _approvals.ToArray(); }
+    }
+}

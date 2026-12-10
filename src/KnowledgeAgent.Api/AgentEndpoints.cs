@@ -1,0 +1,302 @@
+using System.Security.Claims;
+using System.Text.Json;
+using KnowledgeAgent.Application;
+using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Domain;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.Extensions.Options;
+
+namespace KnowledgeAgent.Api;
+
+public sealed record StartRunRequest(string Goal);
+public sealed record DecideApprovalRequest(string Decision, string? Comment);
+
+public sealed record AgentRunResponse(
+    Guid Id,
+    string Status,
+    string Goal,
+    string? Answer,
+    string? FailureReason,
+    int StepsUsed,
+    int MaxSteps,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? CompletedAt);
+
+public sealed record AgentStepResponse(
+    Guid Id,
+    int Sequence,
+    string Kind,
+    string Summary,
+    string? ToolName,
+    string? ToolArguments,
+    string? ToolResult,
+    DateTimeOffset CreatedAt);
+
+public sealed record ApprovalResponse(
+    Guid Id,
+    Guid RunId,
+    string ToolName,
+    string Arguments,
+    string RequestedBy,
+    string Decision,
+    DateTimeOffset CreatedAt,
+    string? DecidedBy,
+    DateTimeOffset? DecidedAt,
+    string? Comment,
+    DateTimeOffset? ExecutedAt);
+
+public sealed record AgentRunDetailResponse(
+    AgentRunResponse Run,
+    IReadOnlyList<AgentStepResponse> Steps,
+    IReadOnlyList<ApprovalResponse> Approvals);
+
+public static class AgentEndpoints
+{
+    public static IEndpointRouteBuilder MapAgentApi(this IEndpointRouteBuilder app)
+    {
+        var api = app.MapGroup("/api/agent").RequireAuthorization("Employee");
+
+        // Runs execute synchronously so the response carries the first outcome. A model call can take
+        // a minute, which is why the UI client timeout is three minutes rather than the default.
+        api.MapPost("/runs", async (StartRunRequest body, ClaimsPrincipal user, IAgentRunner runner,
+            IAgentRunQueue queue, IOptions<AgentOptions> agentOptions,
+            IAuditLog audit, HttpContext http, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(body.Goal))
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["goal"] = ["A goal is required."]
+                });
+
+            var scope = RequestScope.From(user);
+            var subject = RequestScope.Subject(user);
+            try
+            {
+                var queued = agentOptions.Value.QueueRuns;
+                var run = queued
+                    ? await queue.EnqueueAsync(new StartAgentRun(body.Goal), subject, scope, ct)
+                    : await runner.StartAsync(new StartAgentRun(body.Goal), subject, scope, ct);
+                await audit.RecordAsync(scope.TenantId, subject, "agent.run.start", "agent-run", run.Id.ToString(),
+                    $"status={run.Status};steps={run.StepsUsed}", http.TraceIdentifier, ct);
+                return queued
+                    ? Results.Accepted($"/api/agent/runs/{run.Id}", ToResponse(run))
+                    : Results.Created($"/api/agent/runs/{run.Id}", ToResponse(run));
+            }
+            catch (DocumentValidationException ex)
+            {
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["goal"] = [ex.Message]
+                });
+            }
+        }).RequireRateLimiting("agent");
+
+        api.MapGet("/runs", async (int? take, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        {
+            var scope = RequestScope.From(user);
+            var subject = RequestScope.Subject(user);
+            // Employees see their own runs; administrators see the tenant's runs.
+            var recent = await runs.ListRunsAsync(scope.TenantId, scope.IsAdministrator ? null : subject,
+                Math.Clamp(take ?? 20, 1, 100), ct);
+            return Results.Ok(recent.Select(ToResponse));
+        });
+
+        api.MapGet("/runs/{id:guid}", async (Guid id, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        {
+            var scope = RequestScope.From(user);
+            var subject = RequestScope.Subject(user);
+            var run = await runs.GetRunAsync(id, scope.TenantId, ct);
+            // A run that belongs to another user is reported as missing rather than forbidden, so the
+            // response does not confirm that the id exists.
+            if (run is null || (!scope.IsAdministrator && run.CreatedBy != subject)) return Results.NotFound();
+
+            var steps = await runs.ListStepsAsync(run.Id, ct);
+            var approvals = await runs.ListApprovalsAsync(run.Id, ct);
+            return Results.Ok(new AgentRunDetailResponse(
+                ToResponse(run), steps.Select(ToResponse).ToArray(), approvals.Select(ToResponse).ToArray()));
+        });
+
+        api.MapPost("/runs/{id:guid}/cancel",
+            async (Guid id, ClaimsPrincipal user, IAgentRunStore runs, IAuditLog audit,
+                TimeProvider clock, HttpContext http, CancellationToken ct) =>
+            {
+                var scope = RequestScope.From(user);
+                var subject = RequestScope.Subject(user);
+                var run = await runs.GetRunAsync(id, scope.TenantId, ct);
+                if (run is null || (!scope.IsAdministrator && run.CreatedBy != subject)) return Results.NotFound();
+                if (run.Status is not (AgentRunStatus.Running or AgentRunStatus.WaitingForApproval or AgentRunStatus.Queued))
+                    return Conflict("Only a queued, running or waiting run can be cancelled.", http);
+
+                // The store transition is conditional, so a run that finished meanwhile is left alone.
+                var cancelled = await runs.CancelAsync(id, scope.TenantId,
+                    scope.IsAdministrator ? null : subject, clock.GetUtcNow(), ct);
+                if (cancelled is null)
+                    return Conflict("The run changed state before it could be cancelled.", http);
+
+                await audit.RecordAsync(scope.TenantId, subject, "agent.run.cancel", "agent-run",
+                    id.ToString(), "status=cancelled", http.TraceIdentifier, ct);
+                return Results.Ok(ToResponse(cancelled));
+            });
+
+        // Server-sent events over the durable trajectory. Polling the store keeps the stream correct
+        // across replicas and after a reconnect (Last-Event-ID is the step sequence).
+        api.MapGet("/runs/{id:guid}/events", async (Guid id, int? after, ClaimsPrincipal user,
+            IAgentRunStore runs, HttpContext http, CancellationToken ct) =>
+        {
+            var scope = RequestScope.From(user);
+            var subject = RequestScope.Subject(user);
+            var run = await runs.GetRunAsync(id, scope.TenantId, ct);
+            if (run is null || (!scope.IsAdministrator && run.CreatedBy != subject)) return Results.NotFound();
+
+            http.Response.ContentType = "text/event-stream";
+            http.Response.Headers.CacheControl = "no-cache";
+            http.Response.Headers["X-Accel-Buffering"] = "no";
+            var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
+            var sequence = Math.Max(0, after ?? 0);
+            var lastStatus = run.Status;
+
+            try
+            {
+                while (!ct.IsCancellationRequested)
+                {
+                    var steps = await runs.ListStepsAsync(id, ct);
+                    foreach (var step in steps.Where(s => s.Sequence > sequence).OrderBy(s => s.Sequence))
+                    {
+                        sequence = step.Sequence;
+                        await http.Response.WriteAsync(
+                            $"id: {step.Sequence}\nevent: step\ndata: {JsonSerializer.Serialize(ToResponse(step), json)}\n\n", ct);
+                    }
+                    await http.Response.Body.FlushAsync(ct);
+
+                    var current = await runs.GetRunAsync(id, scope.TenantId, ct);
+                    if (current is null) break;
+
+                    // A status change is rendered server-side (answer box, approval form), so tell the
+                    // page to reload rather than making it poll on its own.
+                    if (current.Status != lastStatus)
+                    {
+                        lastStatus = current.Status;
+                        await http.Response.WriteAsync(
+                            $"event: status\ndata: {JsonSerializer.Serialize(new { status = current.Status.ToString() }, json)}\n\n", ct);
+                        await http.Response.Body.FlushAsync(ct);
+                    }
+
+                    if (current.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
+                    {
+                        await http.Response.WriteAsync(
+                            $"event: end\ndata: {JsonSerializer.Serialize(ToResponse(current), json)}\n\n", ct);
+                        await http.Response.Body.FlushAsync(ct);
+                        break;
+                    }
+
+                    await Task.Delay(TimeSpan.FromSeconds(1), ct);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+                // The client navigated away; the trajectory is durable, so nothing is lost.
+            }
+
+            return Results.Empty;
+        });
+
+        var admin = app.MapGroup("/api/agent").RequireAuthorization("Administrator");
+
+        admin.MapGet("/approvals", async (int? take, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        {
+            var pending = await runs.ListPendingApprovalsAsync(RequestScope.Tenant(user), Math.Clamp(take ?? 50, 1, 200), ct);
+            return Results.Ok(pending.Select(ToResponse));
+        });
+
+        admin.MapPost("/runs/{runId:guid}/approvals/{approvalId:guid}",
+            async (Guid runId, Guid approvalId, DecideApprovalRequest body, ClaimsPrincipal user,
+                IAgentRunStore runs, IAgentRunner runner, IToolRegistry tools,
+                IOptions<AgentOptions> agentOptions, IAuditLog audit, TimeProvider clock,
+                HttpContext http, CancellationToken ct) =>
+            {
+                var decision = (body.Decision ?? string.Empty).Trim().ToLowerInvariant();
+                if (decision is not ("approve" or "reject"))
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["decision"] = ["Decision must be 'approve' or 'reject'."]
+                    });
+
+                var tenant = RequestScope.Tenant(user);
+                var subject = RequestScope.Subject(user);
+                var approval = await runs.GetApprovalAsync(approvalId, tenant, ct);
+                if (approval is null || approval.RunId != runId) return Results.NotFound();
+                if (approval.Decision != ApprovalDecision.Pending)
+                    return Conflict("This approval has already been decided.", http);
+
+                // Four eyes: the person who asked for the action cannot be the person who allows it.
+                if (approval.RequestedBy == subject)
+                    return Conflict("The requester cannot approve their own tool call.", http);
+
+                // Re-authorize against the policy in force now, not when the request was recorded.
+                var settings = agentOptions.Value;
+                var tool = tools.Find(approval.ToolName);
+                if (tool is null)
+                    return Conflict("This tool is no longer registered.", http);
+                if (!ToolPolicy.IsAllowed(settings, tool.Descriptor.Name))
+                    return Conflict("This tool is disabled for this environment.", http);
+                var fingerprint = ToolPolicy.Fingerprint(tool.Descriptor, settings);
+
+                var comment = string.IsNullOrWhiteSpace(body.Comment) ? null : body.Comment.Trim();
+                if (comment is { Length: > 1024 }) comment = comment[..1024];
+
+                var decided = approval with
+                {
+                    Decision = decision == "approve" ? ApprovalDecision.Approved : ApprovalDecision.Rejected,
+                    DecidedBy = subject,
+                    DecidedAt = clock.GetUtcNow(),
+                    Comment = comment,
+                    PolicyFingerprint = fingerprint
+                };
+                await runs.SaveApprovalAsync(decided, ct);
+                var decidedLabel = decided.Decision == ApprovalDecision.Approved ? "approved" : "rejected";
+                AgentTelemetry.ApprovalsDecided.Add(1,
+                    new KeyValuePair<string, object?>("decision", decidedLabel));
+                AgentTelemetry.ApprovalDecisionDuration.Record(
+                    (clock.GetUtcNow() - approval.CreatedAt).TotalSeconds,
+                    new KeyValuePair<string, object?>("decision", decidedLabel));
+
+                // Resume with the requester's stored scope, not the approver's. An administrator
+                // deciding a call must not widen what the rest of the run may read. Runs created
+                // before the snapshot existed fall back to the caller's scope.
+                var pendingRun = await runs.GetRunAsync(runId, tenant, ct);
+                if (pendingRun is null) return Results.NotFound();
+                var resumeScope = pendingRun.ScopeUserIds is null
+                    ? RequestScope.From(user)
+                    : pendingRun.ToAccessScope();
+                var run = await runner.ResumeAsync(runId, pendingRun.CreatedBy, resumeScope, ct);
+                await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run", runId.ToString(),
+                    $"tool={approval.ToolName};run_status={run.Status}", http.TraceIdentifier, ct);
+                return Results.Ok(ToResponse(run));
+            });
+
+        return app;
+    }
+
+    private static IResult Conflict(string detail, HttpContext http) =>
+        Results.Conflict(new ProblemDetails
+        {
+            Status = StatusCodes.Status409Conflict,
+            Title = "Conflict",
+            Detail = detail,
+            Extensions = { ["traceId"] = http.TraceIdentifier }
+        });
+
+    private static AgentRunResponse ToResponse(AgentRun run) => new(
+        run.Id, run.Status.ToString(), run.Goal, run.Answer, run.FailureReason, run.StepsUsed, run.MaxSteps,
+        run.CreatedBy, run.CreatedAt, run.CompletedAt);
+
+    private static AgentStepResponse ToResponse(AgentStep step) => new(
+        step.Id, step.Sequence, step.Kind.ToString(), step.Summary, step.ToolName, step.ToolArguments,
+        step.ToolResult, step.CreatedAt);
+
+    private static ApprovalResponse ToResponse(ApprovalRequest approval) => new(
+        approval.Id, approval.RunId, approval.ToolName, approval.Arguments, approval.RequestedBy,
+        approval.Decision.ToString(), approval.CreatedAt, approval.DecidedBy, approval.DecidedAt, approval.Comment,
+        approval.ExecutedAt);
+}

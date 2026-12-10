@@ -1,0 +1,5 @@
+-- Schema is managed by Entity Framework Core migrations so it can never drift from the model.
+-- Apply with:
+--   dotnet ef database update --project src/KnowledgeAgent.Infrastructure \
+--     --startup-project src/KnowledgeAgent.Infrastructure
+-- This file intentionally creates no tables.

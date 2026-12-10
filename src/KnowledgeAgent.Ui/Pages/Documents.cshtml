@@ -1,0 +1,125 @@
+@page
+@model DocumentsModel
+@{
+    ViewData["Title"] = "Documents";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Administrator</span>
+        <h1>Documents</h1>
+        <p class="muted">
+            Uploaded documents are chunked, embedded and indexed by the worker. Grants decide which
+            non-administrators may retrieve each document; the vector index follows the outbox.
+        </p>
+    </div>
+</section>
+
+@if (!Model.IsAdministrator)
+{
+    <section class="card">
+        <p class="muted">Only an administrator can manage documents.</p>
+    </section>
+}
+else
+{
+    <section class="card">
+        <h2>Upload</h2>
+        <form method="post" asp-page-handler="Upload" enctype="multipart/form-data">
+            <input type="file" name="Upload" accept=".pdf,.docx,.txt,.md" required />
+            <input type="text" name="Department" maxlength="128" placeholder="Department (optional)" />
+            <button class="btn btn-primary" type="submit">Upload document</button>
+        </form>
+        <p class="muted">
+            Accepted formats: PDF, DOCX, TXT and Markdown, up to the configured size limit. The
+            document is not retrievable until ingestion reaches Ready.
+        </p>
+    </section>
+
+    <section class="card">
+        <div class="page-heading">
+            <div>
+                <h2>Corpus</h2>
+                <p class="muted">@Model.TotalCount document(s) in this tenant.</p>
+            </div>
+            <form method="get">
+                <input type="search" name="query" placeholder="Filter by name or department" />
+                <button class="btn btn-quiet" type="submit">Filter</button>
+            </form>
+        </div>
+
+        @if (Model.Documents.Count == 0)
+        {
+            <p class="muted">No documents match.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Document</th>
+                            <th>State</th>
+                            <th>Department</th>
+                            <th>Size</th>
+                            <th>Grants</th>
+                            <th>Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var document in Model.Documents)
+                        {
+                            <tr>
+                                <td>
+                                    <strong>@document.Name</strong>
+                                    @if (!string.IsNullOrWhiteSpace(document.FailureReason))
+                                    {
+                                        <div class="muted">@document.FailureReason</div>
+                                    }
+                                </td>
+                                <td>
+                                    <span class="badge">@document.State</span>
+                                </td>
+                                <td>@document.Department</td>
+                                <td>@((document.SizeBytes / 1024.0).ToString("0.0")) KB</td>
+                                <td>
+                                    @if (document.Grants.Count == 0)
+                                    {
+                                        <span class="muted">Administrators only</span>
+                                    }
+                                    else
+                                    {
+                                        @foreach (var grant in document.Grants)
+                                        {
+                                            <span class="badge">@grant.PrincipalType:@grant.PrincipalId</span>
+                                        }
+                                    }
+                                </td>
+                                <td>
+                                    <details>
+                                        <summary>Edit grants</summary>
+                                        <form method="post" asp-page-handler="Grants" asp-route-id="@document.Id">
+                                            <label>Users <input type="text" name="users" value="@DocumentsModel.Join(document.Grants, "user")" placeholder="alice, bob" /></label>
+                                            <label>Groups <input type="text" name="groups" value="@DocumentsModel.Join(document.Grants, "group")" placeholder="engineering" /></label>
+                                            <label>Roles <input type="text" name="roles" value="@DocumentsModel.Join(document.Grants, "role")" placeholder="employee" /></label>
+                                            <button class="btn btn-primary btn-small" type="submit">Replace grants</button>
+                                        </form>
+                                    </details>
+                                    <form method="post" asp-page-handler="Delete" asp-route-id="@document.Id"
+                                          onsubmit="return confirm('Delete this document and its vector points?');">
+                                        <button class="btn btn-quiet btn-small" type="submit">Delete</button>
+                                    </form>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+}

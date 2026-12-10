@@ -1,0 +1,204 @@
+# Operations
+
+## Container stack
+
+`run.ps1` builds the application images and starts the full stack. The API image includes the pinned
+OpenCode CLI; the worker and UI images do not. All application images run as the non-root `app` user
+with dropped capabilities.
+
+```powershell
+.\run.ps1
+```
+
+| Service | URL | Notes |
+| --- | --- | --- |
+| UI | `http://localhost:3101` | Workspace, run timeline, approval inbox; container port `8080` |
+| API | `http://localhost:6224` | Swagger at `/swagger` in Development |
+| Worker | `http://localhost:6225` | health and `/metrics` only |
+| PostgreSQL | `localhost:5433` | `knowledge` / `knowledge` / `local-development-only` |
+| Qdrant | `http://localhost:6433` | collection `knowledge-chunks`, bootstrapped at API startup |
+| Redis | internal Compose service | UI ticket/cache store; not published |
+| Keycloak | `http://localhost:8180` | realm `knowledge-agent`; master admin `admin` / `local-development-only` |
+| Embeddings (TEI) | `http://localhost:8097` | `BAAI/bge-small-en-v1.5` |
+| Prometheus | `http://localhost:9190` | scrapes `api:8080` and `worker:8080` |
+| Grafana | `http://localhost:3100` | `admin` / `local-development-only` |
+
+Host ports bind to `127.0.0.1`. Copy `infrastructure/.env.example` to `infrastructure/.env` to
+override ports, passwords or the OpenCode model. The Keycloak issuer is configured separately from
+the internal metadata address so tokens issued through the host URL validate inside the network.
+
+## Local dependencies (host mode)
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml up -d
+```
+
+The `api`, `worker` and `ui` services are behind the `app` profile, so this starts dependencies only.
+Use `.\run.ps1 -Local` or `--profile app` to include the application containers. In host mode,
+Prometheus cannot scrape container service names; start the app containers or add host targets to
+`infrastructure/prometheus/prometheus.yml`.
+
+## Migrations
+
+```powershell
+dotnet tool install --global dotnet-ef --version 10.0.4
+dotnet ef database update --project src/KnowledgeAgent.Infrastructure `
+  --startup-project src/KnowledgeAgent.Infrastructure
+```
+
+`Database:AutoMigrate=true` applies migrations at startup for disposable environments only. CI runs
+`dotnet ef migrations has-pending-model-changes` to catch model drift.
+
+## Seeding
+
+`DemoDataSeeder` runs at API startup for tenant `tenant-a`:
+
+- four runbooks (payment API, deployment, incident response, access review) ingested through the
+  real pipeline into PostgreSQL and Qdrant, granted to the `employee` role;
+- three services: `payments-api` (degraded), `search-api` (healthy), `identity` (healthy).
+
+Seeding is idempotent: existing documents and services are left alone.
+
+## Running the hosts
+
+```powershell
+dotnet run --project src/KnowledgeAgent.Api
+dotnet run --project src/KnowledgeAgent.Worker
+dotnet run --project src/KnowledgeAgent.Ui
+```
+
+The UI listens on `ASPNETCORE_URLS` (for example `http://localhost:3101`) and expects Keycloak at
+`Ui:Authority`. `run.ps1 -Local` wires the URL, API base address and Data Protection keys.
+
+Set `OpenCode__Model` (and optionally `OpenCode__Executable`) to a genuinely free/local model. When
+the executable is not set, the client resolves `OPENCODE_CLI_PATH`, the Windows npm
+`@opencode/cli/bin/opencode.exe`, or `opencode` on `PATH`.
+
+### Keycloak metadata and issuer in containers
+
+Clients obtain tokens from the public Keycloak URL, so the issuer is
+`http://localhost:8180/realms/knowledge-agent` by default. The API container cannot use that URL for
+discovery, so Compose sets:
+
+- `Authentication__Authority` and `Authentication__ValidIssuer` to the public issuer;
+- `Authentication__MetadataAddress` to
+  `http://keycloak:8080/realms/knowledge-agent/.well-known/openid-configuration`;
+- `Authentication__RequireHttpsMetadata=false` for the local HTTP stack.
+
+Keycloak runs with `KC_HOSTNAME` set to the public base URL and
+`KC_HOSTNAME_BACKCHANNEL_DYNAMIC=true`. The UI follows the same split through `Ui__Authority` and
+`Ui__MetadataAddress`. Change `KEYCLOAK_ISSUER` and `KEYCLOAK_HOSTNAME` in `infrastructure/.env`
+whenever `KEYCLOAK_PORT` changes.
+
+## Health and readiness
+
+- `GET /health/live` — process liveness (API, worker, UI).
+- `GET /health/ready` — PostgreSQL, Qdrant and embeddings on both hosts; the API also probes OpenCode
+  and requires a configured model.
+
+The worker never calls the model, so it does not depend on OpenCode. Readiness timeouts are bounded
+(PostgreSQL/Qdrant/OpenCode 5s, embeddings 15s). A missing TEI or OpenCode makes the API unready but
+does not stop it from serving `/health/live` or rejecting anonymous requests.
+
+## Smoke test
+
+```powershell
+curl.exe -s -o NUL -w "%{http_code}`n" http://localhost:6224/health/live
+curl.exe -s -o NUL -w "%{http_code}`n" -X POST -H "Content-Type: application/json" `
+  -d '{\"goal\":\"check payments-api\"}' http://localhost:6224/api/agent/runs
+```
+
+Expect `200` and `401`. A signed-in run needs Keycloak, TEI and a model.
+
+## Metrics and dashboards
+
+`GET /metrics` exposes OpenTelemetry metrics in Prometheus format (API `6224`, worker `6225`;
+container port `8080`). Prometheus scrapes `api:8080` and `worker:8080` as `knowledge-api` and
+`knowledge-worker`. Grafana provisioning lives in `infrastructure/grafana/provisioning`; the
+dashboard is `infrastructure/grafana/dashboards/knowledge-agent.json`.
+
+The stack ships two dashboards. `knowledge-agent-knowledge` covers retrieval requests and latency,
+ACL recheck rejections, ingestion and outbox throughput, and HTTP status/latency.
+`knowledge-agent-agent` covers agent runs by outcome, failure rate, execution duration and decisions
+consumed, tool calls and latency, guardrail reasons, planning-model latency, approval volume and
+decision latency, live backlog gauges, recovered runs, specialist delegations and outbound
+integration calls.
+
+Agent metrics are aggregate. Labels carry outcome, failure reason, tool, guardrail reason and
+decision only; tenant, user, goal, tool arguments and observations are never labels. Backlog gauges
+report pending approvals, running runs and the age of the oldest running run across all tenants;
+they are refreshed by the recovery sweep. Traces cover the run, each planning-model call and each
+tool call, tagged with outcome and tool name only.
+
+Committed alert rules in `infrastructure/prometheus/alerts.yml` cover scrape failures, retrieval
+error rate and latency, ACL rejections, ingestion failures, outbox failures, agent run failures and
+guardrail rate, agent tool failures, slow approval decisions, stuck runs (oldest running age),
+approval inbox backlog, outbound integration failures and recovery-sweep spikes. Tune thresholds to
+the tenant SLO; the file is a starting point, not a paging policy.
+
+## Retention
+
+The worker runs `RetentionWorker` on `Retention:PurgeIntervalMinutes`:
+
+| Setting | Default | Scope |
+| --- | --- | --- |
+| `Retention:AuditDays` | 365 | `audit_events` |
+| `Retention:RunDays` | 30 | finished agent runs, steps and approvals |
+
+A value of `0` disables that purge. Runs that are still running or waiting for approval are never
+purged. Document storage is untouched by this worker.
+
+## Resilience
+
+Embedding and Qdrant HTTP clients use `Microsoft.Extensions.Http.Resilience` handlers with bounded
+retries, timeouts and circuit breakers. Model calls are **not** retried: the OpenCode client enforces
+a timeout, concurrency limit and output cap, and a failure fails the run with `model_unavailable`.
+
+## Queued execution
+
+With `Agent:QueueRuns=true` (the API default), `POST /api/agent/runs` records a `Queued` row with the
+caller's ACL snapshot and returns `202`. `QueuedAgentRunWorker` polls every `Agent:QueuePollSeconds`,
+claims the oldest queued run with a conditional update and executes it. Cancelling a queued run is
+allowed and prevents it from starting. The time budget applies per driving call, so time spent in
+the queue or waiting for an approval does not consume it.
+
+Set `Agent:QueueRuns=false` for inline execution (tests and small single-replica deployments).
+
+## Interrupted runs
+
+A host that dies mid-run would otherwise leave the row `Running` forever. The API hosts
+`AgentRunRecoveryWorker`, which sweeps every `Agent:RecoveryIntervalSeconds` and fails runs whose
+last save is older than `Agent:RunLeaseSeconds` as `run_interrupted`. The runner saves a heartbeat
+before each model call, so a live run is never mistaken for an abandoned one. Each recovered run
+gets one `agent.run.recovered` audit event (actor `system`, identifiers only) and is counted in
+`agent_runs_recovered_total`.
+
+The lease must exceed `Agent:TimeoutSeconds` plus one model or tool turn; startup validation rejects
+a lease at or below the timeout. The sweep runs on every API replica, and the store transition is
+conditional, so a run is recovered and audited exactly once.
+
+## Scaling
+
+- API and worker scale independently; both are stateless except for shared storage.
+- Compose uses Redis for UI tickets and a named volume for Data Protection keys. For UI replicas,
+  share both and keep Keycloak redirect URIs in sync.
+- Ingestion claims rows with `FOR UPDATE SKIP LOCKED`; outbox messages use leases.
+- Queued runs can be claimed by any API replica; the conditional claim means each run executes
+  once. Keep `Agent:QueuePollSeconds` modest and scale API replicas for model concurrency.
+- Use a distributed rate-limit store with multiple API replicas.
+- The SSE timeline is served per replica from the shared store, so a reconnect after a deploy still
+  replays the trajectory from `after`.
+
+## Outbound integrations
+
+The `Integrations` section is disabled by default. When enabled:
+
+| Setting | Effect |
+| --- | --- |
+| `Integrations:Jira` | Mirrors created tickets into Jira (`rest/api/2/issue`); the local row stays authoritative |
+| `Integrations:TicketWebhook` | Posts an `incident.created` event to a chat or paging webhook |
+| `Integrations:Health` | Reads live status from `{BaseUrl}/{service}` and falls back to the catalog |
+| `Integrations:ExternalTools` | Registers read-only GET tools with a host allow-list and required arguments |
+
+Outbound calls are not retried by the resilience pipeline (a retried POST would duplicate a ticket);
+failures are recorded in `agent_integration_calls_total{outcome="failed"}` and do not fail the run.

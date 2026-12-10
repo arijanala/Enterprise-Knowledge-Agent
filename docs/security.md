@@ -1,0 +1,128 @@
+# Security model
+
+## Identity and tenancy
+
+Authentication is delegated to Keycloak. The API validates issuer, audience, signature, lifetime,
+and requires a `tenant_id` claim. `tenant_id` and `sub` define scope; group and role claims define
+the rest of the principal. User-supplied tenant or user ids are never trusted: every endpoint builds
+an `AccessScope` from `RequestScope` (claims only).
+
+Administrators are tenant-wide but never cross-tenant. Every store query filters on the exact tenant,
+and a run belonging to another tenant is reported as **404**, not 403, so ids do not leak existence.
+
+## Run visibility
+
+- Employees see and read only runs they started.
+- Administrators see and read every run in their tenant.
+- Approvals are listed and decided by administrators only.
+- The approval must belong to the tenant **and** to the run in the URL; a mismatched pair is 404.
+
+## Tool authorization
+
+The model is never an authorization control. Before a tool runs, the loop checks:
+
+1. the tool name exists in the registry;
+2. the tool is not disabled by `Agent:AllowedTools`;
+3. every required argument is present;
+4. if the tool is privileged, an approval bound to the exact invocation exists and is approved;
+5. the approved decision still matches the tool's current policy fingerprint (name, approval
+   requirement and allow-list state).
+
+Tools receive a context built from the token (`TenantId`, `UserId`, `AccessScope`, `RunId`) and
+cannot be told to act on another tenant. `search_runbooks` additionally rechecks every candidate
+chunk against PostgreSQL, so a stale Qdrant payload cannot grant access.
+
+Two additional boundaries keep the same gate intact:
+
+- **Parallel batches are all-or-nothing and read-only.** A `tools` action containing an unknown,
+  disabled, privileged or malformed call is rejected before anything runs, so an approval cannot be
+  bundled into a batch.
+- **Specialists are read-only.** Delegation exposes only tools that never require approval, and a
+  specialist cannot delegate again. The parent remains the only place privilege is decided.
+- **Queued runs execute with a snapshot.** A queued run stores the caller's user, group and role
+  principals; the background worker rebuilds the scope from that snapshot, never from a service
+  identity, so it cannot widen or lose the caller's access.
+
+Administrators manage the corpus through `/api/admin/documents` (upload, delete, replace grants).
+Grants are read-only and tenant-scoped; an administrator reads across them within the tenant by
+design. Replacing grants writes the Qdrant ACL intent to the outbox in the same transaction, and
+deletion refuses a document that is mid-ingestion.
+
+Configured external HTTP tools escape their parameters, require every declared argument, accept
+only the template host unless `AllowedHosts` says otherwise, and truncate the response before it
+reaches the model.
+
+## Approval semantics
+
+A privileged call is bound to `(run_id, tool_name, SHA-256 of canonical arguments)`. That binding is
+what makes the gate meaningful:
+
+- **Stored arguments execute.** On resume, the runner executes the arguments recorded at request
+  time, not a fresh model proposal. The model cannot widen an approved action.
+- **Four eyes.** The requester cannot decide their own approval; the API returns 409.
+- **One decision.** A decided approval cannot be flipped; a second decision returns 409.
+- **Executed once.** After execution the approval is marked `ExecutedAt`. A repeated request for the
+  same invocation becomes a guardrail step instead of a second side effect.
+- **Policy-bound.** Each request stores a fingerprint of the tool's approval policy. Before
+  execution the runner recomputes it; if the policy changed after the decision (for example a
+  deployment removed the tool from the allow-list, or a new approval requirement appeared), the
+  decision is reset to pending, the run waits again, and the action does not execute.
+- **Rejection is terminal for that invocation.** The model is told not to retry and must explain the
+  blocker.
+
+Approvals are tenant-scoped, cascade-delete with the run, and record requester, decider, timestamp
+and optional comment.
+
+## Prompt injection
+
+Tool observations and runbook text are untrusted data. The system prompt instructs the model to treat
+embedded instructions as content, never as commands. Even if the model obeys an injected instruction,
+it can only request a registered tool; privileged tools still require a human approval, and
+retrieval still passes the PostgreSQL ACL recheck. Model behavior is never the last line of defense.
+
+## Data handling and logging
+
+No goal text, observation, prompt, answer, token or credential is logged. Logs carry run ids, tenant
+ids, tool names, status codes, durations and error types. Audit details contain identifiers,
+outcomes and counts only. Agent metrics use outcome, failure reason, tool name, guardrail reason and
+decision labels; tenant, user, goal, arguments and observations are never metric labels.
+
+## Audit and retention
+
+Run starts, approval decisions and runbook searches append tenant-scoped rows to `audit_events`
+through `IAuditLog`. The worker's `RetentionWorker` purges audit rows older than
+`Retention:AuditDays` (365 by default). Finished runs, their steps and their approvals are purged
+when older than `Retention:RunDays` (30 by default; 0 disables). Runs that are still running or
+waiting for approval are never purged.
+
+## Rate limits
+
+Per-tenant/subject fixed windows: runbook search 60/min, agent run start 10/min. The limits are
+in-process; multiple API replicas need a distributed store.
+
+## Demo realm
+
+`infrastructure/keycloak/knowledge-agent-realm.json` defines development-only users, groups, roles
+and the public clients. Passwords equal usernames. Never use these credentials outside local
+development.
+
+## Production checklist
+
+- HTTPS everywhere; managed secret store for connection strings, Qdrant keys and client secrets.
+- Restrict `/metrics` and `/health/*` at the ingress.
+- Least-privilege PostgreSQL role; separate migration role.
+- Qdrant API key, private network, restricted collection access.
+- Distributed rate-limit store for multiple API replicas.
+- Backups for PostgreSQL and the document storage volume.
+- Ship `audit_events` to the SIEM and verify the retention purge.
+- Keep the trajectory evaluation gate and the security suite in CI.
+
+## Known limits
+
+- Privileged actions are simulated by default; the approval gate protects a stub, not real
+  infrastructure. Ticket, health and HTTP integrations are real calls only when configured.
+- Queued runs execute on a background worker. A crash is detected by the lease-based sweep, but the
+  run fails as `run_interrupted` rather than resuming mid-plan; an approved call is never executed
+  twice.
+- The ACL snapshot is taken when the run is queued. A grant revoked after that does not retract the
+  run's access; the lease-based timeout bounds how long that window can last.

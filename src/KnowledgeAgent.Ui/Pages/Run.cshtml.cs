@@ -1,0 +1,125 @@
+using KnowledgeAgent.Ui.Models;
+using KnowledgeAgent.Ui.Services;
+using Microsoft.AspNetCore.Authentication;
+using Microsoft.AspNetCore.Authentication.Cookies;
+using Microsoft.AspNetCore.Authorization;
+using Microsoft.AspNetCore.Mvc;
+using Microsoft.AspNetCore.Mvc.RazorPages;
+
+namespace KnowledgeAgent.Ui.Pages;
+
+[Authorize]
+public sealed class RunModel(ApiClient api) : PageModel
+{
+    [BindProperty(SupportsGet = true)]
+    public Guid Id { get; set; }
+
+    public AgentRunDetailDto? Detail { get; private set; }
+    public string? ErrorMessage { get; private set; }
+    public bool IsAdministrator => User.IsInRole("administrator");
+
+    public IReadOnlyList<ApprovalDto> PendingApprovals =>
+        Detail?.Approvals.Where(approval => approval.Decision == "Pending").ToArray() ?? [];
+
+    public bool CanCancel => Detail?.Run.Status is "Running" or "WaitingForApproval" or "Queued";
+
+    public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            Detail = await api.GetRunAsync(Id, cancellationToken);
+            if (Detail is null) return NotFound();
+        }
+        catch (SessionExpiredException)
+        {
+            await SignOutAsync();
+            return RedirectToPage("/SignIn");
+        }
+        catch (ApiException ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+
+        return Page();
+    }
+
+    /// <summary>
+    /// Proxies the API event stream to the browser. The bearer token stays server-side; the page
+    /// itself is authorized, and the API re-checks ownership on the stream.
+    /// </summary>
+    public async Task<IActionResult> OnGetEventsAsync(int after, CancellationToken cancellationToken)
+    {
+        HttpResponseMessage upstream;
+        try
+        {
+            upstream = await api.OpenRunEventsAsync(Id, Math.Max(0, after), cancellationToken);
+        }
+        catch (SessionExpiredException)
+        {
+            return Challenge();
+        }
+        catch (ApiException)
+        {
+            return StatusCode(502);
+        }
+
+        using (upstream)
+        {
+            if (!upstream.IsSuccessStatusCode) return StatusCode((int)upstream.StatusCode);
+
+            Response.ContentType = "text/event-stream";
+            Response.Headers.CacheControl = "no-cache";
+            await using var body = await upstream.Content.ReadAsStreamAsync(cancellationToken);
+            await body.CopyToAsync(Response.Body, cancellationToken);
+        }
+
+        return new EmptyResult();
+    }
+
+    public async Task<IActionResult> OnPostCancelAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            await api.CancelRunAsync(Id, cancellationToken);
+            return RedirectToPage("/Run", new { id = Id });
+        }
+        catch (SessionExpiredException)
+        {
+            await SignOutAsync();
+            return RedirectToPage("/SignIn");
+        }
+        catch (ApiException ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+
+        Detail = await api.GetRunAsync(Id, cancellationToken);
+        return Detail is null ? NotFound() : Page();
+    }
+
+    public async Task<IActionResult> OnPostDecideAsync(
+        Guid approvalId, string decision, string? comment, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await api.DecideAsync(Id, approvalId, decision, comment, cancellationToken);
+            return RedirectToPage("/Run", new { id = Id });
+        }
+        catch (SessionExpiredException)
+        {
+            await SignOutAsync();
+            return RedirectToPage("/SignIn");
+        }
+        catch (ApiException ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+
+        Detail = await api.GetRunAsync(Id, cancellationToken);
+        if (Detail is null) return NotFound();
+        return Page();
+    }
+
+    private Task SignOutAsync() =>
+        HttpContext.SignOutAsync(CookieAuthenticationDefaults.AuthenticationScheme);
+}

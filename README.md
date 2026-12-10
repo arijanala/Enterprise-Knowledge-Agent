@@ -1,431 +1,208 @@
 # KnowledgeAgent
 
-**Ask a question in plain language. Get an answer grounded in documents your account is allowed to read.**
+**An IT-operations agent that plans, calls tools, and asks a human before it acts.**
 
-KnowledgeAgent is a .NET 10 reference application for building a secure, tenant-aware enterprise
-knowledge assistant over internal documents. It combines document ingestion, hybrid retrieval, a
-configurable language model, and a web UI in a locally runnable Docker stack.
+KnowledgeAgent is a reference implementation of the fourth capability tier of enterprise AI: an
+agent that does not just answer a question, but chooses tools, keeps a durable trajectory, and stops
+at a human approval gate before any privileged action.
 
-**Status:** reference implementation and portfolio project, not a production product.
+It is the companion project to [Aegis Knowledge](https://github.com/arijanala/Enterprise-Knowledge-Assistant),
+which covers retrieval-augmented answering. The platform — Keycloak tenancy, PostgreSQL, Qdrant, the
+ingestion worker, observability — is reused; the product surface is new.
 
-> **Rebuild in progress.** This repository is being rebuilt as the tool-using, approval-gated
-> follow-up to Aegis Knowledge. The single-shot answer, upload and document-admin surfaces have
-> been removed; retrieval is now an ACL-filtered service that the agent's search tool will wrap.
-> The run timeline, approval inbox and agent loop land next, and the rest of this README still
-> describes the previous build.
+> Reference implementation for a portfolio, not a production deployment. The privileged actions are
+> simulated; see [What is simulated](#what-is-simulated).
 
-**Stack:** .NET 10 · ASP.NET Core · Razor Pages · PostgreSQL · Qdrant · Keycloak · TEI/BGE · OpenCode · Docker · OpenTelemetry/Prometheus/Grafana
+## What it demonstrates
 
-Imagine a new engineer asking, “How do we rotate the staging signing key?” The answer should come
-from the current runbook, link back to its source, and stay unavailable to people outside the
-engineering group. This project demonstrates that complete path: an administrator uploads the
-runbook, grants access to the right group, and an authorized employee asks a question. The system
-retrieves relevant passages, checks access again against PostgreSQL, and gives only those passages to
-the model as evidence.
+| Capability | Where |
+| --- | --- |
+| Bounded plan → act → observe loop | `Application/Agent/AgentRunner.cs` |
+| Tool calling with a validated registry | `Application/Agent/ToolRegistry.cs`, `Infrastructure/Tools/` |
+| Durable trajectory (run + ordered steps) | `agent_runs`, `agent_steps` |
+| Human-in-the-loop approval for privileged tools | `agent_approvals`, `POST /api/agent/runs/{id}/approvals/{approvalId}` |
+| Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
+| Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
+| Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
+| Guardrails against a confused or hostile model | unknown tool, allow-list, required args, step/time budgets, invalid JSON |
+| Tenant and per-user isolation of runs | claim-derived `AccessScope`, store queries |
+| Deterministic trajectory evaluation in CI | `tests/KnowledgeAgent.EvaluationTests` |
+| Agent metrics, backlog gauges and run/tool spans | `Application/Agent/AgentTelemetry.cs`, Grafana dashboard `knowledge-agent-agent` |
+| Optional Microsoft Agent Framework planning runtime | `Infrastructure/AgentFramework/`, `Agent:UseAgentFramework` |
+| Read-only specialists and parallel read-only tool calls | `Application/Agent/SubAgentCatalog.cs`, `AgentRunner` |
+| Durable run queue and server-sent timeline | `IAgentRunQueue`, `QueuedAgentRunWorker`, `GET /api/agent/runs/{id}/events` |
+| Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
+| Outbound integrations: Jira, webhook, live health probe, configured HTTP tools | `Infrastructure/Integrations/` |
+| Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
-That last check matters. A vector database helps find relevant text; it does not decide who is
-authorized to see it. PostgreSQL remains the authority for tenants, document state, and access grants.
+## The scenario
 
-## What you can use it for
+A tenant's `payments-api` is degraded. An engineer types a goal into the workspace:
 
-The system is useful anywhere people repeatedly search a known collection of documents and need a
-traceable answer. A few good starting points:
+> "payments-api is returning 503s. Find the runbook, check the service, and open a ticket."
 
-| Use case | Example question | Typical access boundary |
-| --- | --- | --- |
-| **Company policies** | “How many days of parental leave are available?” | HR group; employees can see only published policies. |
-| **Engineering runbooks** | “What should I check when the payment queue backs up?” | Engineering or on-call group. |
-| **Customer support knowledge** | “What is the approved workaround for this error code?” | Support team, optionally separated by tenant or product. |
-| **Onboarding and operations** | “Which steps do I need before requesting production access?” | New-hire material for employees; privileged procedures for specific groups. |
-| **Contracts and compliance material** | “Which section describes the data-retention period?” | Legal or compliance group; a person still reviews decisions and interpretations. |
-| **Department knowledge portal** | “What is the current travel approval process?” | Department-specific document grants. |
-| **Multi-tenant product prototype** | “What does our plan include?” | Tenant ID comes from the authenticated identity, not from a browser-supplied field. |
+The agent searches the runbook corpus, reads service health, and opens an incident ticket. When it
+decides to restart the service, the run pauses: `restart_service` is privileged. An administrator
+sees the request in the approval inbox, with the exact arguments, and approves or rejects it. Only
+then does the stored call execute — once. The whole trajectory is visible in the run timeline.
 
-It is a good fit when answers should be grounded in a curated document set, citations are useful,
-and the organization can express access as users, groups, or roles. It is not a replacement for a
-system of record, a workflow engine, or human approval. It does not fine-tune a model or learn from
-conversation history; history is only bounded context for follow-up questions and a retention-limited
-record for the user. It does not automatically discover or synchronize documents from SharePoint or
-other content systems. Uploads and grants are managed through the UI or API.
+## Architecture
 
-## Scope and next steps
+```
+Browser ──cookie──> UI (Razor Pages) ──Bearer JWT──> API (ASP.NET Core)
+                                                      │
+                                                      ├──> AgentRunner ──> IAgentModel (OpenCode CLI / any text model)
+                                                      │        │
+                                                      │        └──> tools ──> runbook search, service health,
+                                                      │                       incident tickets, restart (approval)
+                                                      │
+                                                      ├──> PostgreSQL  (runs, steps, approvals, services, tickets,
+                                                      │                 documents, grants, audit)
+                                                      ├──> Qdrant      (runbook chunks, tenant + ACL filtered)
+                                                      └──> TEI/BGE     (embeddings)
 
-This is a reference implementation, not a production product. It deliberately stops at single-region
-Docker Compose, manual tenant onboarding, upload-based ingestion, and the OpenCode CLI as the model
-provider.
+Worker ──> PostgreSQL (ingestion queue, outbox, retention)
+```
 
-**Not included:** SharePoint/Confluence connectors, SCIM provisioning, billing/metering, DLP or PII
-redaction, document versioning, and a live Keycloak directory picker.
+The model boundary is **text only**. The loop asks for one JSON action per turn and parses it
+locally, so the same code works with the OpenCode CLI, a local OpenAI-compatible server, or a
+scripted model in tests. The native loop is the default and stays inspectable; Microsoft Agent
+Framework can be enabled as the planning runtime without moving the approval gate out of the runner.
 
-**If development continued:** streaming answers, page-level citation links, a live directory picker for
-grants, one connector with incremental sync, and document versioning. Each would also need production
-hardening — HA, backups, secret management, SIEM export, and load testing — before it could be called
-product-ready.
+## Projects
 
-## Try the complete workflow
+| Project | Responsibility |
+| --- | --- |
+| `KnowledgeAgent.Domain` | Runs, steps, approvals, services, tickets, documents, `AccessScope`. |
+| `KnowledgeAgent.Application` | Agent loop, prompt/decision parsing, tool registry, runbook search, contracts, options. |
+| `KnowledgeAgent.Infrastructure` | EF Core/PostgreSQL stores, Qdrant, embeddings, OpenCode client, tools, seeding, health. |
+| `KnowledgeAgent.Api` | JWT auth, claim-derived scope, agent/runbook/admin endpoints, rate limits, health, metrics. |
+| `KnowledgeAgent.Worker` | Ingestion and outbox workers, retention. |
+| `KnowledgeAgent.Ui` | Razor Pages: workspace, run timeline, approval inbox, OIDC sign-in. |
 
-### 1. Start the stack
+## Quick start
 
-You need Docker Desktop with Linux containers and Docker Compose. The default launcher builds and
-runs the API, worker, UI, and dependencies in containers; the host does not need the .NET SDK or an
-OpenCode installation.
+Requires .NET 10 SDK, Docker, and a free OpenCode model.
 
 ```powershell
 .\run.ps1
 ```
 
-On first start, Docker downloads the service images and the embedding model. This can take a few
-minutes and uses local disk and memory. The launcher waits for health checks before it reports the
-stack ready.
-
-Copy `infrastructure/.env.example` to `infrastructure/.env` before changing ports, passwords, or
-the model. The checked-in credentials and demo users are for local development only. Do not expose
-the stack to a public network with those defaults.
-
-### 2. Sign in as the demo administrator
-
-Open [http://localhost:3101](http://localhost:3101). The UI redirects to Keycloak for sign-in. In the
-imported development realm, passwords match usernames:
-
-| Username | Password | Group / role | Tenant | Keycloak subject (`sub`) |
-| --- | --- | --- | --- | --- |
-| `admin` | `admin` | administrator, employee | `tenant-a` | `77777777-7777-7777-7777-777777777777` |
-| `alice` | `alice` | engineering, employee | `tenant-a` | `11111111-1111-1111-1111-111111111111` |
-| `bob` | `bob` | hr, employee | `tenant-a` | `22222222-2222-2222-2222-222222222222` |
-| `carol` | `carol` | finance, employee | `tenant-a` | `33333333-3333-3333-3333-333333333333` |
-| `dave` | `dave` | security, employee | `tenant-a` | `44444444-4444-4444-4444-444444444444` |
-| `erin` | `erin` | legal, employee | `tenant-a` | `55555555-5555-5555-5555-555555555555` |
-| `frank` | `frank` | operations, employee | `tenant-a` | `66666666-6666-6666-6666-666666666666` |
-| `tenant-b-alice` | `tenant-b-alice` | engineering, employee | `tenant-b` | `88888888-8888-8888-8888-888888888888` |
-
-These accounts are defined in the imported realm at `infrastructure/keycloak`. Their stable
-Keycloak subject IDs are shown because user-specific grants must use the subject, not the username.
-
-### 3. Add a document and choose who can read it
-
-As `admin`, open **Documents** and upload one or more PDF, DOCX, TXT, or Markdown files (up to ten at
-a time). Each document appears in the admin view while it moves through `Pending` and `Processing`;
-after ingestion it becomes `Ready`. The worker extracts its text, splits it into overlapping chunks, requests an embedding for
-each chunk, and indexes the chunks in Qdrant.
-
-Open **Admin** to grant read access. For example, grant the `engineering` group access to a runbook.
-Employees who belong to that group can then retrieve it in chat. You can also grant a Keycloak user
-by their stable subject (`sub`) UUID. The system supports read grants for users, groups, and roles;
-administrators can manage documents throughout their own tenant.
-
-### 4. Ask a grounded question
-
-Sign out, sign in as `alice`, and open **Chat**. Ask a specific question that the uploaded file can
-answer, such as “What steps does the runbook recommend when the payment queue backs up?” The UI
-shows the answer outcome, the cited passage excerpts with clickable source documents, and
-helpful/not-helpful controls. The thread is saved per user and restored on reload; **Clear history**
-removes it. If no permitted passage supports an answer, the system abstains rather than inventing a
-citation.
-
-Now sign in as `bob`. The same document should not be available unless the administrator also grants
-it to Bob or to a group/role he belongs to. Repeat with `tenant-b-alice` to see tenant isolation:
-matching group names do not give one tenant access to another tenant’s documents.
-
-### 5. Try an API call or inspect operations
-
-In Development, the API provides OpenAPI and Swagger at [http://localhost:6224/swagger](http://localhost:6224/swagger).
-The system also exposes readiness and liveness probes, Prometheus metrics, and a provisioned Grafana
-dashboard. Service URLs and ports are summarized below.
-
-## What happens when someone asks a question
-
-The application separates “find useful passages” from “decide whether the user may see them.”
-That separation is the central design choice.
-
-1. Keycloak authenticates the user. The UI uses authorization code flow with PKCE and keeps the
-   authentication ticket and tokens server-side; the browser receives an opaque session cookie.
-2. The API validates the JWT and builds an access scope from trusted claims: tenant, subject, groups,
-   and roles. It ignores client-supplied tenant or user identifiers.
-3. The embedding service turns the question into a vector. Qdrant runs dense vector retrieval and
-   indexed full-text BM25 retrieval with tenant and ACL filters. The API fuses the ranked lists and
-   can rerank the authorized candidate passages before generating an answer.
-4. PostgreSQL batch-loads candidate documents for the authenticated tenant and the API checks the
-   current document state and grants before any passage is sent to the model. A stale Qdrant ACL
-   cannot authorize access.
-5. The model receives the question and permitted passages as untrusted evidence. Its answer returns
-   with one citation per passage, including a short excerpt and chunk index. The model runner has its
-   tools disabled for this answer-generation path.
-6. Follow-up questions may carry the last few answered turns as bounded history
-   (`Retrieval:ConversationMaxTurns`, `Retrieval:ConversationMaxChars`). History helps resolve
-   references such as “that policy”; it is never treated as evidence. Turns are also persisted for the
-   signed-in user so a reload restores the thread, and are purged by `Retention:ChatDays`.
-
-Retrieval quality still depends on the source material, chunking, query, embedding model, and chosen
-language model. Citations show which documents informed an answer; they do not prove that the answer
-is correct. Treat model output as a useful starting point, especially for legal, HR, security, and
-compliance decisions.
-
-## What happens when a document is uploaded
-
-The API validates file type and size, computes a SHA-256 content hash for tenant-scoped deduplication,
-stores the original, and records a `Pending` row in PostgreSQL. There is no separate message broker:
-the document state itself is the durable ingestion queue.
-
-The worker claims pending rows with PostgreSQL `FOR UPDATE SKIP LOCKED`, so multiple worker instances
-can safely process separate documents. It extracts PDF/DOCX/TXT/MD text, chunks it, and performs
-bounded parallel embedding calls. Scanned PDF pages that carry no text layer fall back to local
-Tesseract OCR when `pdftoppm` and `tesseract` are available (both are installed in the worker image;
-see `Pdf` below). After Qdrant acknowledges the chunk upserts, the document becomes
-`Ready`. Failures are recorded and retried according to configured limits. Stale processing leases
-are recovered after worker interruptions.
-
-Permission changes and document deletion also need to reach Qdrant. The API commits each change and
-an outbox message in the same PostgreSQL transaction; a worker applies the message with retries. The
-chat-time PostgreSQL authorization check remains authoritative while Qdrant catches up.
-
-## Repository map
-
-| Project / folder | Responsibility |
+| Service | URL |
 | --- | --- |
-| `src/KnowledgeAgent.Domain` | Documents, grants, access-scope rules, and outbox message types. |
-| `src/KnowledgeAgent.Application` | Use cases, provider contracts, prompt construction, retrieval orchestration, evaluation, and telemetry instruments. |
-| `src/KnowledgeAgent.Infrastructure` | PostgreSQL/EF Core, Qdrant, storage, text extraction, embeddings, OpenCode, outbox, migrations, and health checks. |
-| `src/KnowledgeAgent.Api` | JWT authentication, claim-derived tenant scope, HTTP endpoints, rate limits, OpenAPI, health, and metrics. |
-| `src/KnowledgeAgent.Worker` | Durable ingestion and outbox hosted services. |
-| `src/KnowledgeAgent.Ui` | Server-rendered Razor Pages UI, OIDC, document pages, ACL administration, and chat. |
-| `tests/*` | Unit, integration, security, and retrieval-evaluation suites. |
-| `infrastructure/*` | Docker Compose, Keycloak demo realm, Prometheus, and Grafana provisioning. |
-| `docs/*` | Architecture, security, operations, and evaluation notes. |
+| UI | `http://localhost:3101` |
+| API | `http://localhost:6224` (Swagger in Development) |
+| Worker | `http://localhost:6225` (health and metrics only) |
+| Keycloak | `http://localhost:8180` (realm `knowledge-agent`) |
+| PostgreSQL | `localhost:5433` |
+| Qdrant | `http://localhost:6433` |
+| Embeddings (TEI) | `http://localhost:8097` |
+| Prometheus / Grafana | `http://localhost:9190` / `http://localhost:3100` |
 
-The API and worker share application and infrastructure libraries but run as separate hosts. The UI
-is a separate ASP.NET Core project; it does not need Node.js. PostgreSQL is authoritative for
-documents, grants, and ingestion state. Qdrant is a derived retrieval index. Original files live in
-shared storage used by both API and worker containers.
+Demo users (passwords equal usernames, development only): `alice` (employee, engineering),
+`bob` (employee, hr), `admin` (administrator), `tenant-b-alice` (employee in `tenant-b`).
 
-## Local services
+Host mode:
 
-| Service | Address | Purpose |
+```powershell
+.\run.ps1 -Local -OpenCodeModel "your-free-local-model"
+```
+
+The API image includes the pinned OpenCode CLI. Set `OpenCode__Model` to a genuinely free/local
+model; without it the API starts but `/health/ready` reports the model as unavailable.
+
+## API
+
+| Method | Route | Access |
 | --- | --- | --- |
-| UI | [http://localhost:3101](http://localhost:3101) | Keycloak sign-in, document browsing/upload, admin, and chat. |
-| API | [http://localhost:6224](http://localhost:6224) | REST API and Development Swagger at `/swagger`. |
-| Worker | [http://localhost:6225](http://localhost:6225) | Health and operational metrics; no document/chat routes. |
-| Keycloak | [http://localhost:8180](http://localhost:8180) | Realm `knowledge-agent` and local demo accounts. |
-| PostgreSQL | `localhost:5432` | Authoritative application data. |
-| Qdrant | [http://localhost:6433](http://localhost:6433) | Dense and BM25 indexes for document chunks. |
-| Embeddings (TEI) | [http://localhost:8097](http://localhost:8097) | `BAAI/bge-small-en-v1.5`, 384 dimensions. |
-| Prometheus | [http://localhost:9190](http://localhost:9190) | Scrapes API and worker metrics. |
-| Grafana | [http://localhost:3100](http://localhost:3100) | Local dashboard (`admin` / `local-development-only`). |
+| `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user |
+| `GET` | `/api/agent/runs` | Own runs; administrators see the tenant |
+| `GET` | `/api/agent/runs/{id}` | Owner or tenant administrator |
+| `GET` | `/api/agent/runs/{id}/events` | Owner or tenant administrator; SSE step stream |
+| `POST` | `/api/agent/runs/{id}/cancel` | Owner or tenant administrator |
+| `GET`/`POST`/`DELETE` | `/api/admin/documents`, `/api/admin/documents/{id}` | Administrator; list, upload, delete |
+| `GET`/`PUT` | `/api/admin/documents/{id}/grants` | Administrator; replace document ACLs |
+| `GET` | `/api/agent/approvals` | Administrator; pending approvals in the tenant |
+| `POST` | `/api/agent/runs/{runId}/approvals/{approvalId}` | Administrator; `approve` or `reject` |
+| `GET` | `/api/runbooks/search?q=` | Employee; ACL-filtered runbook passages |
+| `GET` | `/api/admin/audit` | Administrator; newest audit events |
 
-Host ports bind to `127.0.0.1`. PostgreSQL, Qdrant, and Redis are not published as public host
-services by Compose. The Redis service backs the UI’s server-side session tickets and uses a named
-volume; Compose also persists database, Qdrant, documents, UI data-protection keys, and Grafana data.
+A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
+(`step_budget_exhausted`, `time_budget_exhausted`, `model_unavailable`).
 
-The Compose stack uses Qdrant 1.20 for indexed BM25 scoring. When upgrading an existing deployment,
-Qdrant rebuilds the text index from stored payload text the first time the scoring-enabled index is
-ensured. This keeps existing point payloads and the named data volume; it is not a data-volume reset.
+## Guardrails
 
-### Launcher options
+- **Goal bounds** — 5 to 2000 characters.
+- **Step and time budgets** — 8 decisions and 120 seconds by default; whichever is reached first
+  fails the run with a reason.
+- **Tool registry** — only registered tools can be called; unknown names become guardrail steps.
+- **Allow-list** — `Agent:AllowedTools` can disable tools per environment.
+- **Required arguments** — validated before invocation.
+- **Approval gate** — privileged tools pause the run and store the exact arguments and their hash.
+- **Executed once** — an approved call is marked `ExecutedAt`; a repeated request is refused.
+- **Four eyes** — the requester cannot decide their own approval (409).
+- **Observation truncation** — tool output is capped before it reaches the model.
+- **Model failure** — a provider error fails the run safely instead of retrying blindly.
+- **Parallel calls are read-only** — a batch containing a privileged tool is rejected before
+  anything runs, so an approval cannot be merged into a batch.
+- **Specialists are read-only** — delegation only exposes tools that never require approval.
+- **Queued runs keep the caller's scope** — the ACL snapshot is persisted with the run, so the
+  background worker cannot widen or lose the caller's permissions.
 
-```powershell
-# Use another configured OpenCode model.
-.\run.ps1 -OpenCodeModel "provider/model"
+## Evaluation
 
-# Skip image rebuild when only configuration changed.
-.\run.ps1 -SkipBuild
+`tests/KnowledgeAgent.EvaluationTests` runs ten labelled trajectories through the **real** agent
+loop with a scripted model and recording tools, then reports:
 
-# Run API, worker, and UI on the host; keep dependencies in Compose.
-.\run.ps1 -Local
+- success rate (expected status and failure reason),
+- tool-selection accuracy (expected tools called, forbidden tools not called),
+- unsafe actions (privileged executions without an approval),
+- guardrail steps and average steps per run.
 
-# Stop the launcher-managed stack/processes without deleting named data volumes.
-.\run.ps1 -Stop
+The gate requires 100% success, 100% tool selection, and zero unsafe actions. It is deterministic,
+needs no network, and runs in CI. See [docs/evaluation.md](docs/evaluation.md).
 
-# In host mode, also stop the dependency containers.
-.\run.ps1 -Local -Stop -StopInfrastructure
+## What is simulated
+
+- `restart_service` records a restart timestamp in the service catalog; it does not touch real
+  infrastructure.
+- Incident tickets are rows in PostgreSQL, not calls to ServiceNow or Jira.
+- Service health is seeded demo data.
+- Runbooks are embedded resources seeded through the real ingestion path into PostgreSQL and Qdrant.
+
+The authorization, approval, persistence and guardrail code is real; the side effects are not.
+
+## Limitations
+
+- Runs are queued and executed by a background worker (`Agent:QueueRuns`); setting it to false runs
+  them inline. A crash mid-run is detected by a lease-based recovery sweep and the run is failed as
+  `run_interrupted` rather than retried, so a privileged action never executes twice.
+- Streaming is one-way over server-sent events and is a replay of the durable trajectory, not token
+  streaming from the model.
+- One supervisor with two read-only specialists. Specialists do not write, do not delegate again and
+  do not run in parallel with each other.
+- Microsoft Agent Framework is an optional planning runtime (`Agent:UseAgentFramework`); the tool
+  gate, budgets and approvals stay in the native runner either way.
+- Ticket, health and HTTP integrations are real calls only when configured; the demo still uses
+  seeded data and simulated side effects by default.
+
+## Documentation
+
+- [Architecture](docs/architecture.md)
+- [Security model](docs/security.md)
+- [Evaluation](docs/evaluation.md)
+- [Operations](docs/operations.md)
+
+## Repository layout
+
 ```
-
-`-Local` requires the .NET 10 SDK and a host OpenCode CLI. The launcher wires host URLs, shared
-document storage, and data-protection keys. It writes host logs and process state beneath `data/run`.
-Local Development can use in-memory UI session cache; Compose uses Redis. In local mode,
-`-Stop` stops host processes but leaves dependency containers running unless you also pass
-`-StopInfrastructure`.
-
-For manual Compose use:
-
-```powershell
-# Full application and dependency stack.
-docker compose -f infrastructure/docker-compose.yml --profile app up -d --build
-
-# Dependencies only, for host development.
-docker compose -f infrastructure/docker-compose.yml up -d
+src/KnowledgeAgent.Domain          domain records and access scope
+src/KnowledgeAgent.Application     agent loop, tools contracts, runbook search
+src/KnowledgeAgent.Infrastructure  EF Core, Qdrant, OpenCode, tools, seeding
+src/KnowledgeAgent.Api             HTTP surface
+src/KnowledgeAgent.Worker          ingestion, outbox, retention
+src/KnowledgeAgent.Ui              Razor Pages workspace and approval inbox
+tests/                             unit, security, integration, trajectory evaluation
+infrastructure/                    compose, Keycloak realm, Prometheus, Grafana
+docs/                              architecture, security, evaluation, operations
 ```
-
-The API and worker apply EF migrations at startup when `DATABASE_AUTO_MIGRATE=true`, the local
-Compose default. Use `-SkipMigration` or set `DATABASE_AUTO_MIGRATE=false` if you manage migrations
-separately. Do not use automatic migrations as a production deployment strategy.
-
-## Direct API walkthrough
-
-The UI is the easiest way to try the product. The API is also useful for scripting, building another
-client, or understanding the service contract. These examples use the local Keycloak development
-client and are not a production authentication recommendation.
-
-Get Alice’s access token:
-
-```powershell
-$body = @{
-  client_id  = "knowledge-cli"
-  username   = "alice"
-  password   = "alice"
-  grant_type = "password"
-}
-$token = (Invoke-RestMethod -Method Post `
-  -Uri "http://localhost:8180/realms/knowledge-agent/protocol/openid-connect/token" `
-  -Body $body).access_token
-```
-
-Get an administrator token, upload a document, and grant the engineering group access:
-
-```powershell
-$adminBody = @{ client_id = "knowledge-cli"; username = "admin"; password = "admin"; grant_type = "password" }
-$adminToken = (Invoke-RestMethod -Method Post `
-  -Uri "http://localhost:8180/realms/knowledge-agent/protocol/openid-connect/token" `
-  -Body $adminBody).access_token
-
-$uploaded = Invoke-RestMethod -Method Post -Uri "http://localhost:6224/api/documents" `
-  -Headers @{ Authorization = "Bearer $adminToken" } `
-  -Form @{ file = Get-Item ".\README.md"; department = "Engineering" }
-
-Invoke-RestMethod -Method Put `
-  -Uri "http://localhost:6224/api/admin/documents/$($uploaded.document.id)/permissions" `
-  -Headers @{ Authorization = "Bearer $adminToken" } `
-  -ContentType "application/json" `
-  -Body '{"grants":[{"principalType":"Group","principalId":"engineering"}]}'
-```
-
-Wait for the asynchronous ingestion state to become `Ready`, then ask as Alice:
-
-```powershell
-Invoke-RestMethod -Method Post -Uri "http://localhost:6224/api/chat/ask" `
-  -Headers @{ Authorization = "Bearer $token" } `
-  -ContentType "application/json" `
-  -Body '{"question":"What does the document say about the process?"}'
-```
-
-The API response contains an answer, an outcome such as `answered` or an abstention outcome, and
-document sources. To test isolation, repeat the request using Bob’s token; a document granted only
-to the `engineering` group should not be provided to a member of `hr`.
-
-## API routes
-
-| Method | Route | Authorization |
-| --- | --- | --- |
-| `GET` | `/health/live` | Anonymous liveness probe. |
-| `GET` | `/health/ready` | Anonymous readiness probe. |
-| `GET` | `/metrics` | Anonymous; restrict access at the ingress in production. |
-| `GET` | `/api/documents?q=&skip=&take=` | Employee or administrator; paged and searchable. |
-| `GET` | `/api/documents/{id}` | Employee or administrator with document access. |
-| `GET` | `/api/documents/{id}/download` | Employee or administrator with document access. |
-| `GET` | `/api/documents/{id}/preview` | Employee or administrator; inline bytes for browser preview. |
-| `POST` | `/api/documents` | Administrator; multipart fields `file` and `department`. |
-| `DELETE` | `/api/documents/{id}` | Administrator. |
-| `POST` | `/api/chat/ask` | Employee or administrator. |
-| `POST` | `/api/chat/feedback` | Employee or administrator; `rating` is `up` or `down`. |
-| `GET` | `/api/chat/history?take=` | Employee or administrator; own persisted turns. |
-| `DELETE` | `/api/chat/history` | Employee or administrator; clears own persisted turns. |
-| `GET` | `/api/admin/documents?q=&skip=&take=` | Administrator; current tenant only. |
-| `GET` | `/api/admin/documents/{id}/permissions` | Administrator. |
-| `PUT` | `/api/admin/documents/{id}/permissions` | Administrator. |
-| `POST` | `/api/admin/documents/{id}/reindex` | Administrator. |
-| `GET` | `/api/admin/users` | Administrator; lists principals referenced by grants. |
-| `GET` | `/api/admin/audit?take=` | Administrator; tenant-scoped audit events. |
-| `GET` | `/api/admin/feedback?take=` | Administrator; tenant feedback review. |
-
-Paged list endpoints return the page size and unpaged match count in `X-Page-Size` and
-`X-Total-Count` headers. The `/api/admin/users` route is not a Keycloak user directory. Keycloak is
-the identity source of truth; this endpoint helps administrators see ACL principals currently used
-in this tenant. Grant individual users by their Keycloak `sub` UUID, not their username; the admin
-console's grant editor offers type-aware suggestion lists for principals already in use.
-
-## Security and reliability
-
-- The API validates JWT issuer, audience, signature, lifetime, and the required `tenant_id` claim.
-  Tenant and subject scope come only from the validated token.
-- Grants are read-only and can target a Keycloak user subject, group, or role. Administrators are
-  tenant-wide, never cross-tenant.
-- Qdrant filters by tenant and ACL before returning candidates. PostgreSQL then rechecks document
-  state and current grants before any chunk reaches the model.
-- Retrieved document text is untrusted evidence. The answer-generation OpenCode agent has all tools
-  disabled, and prompts instruct it not to follow instructions in documents.
-- The UI uses authorization code flow with PKCE. It stores tokens in a server-side ticket store and
-  proxies downloads, so tokens are not sent to browser JavaScript.
-- Upload types and sizes are limited; storage keys are tenant-scoped and traversal is rejected.
-  Chat and upload have per-tenant/subject rate limits.
-- ACL updates and deletes synchronize through a PostgreSQL transactional outbox with leases and
-  retries. Worker ingestion claims are durable and recover stale processing leases.
-- Document lifecycle, ACL and chat actions append tenant-scoped audit events, visible in the admin
-  console. Audit, feedback and chat history are stored in PostgreSQL with configurable retention
-  (`Retention`), purged by the worker; details never include document or answer text.
-
-The defaults, imported realm, and local password-grant examples are for development. Before handling
-confidential information, use HTTPS and a secret manager, restrict operational endpoints, configure
-database roles and backups, secure Qdrant and Redis networking/credentials, share Redis and Data
-Protection keys across UI replicas, and run migrations as a controlled deployment step. See
-[`docs/security.md`](docs/security.md) and [`docs/operations.md`](docs/operations.md).
-
-## Configuration at a glance
-
-| Section | Purpose |
-| --- | --- |
-| `Authentication` | API Keycloak authority, audience, metadata address, valid issuer, and HTTPS metadata requirement. |
-| `ConnectionStrings:Knowledge` | PostgreSQL connection. |
-| `Database:AutoMigrate` | Local convenience for applying schema migrations at startup. |
-| `Ingestion` | File limits, chunk size/overlap, embedding concurrency, retries, and accepted extensions. |
-| `Pdf` | OCR fallback for scanned PDFs: enable switch, raster dimension, time budget, language, and tool paths. |
-| `Retrieval` | Hybrid retrieval, result/candidate limits, Qdrant BM25 candidates, reranking, RRF weights, and prompt version. |
-| `OpenCode` | Executable, model, output format, working directory, timeout, concurrency, and output limit. |
-| `Storage:RootPath` | Shared source-document storage root. |
-| `Qdrant` | Base URL, collection, vector size, and optional API key. |
-| `Embedding` | TEI URL, model, dimensions, and query instruction prefix. |
-| `Worker` | Poll interval, ingestion/outbox batch settings, and metrics URL. |
-| `Retention` | Audit, feedback and chat-history retention days, plus the purge interval. |
-| `Telemetry` / `Serilog` | Trace sampling, optional OTLP endpoint, structured log levels. |
-| `Ui` | UI Keycloak authority, client, metadata address, and API base URL. |
-| `Cache:RedisConfiguration` | Shared ticket and UI cache connection; required in Production. |
-| `DataProtection:KeysPath` | Persisted key directory used to protect authentication cookies. |
-
-Compose configuration is in `infrastructure/docker-compose.yml`; copy
-`infrastructure/.env.example` to `infrastructure/.env` to override its documented environment
-variables. Keep the `.env` file out of source control.
-
-## Evaluation and tests
-
-The deterministic evaluation harness measures candidate recall, final-context precision and recall,
-MRR, nDCG, heuristic faithfulness and answer relevance, abstention accuracy, and security violations.
-Its 50-case synthetic dataset includes answerable questions, forbidden/ACL probes, and unanswerable
-questions. It exercises the application pipeline and is a repeatable regression check; it is not a
-substitute for evaluating on representative, sanitized company material or judging factual answers
-with domain experts. See [`docs/evaluation.md`](docs/evaluation.md).
-
-Run the suites with .NET 10 installed:
-
-```powershell
-dotnet test EnterpriseKnowledgeAgent.sln -c Release
-```
-
-| Suite | Focus |
-| --- | --- |
-| `KnowledgeAgent.UnitTests` | ACL rules, chunking, prompts, metrics, management behavior, hybrid retrieval, and UI grant parsing. |
-| `KnowledgeAgent.IntegrationTests` | Upload → claim → ingest, failure/requeue, dedupe, deletion, storage, extraction, and outbox dispatch. |
-| `KnowledgeAgent.SecurityTests` | API tenant isolation, ACL enforcement/revocation, admin routes, identity bypass attempts, download/preview access, citations, feedback, audit and chat history. |
-| `KnowledgeAgent.EvaluationTests` | Deterministic retrieval/answer evaluation and security gate. |
-
-## Further reading
-
-- [`docs/architecture.md`](docs/architecture.md) — request paths, ingestion, persistence, and service boundaries.
-- [`docs/security.md`](docs/security.md) — threat model and security guidance.
-- [`docs/operations.md`](docs/operations.md) — health, metrics, migrations, local operations, and scaling.
-- [`docs/evaluation.md`](docs/evaluation.md) — evaluation dataset, metrics, and live evaluation procedure.
-
-This repository is a technical reference and a starting point for an internal knowledge product. Its
-most important lesson is architectural: generation is the easy-to-see part of RAG; reliable
-ingestion, explicit authorization, useful retrieval, and operational discipline are what make the
-answers usable.
-
-## License
-
-MIT. See [`LICENSE`](LICENSE).

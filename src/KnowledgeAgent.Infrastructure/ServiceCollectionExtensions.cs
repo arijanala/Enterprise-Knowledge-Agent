@@ -1,0 +1,235 @@
+using KnowledgeAgent.Application;
+using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
+using KnowledgeAgent.Application.Prompts;
+using KnowledgeAgent.Application.Runbooks;
+using KnowledgeAgent.Infrastructure.Integrations;
+using KnowledgeAgent.Infrastructure.Tools;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.Options;
+
+namespace KnowledgeAgent.Infrastructure;
+
+public static class ServiceCollectionExtensions
+{
+    public static IServiceCollection AddKnowledgeInfrastructure(this IServiceCollection services, IConfiguration configuration)
+    {
+        services.AddOptions<IngestionOptions>().Bind(configuration.GetSection(IngestionOptions.SectionName))
+            .Validate(o => o.MaxFileBytes > 0 && o.ChunkSizeChars >= 200 && o.ChunkOverlapChars >= 0 && o.ChunkOverlapChars < o.ChunkSizeChars,
+                "Ingestion chunk and file limits are invalid.")
+            .ValidateOnStart();
+        services.AddOptions<RetrievalOptions>().Bind(configuration.GetSection(RetrievalOptions.SectionName))
+            .Validate(o => o.DefaultLimit > 0 && o.MaxLimit >= o.DefaultLimit &&
+                           o.CandidateMultiplier is >= 1 and <= 10 && o.MaxCandidateChunks >= o.MaxLimit &&
+                           o.MaxKeywordCandidates is >= 20 and <= 5000 && o.RrfRankConstant > 0 &&
+                           o.RerankWeight is >= 0.1 and <= 5,
+                "Retrieval limits, candidate pool or fusion settings are invalid.")
+            .ValidateOnStart();
+        services.AddOptions<RerankingOptions>().Bind(configuration.GetSection(RerankingOptions.SectionName))
+            .Validate(o => o.Provider is "bm25" or "tei",
+                "Reranking provider must be 'bm25' or 'tei'.")
+            .Validate(o => o.Provider != "tei" ||
+                           (Uri.TryCreate(o.BaseUrl, UriKind.Absolute, out _) &&
+                            !string.IsNullOrWhiteSpace(o.Model) &&
+                            o.TimeoutSeconds is >= 1 and <= 60 &&
+                            o.MaxCandidates is >= 1 and <= 100),
+                "The TEI reranker needs an absolute base URL, a model, a valid timeout and a candidate limit.")
+            .ValidateOnStart();
+        services.AddOptions<PdfOptions>().Bind(configuration.GetSection(PdfOptions.SectionName))
+            .Validate(o => o.OcrMaxDimension is >= 600 and <= 5000 &&
+                           o.OcrTimeoutSeconds is >= 1 and <= 600 &&
+                           IsValidOcrLanguage(o.OcrLanguage) &&
+                           !string.IsNullOrWhiteSpace(o.PdfToPpmPath) &&
+                           !string.IsNullOrWhiteSpace(o.TesseractPath),
+                "PDF OCR settings are invalid.")
+            .ValidateOnStart();
+        services.AddOptions<OpenCodeOptions>().Bind(configuration.GetSection(OpenCodeOptions.SectionName))
+            .Validate(o => o.TimeoutSeconds is >= 5 and <= 600 && o.MaxConcurrency is >= 1 and <= 16 && o.MaxOutputChars > 0 && (o.Format.Equals("json", StringComparison.OrdinalIgnoreCase) || o.Format.Equals("text", StringComparison.OrdinalIgnoreCase)),
+                "OpenCode timeout, concurrency, output limit or format is invalid.")
+            .ValidateOnStart();
+        services.AddOptions<StorageOptions>().Bind(configuration.GetSection(StorageOptions.SectionName));
+        services.AddOptions<QdrantOptions>().Bind(configuration.GetSection(QdrantOptions.SectionName))
+            .Validate(o => o.VectorSize > 0 && !string.IsNullOrWhiteSpace(o.CollectionName), "Qdrant configuration is invalid.")
+            .ValidateOnStart();
+        services.AddOptions<EmbeddingOptions>().Bind(configuration.GetSection(EmbeddingOptions.SectionName))
+            .Validate(o => o.Dimensions > 0 && !string.IsNullOrWhiteSpace(o.ModelId), "Embedding configuration is invalid.")
+            .ValidateOnStart();
+        services.AddOptions<WorkerOptions>().Bind(configuration.GetSection(WorkerOptions.SectionName));
+        services.AddOptions<AgentOptions>().Bind(configuration.GetSection(AgentOptions.SectionName))
+            .Validate(o => o.MaxSteps is >= 1 and <= 20 &&
+                           o.TimeoutSeconds is >= 5 and <= 600 &&
+                           o.MaxObservationChars is >= 200 and <= 20_000 &&
+                           o.MaxGoalChars is >= 100 and <= 10_000 &&
+                           o.AllowedTools.Length <= 32 &&
+                           o.RunLeaseSeconds > o.TimeoutSeconds && o.RunLeaseSeconds <= 86_400 &&
+                           o.RecoveryIntervalSeconds is >= 5 and <= 3_600 &&
+                           o.QueuePollSeconds is >= 1 and <= 30,
+                "Agent step, time or size budgets are invalid; the run lease must exceed the run timeout.")
+            .ValidateOnStart();
+        services.AddOptions<PromptOptions>().Bind(configuration.GetSection(PromptOptions.SectionName));
+        services.AddSingleton<IPromptRegistry, PromptRegistry>();
+        services.AddOptions<IntegrationOptions>().Bind(configuration.GetSection(IntegrationOptions.SectionName))
+            .Validate(o => !o.Jira.Enabled ||
+                           (Uri.TryCreate(o.Jira.BaseUrl, UriKind.Absolute, out _) &&
+                            !string.IsNullOrWhiteSpace(o.Jira.ProjectKey) &&
+                            !string.IsNullOrWhiteSpace(o.Jira.UserEmail) &&
+                            !string.IsNullOrWhiteSpace(o.Jira.ApiToken)),
+                "Jira is enabled but its base URL, project key, user email or API token is missing.")
+            .Validate(o => !o.TicketWebhook.Enabled || Uri.TryCreate(o.TicketWebhook.Url, UriKind.Absolute, out _),
+                "The ticket webhook is enabled without an absolute URL.")
+            .Validate(o => !o.Health.Enabled ||
+                           (Uri.TryCreate(o.Health.BaseUrl, UriKind.Absolute, out _) &&
+                            o.Health.TimeoutSeconds is >= 1 and <= 30),
+                "The health probe is enabled without an absolute base URL or a valid timeout.")
+            .Validate(o => o.ExternalTools.Select(tool => tool.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() ==
+                           o.ExternalTools.Length,
+                "External tool names must be unique.")
+            .Validate(o => o.ExternalTools.All(tool =>
+                    !string.IsNullOrWhiteSpace(tool.Name) &&
+                    tool.Name.Length <= 64 &&
+                    tool.Name.All(c => char.IsLetterOrDigit(c) || c is '_' or '-') &&
+                    !string.IsNullOrWhiteSpace(tool.Description) &&
+                    Uri.TryCreate(tool.UrlTemplate.Replace("{", "").Replace("}", ""), UriKind.Absolute, out _)),
+                "An external tool needs a simple name, a description and an absolute URL template.")
+            .ValidateOnStart();
+        services.AddOptions<RetentionOptions>().Bind(configuration.GetSection(RetentionOptions.SectionName))
+            .Validate(o => o.AuditDays is >= 0 and <= 3650 &&
+                           o.RunDays is >= 0 and <= 3650 &&
+                           o.PurgeIntervalMinutes is >= 5 and <= 1440,
+                "Audit or run retention window, or purge interval, is invalid.")
+            .ValidateOnStart();
+
+        var connection = configuration.GetConnectionString("Knowledge")
+                         ?? "Host=localhost;Database=knowledge;Username=knowledge;Password=local-development-only";
+        services.AddDbContext<KnowledgeDbContext>(o => o.UseNpgsql(connection));
+
+        services.AddSingleton(TimeProvider.System);
+        services.AddScoped<IDocumentRepository, PostgresDocumentRepository>();
+        services.AddScoped<IOutboxStore, PostgresOutboxStore>();
+        services.AddScoped<OutboxDispatcher>();
+        services.AddScoped<IAuditLog, PostgresAuditLog>();
+
+        services.AddSingleton<LocalFileDocumentStorage>();
+        services.AddSingleton<IDocumentStorage>(sp => sp.GetRequiredService<LocalFileDocumentStorage>());
+        services.AddSingleton<IDocumentTextExtractor, DocumentTextExtractor>();
+        services.AddSingleton<ITextChunker, TextChunker>();
+        services.AddSingleton<Bm25ChunkReranker>();
+        var reranking = configuration.GetSection(RerankingOptions.SectionName).Get<RerankingOptions>();
+        if (reranking?.Provider == "tei")
+        {
+            services.AddHttpClient(TeiCrossEncoderReranker.HttpClientName, client =>
+                client.Timeout = TimeSpan.FromSeconds(reranking.TimeoutSeconds));
+            services.AddSingleton<IChunkReranker>(provider => new TeiCrossEncoderReranker(
+                provider.GetRequiredService<IHttpClientFactory>(),
+                provider.GetRequiredService<Bm25ChunkReranker>(),
+                provider.GetRequiredService<IOptions<RerankingOptions>>(),
+                provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<TeiCrossEncoderReranker>>()));
+        }
+        else
+        {
+            services.AddSingleton<IChunkReranker>(provider => provider.GetRequiredService<Bm25ChunkReranker>());
+        }
+        services.AddHostedService<StorageInitializer>();
+
+        services.AddHttpClient<IEmbeddingClient, BgeEmbeddingClient>((sp, client) =>
+        {
+            var options = sp.GetRequiredService<IOptions<EmbeddingOptions>>().Value;
+            client.BaseAddress = new Uri(options.BaseUrl);
+        }).AddStandardResilienceHandler(options =>
+        {
+            options.Retry.MaxRetryAttempts = 2;
+            options.Retry.Delay = TimeSpan.FromMilliseconds(250);
+            options.Retry.UseJitter = true;
+            options.AttemptTimeout.Timeout = TimeSpan.FromSeconds(15);
+            options.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(45);
+            options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(30);
+            options.CircuitBreaker.MinimumThroughput = 5;
+            options.CircuitBreaker.BreakDuration = TimeSpan.FromSeconds(15);
+        });
+
+        services.AddHttpClient("qdrant", (sp, client) =>
+        {
+            var options = sp.GetRequiredService<IOptions<QdrantOptions>>().Value;
+            client.BaseAddress = new Uri(options.BaseUrl);
+            if (!string.IsNullOrWhiteSpace(options.ApiKey)) client.DefaultRequestHeaders.Add("api-key", options.ApiKey);
+        }).AddStandardResilienceHandler(options =>
+        {
+            options.Retry.MaxRetryAttempts = 2;
+            options.Retry.Delay = TimeSpan.FromMilliseconds(200);
+            options.Retry.UseJitter = true;
+            options.AttemptTimeout.Timeout = TimeSpan.FromSeconds(10);
+            options.TotalRequestTimeout.Timeout = TimeSpan.FromSeconds(30);
+            options.CircuitBreaker.SamplingDuration = TimeSpan.FromSeconds(30);
+            options.CircuitBreaker.MinimumThroughput = 5;
+            options.CircuitBreaker.BreakDuration = TimeSpan.FromSeconds(15);
+        });
+        // Outbound integrations run without the retrying handler on purpose: a retried POST would
+        // duplicate a ticket. Failures are reported to the caller instead.
+        services.AddHttpClient(JiraTicketPublisher.HttpClientName, client =>
+            client.Timeout = TimeSpan.FromSeconds(15));
+        services.AddScoped<ITicketPublisher, JiraTicketPublisher>();
+        services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();
+        services.AddScoped<IServiceHealthProbe, HttpServiceHealthProbe>();
+
+        var integrationOptions = configuration.GetSection(IntegrationOptions.SectionName).Get<IntegrationOptions>();
+        foreach (var externalTool in integrationOptions?.ExternalTools ?? [])
+        {
+            var tool = externalTool;
+            services.AddScoped<IAgentTool>(provider => new ConfigurableHttpTool(
+                tool,
+                provider.GetRequiredService<IHttpClientFactory>(),
+                provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<ConfigurableHttpTool>>()));
+        }
+
+        services.AddSingleton<OpenCodeHealthCheckCache>();
+        services.AddSingleton<QdrantCollectionState>();
+        services.AddScoped(sp => new QdrantVectorStore(
+            sp.GetRequiredService<IHttpClientFactory>().CreateClient("qdrant"),
+            sp.GetRequiredService<IEmbeddingClient>(),
+            sp.GetRequiredService<IOptions<QdrantOptions>>(),
+            sp.GetRequiredService<IOptions<RetrievalOptions>>(),
+            sp.GetRequiredService<Microsoft.Extensions.Logging.ILogger<QdrantVectorStore>>(),
+            sp.GetRequiredService<QdrantCollectionState>()));
+        services.AddScoped<IVectorSearch>(sp => sp.GetRequiredService<QdrantVectorStore>());
+        services.AddScoped<IVectorAclWriter>(sp => sp.GetRequiredService<QdrantVectorStore>());
+        services.AddScoped<IVectorIndexWriter>(sp => sp.GetRequiredService<QdrantVectorStore>());
+
+        services.AddSingleton<ILlmClient, OpenCodeCliClient>();
+        services.AddHostedService<VectorStoreInitializer>();
+        services.AddScoped<IRunbookSearch, RunbookSearch>();
+        services.AddScoped<DocumentUploadService>();
+        services.AddScoped<DocumentAdminService>();
+        services.AddScoped<DocumentIngestionHandler>();
+
+        services.AddScoped<IAgentRunStore, PostgresAgentRunStore>();
+        services.AddScoped<IServiceHealthStore, PostgresServiceHealthStore>();
+        services.AddScoped<IIncidentTicketStore, PostgresIncidentTicketStore>();
+
+        services.AddScoped<IAgentTool, SearchRunbooksTool>();
+        services.AddScoped<IAgentTool, GetServiceHealthTool>();
+        services.AddScoped<IAgentTool, GetOpenIncidentsTool>();
+        services.AddScoped<IAgentTool, CreateIncidentTicketTool>();
+        services.AddScoped<IAgentTool, RestartServiceTool>();
+        services.AddScoped<IToolRegistry, ToolRegistry>();
+        services.AddSingleton<OpenCodeAgentModel>();
+        services.AddSingleton<IAgentModel>(provider =>
+        {
+            var textModel = provider.GetRequiredService<OpenCodeAgentModel>();
+            if (!provider.GetRequiredService<IOptions<AgentOptions>>().Value.UseAgentFramework) return textModel;
+            return new Infrastructure.AgentFramework.AgentFrameworkPlanner(
+                textModel,
+                provider.GetRequiredService<Microsoft.Extensions.Logging.ILogger<Infrastructure.AgentFramework.AgentFrameworkPlanner>>());
+        });
+        services.AddScoped<IAgentRunner, AgentRunner>();
+        services.AddScoped<IAgentRunRecovery, AgentRunRecovery>();
+        services.AddScoped<IAgentRunQueue, AgentRunQueue>();
+
+        return services;
+    }
+
+    /// <summary>Tesseract language names are short tokens such as <c>eng</c> or <c>deu+eng</c>.</summary>
+    private static bool IsValidOcrLanguage(string? value) =>
+        value is { Length: > 0 and <= 32 } && value.All(c => char.IsLetterOrDigit(c) || c is '_' or '+' or '-');
+}

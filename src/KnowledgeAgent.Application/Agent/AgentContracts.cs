@@ -1,0 +1,154 @@
+using KnowledgeAgent.Domain;
+
+namespace KnowledgeAgent.Application.Agent;
+
+// ---------------------------------------------------------------- tools
+
+public sealed record ToolParameter(string Name, string Type, string Description, bool Required = true);
+
+public sealed record ToolDescriptor(
+    string Name,
+    string Description,
+    IReadOnlyList<ToolParameter> Parameters,
+    bool RequiresApproval);
+
+/// <summary>Everything a tool may know about the caller. Values come from the validated JWT only.</summary>
+public sealed record ToolInvocationContext(string TenantId, string UserId, AccessScope Scope, Guid RunId);
+
+public sealed record ToolResult(bool Succeeded, string Observation)
+{
+    public static ToolResult Ok(string observation) => new(true, observation);
+    public static ToolResult Fail(string observation) => new(false, observation);
+}
+
+public interface IAgentTool
+{
+    ToolDescriptor Descriptor { get; }
+    Task<ToolResult> InvokeAsync(
+        IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct);
+}
+
+public interface IToolRegistry
+{
+    IReadOnlyList<ToolDescriptor> List();
+    IAgentTool? Find(string name);
+}
+
+// ---------------------------------------------------------------- model
+
+/// <summary>
+/// The model boundary for planning. It returns text; the decision parser owns the JSON protocol, so
+/// any text-completion provider (OpenCode, a local OpenAI-compatible server) can drive the loop.
+/// </summary>
+public sealed record AgentModelRequest(string SystemPrompt, string UserPrompt);
+public sealed record AgentModelResponse(string Text, string Model);
+
+public interface IAgentModel
+{
+    Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct);
+}
+
+// ---------------------------------------------------------------- decision
+
+/// <summary>
+/// The actions a model may request. <see cref="ParallelTools"/> and <see cref="Delegate"/> widen the
+/// plan without widening privilege: parallel calls must be read-only, and specialists only ever see
+/// read-only tools.
+/// </summary>
+public enum AgentDecisionKind { Tool, Answer, Invalid, ParallelTools, Delegate }
+
+public sealed record AgentDecision(
+    AgentDecisionKind Kind,
+    string? Thought = null,
+    string? Tool = null,
+    IReadOnlyDictionary<string, string>? Arguments = null,
+    string? Answer = null,
+    string? Error = null,
+    string? Agent = null,
+    string? Task = null,
+    IReadOnlyList<AgentToolCall>? Calls = null);
+
+public sealed record AgentToolCall(string Tool, IReadOnlyDictionary<string, string> Arguments);
+
+// ---------------------------------------------------------------- persistence
+
+public interface IAgentRunStore
+{
+    Task SaveRunAsync(AgentRun run, CancellationToken ct);
+    Task<AgentRun?> GetRunAsync(Guid id, string tenantId, CancellationToken ct);
+    Task AppendStepAsync(AgentStep step, CancellationToken ct);
+    Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct);
+    Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct);
+    Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct);
+    Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct);
+    Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct);
+    Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct);
+    Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct);
+    Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);
+
+    /// <summary>
+    /// Fails runs that are still <see cref="AgentRunStatus.Running"/> but have not been saved since
+    /// <paramref name="staleBefore"/>. The transition must be conditional so concurrent replicas
+    /// cannot recover the same run twice; each transitioned run is returned for audit.
+    /// </summary>
+    Task<IReadOnlyList<AgentRun>> FailStaleRunningAsync(
+        DateTimeOffset staleBefore, string failureReason, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Refreshes <c>UpdatedAt</c> only while the run is still <see cref="AgentRunStatus.Running"/>.
+    /// Returns false when the run was cancelled or recovered elsewhere, which stops the loop.
+    /// </summary>
+    Task<bool> TouchRunningAsync(Guid id, string tenantId, DateTimeOffset updatedAt, CancellationToken ct);
+
+    /// <summary>
+    /// Cancels a run that is running or waiting for approval. <paramref name="createdBy"/> restricts
+    /// the change to the owner; null lets an administrator cancel any run in the tenant.
+    /// </summary>
+    Task<AgentRun?> CancelAsync(Guid id, string tenantId, string? createdBy, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>Deletes finished runs older than the cutoff; steps and approvals cascade.</summary>
+    Task<int> PurgeFinishedAsync(DateTimeOffset olderThan, CancellationToken ct);
+
+    /// <summary>Tenant-independent counts for the operational gauges.</summary>
+    Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Atomically moves the oldest <see cref="AgentRunStatus.Queued"/> run to
+    /// <see cref="AgentRunStatus.Running"/> and returns it. Conditional update, so two workers can
+    /// poll concurrently without executing the same run twice.
+    /// </summary>
+    Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct);
+}
+
+public sealed record AgentBacklog(int PendingApprovals, int RunningRuns, double OldestRunningAgeSeconds);
+
+public interface IServiceHealthStore
+{
+    Task<IReadOnlyList<ServiceHealth>> ListAsync(string tenantId, CancellationToken ct);
+    Task<ServiceHealth?> GetAsync(string tenantId, string name, CancellationToken ct);
+    Task UpsertAsync(ServiceHealth health, CancellationToken ct);
+    Task RecordRestartAsync(string tenantId, string name, DateTimeOffset at, CancellationToken ct);
+}
+
+public interface IIncidentTicketStore
+{
+    Task<IReadOnlyList<IncidentTicket>> ListOpenAsync(string tenantId, string? service, CancellationToken ct);
+    Task<IncidentTicket> CreateAsync(
+        string tenantId, string service, string severity, string summary, string createdBy,
+        DateTimeOffset now, CancellationToken ct);
+}
+
+// ---------------------------------------------------------------- queue
+
+public interface IAgentRunQueue
+{
+    /// <summary>Creates a <see cref="AgentRunStatus.Queued"/> run and returns before any model call.</summary>
+    Task<AgentRun> EnqueueAsync(StartAgentRun command, string userId, AccessScope scope, CancellationToken ct);
+
+    /// <summary>The next claimable run, already moved to running, or null when the queue is empty.</summary>
+    Task<AgentRun?> ClaimNextAsync(CancellationToken ct);
+}
+
+// ---------------------------------------------------------------- commands
+
+public sealed record StartAgentRun(string Goal);

@@ -1,0 +1,263 @@
+# Full local stack: API + worker + PostgreSQL + Qdrant + Keycloak + embeddings + monitoring.
+#
+# Quick start (from the repository root):
+#   .\run.ps1                 # builds the API/worker images and starts the stack
+#   .\run.ps1 -Stop           # stops the stack, keeping data volumes
+#
+# Or manually:
+#   docker compose -f infrastructure/docker-compose.yml --profile app up -d --build
+#
+# Copy infrastructure/.env.example to infrastructure/.env to override ports/secrets/model.
+# Never commit infrastructure/.env.
+#
+# The api/worker services are behind the "app" profile so the host-based developer
+# workflow (.\run.ps1 -Local) can start only the dependencies.
+
+name: knowledge-agent
+
+services:
+  api:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: api
+      args:
+        OPENCODE_VERSION: "${OPENCODE_VERSION:-2.4.2}"
+    image: knowledge-agent-api:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:${API_PORT:-6224}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      ConnectionStrings__Knowledge: "Host=postgres;Database=knowledge;Username=knowledge;Password=${POSTGRES_PASSWORD:-local-development-only}"
+      Database__AutoMigrate: "${DATABASE_AUTO_MIGRATE:-true}"
+      Storage__RootPath: "/app/data/documents"
+      Qdrant__BaseUrl: "http://qdrant:6333/"
+      Embedding__BaseUrl: "http://embeddings/"
+      OpenCode__Executable: "/usr/local/bin/opencode"
+      OpenCode__Model: "${OPENCODE_MODEL:-opencode/big-pickle}"
+      # Tokens are issued with the public host URL, but the API fetches metadata and
+      # signing keys from inside the Compose network.
+      Authentication__Authority: "${KEYCLOAK_ISSUER:-http://localhost:8180/realms/knowledge-agent}"
+      Authentication__MetadataAddress: "http://keycloak:8080/realms/knowledge-agent/.well-known/openid-configuration"
+      Authentication__ValidIssuer: "${KEYCLOAK_ISSUER:-http://localhost:8180/realms/knowledge-agent}"
+      Authentication__RequireHttpsMetadata: "false"
+    volumes:
+      - "documents-data:/app/data/documents"
+      - "opencode-data:/home/app/.local/share/opencode"
+      - "opencode-config:/home/app/.config/opencode"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      qdrant-init:
+        condition: service_completed_successfully
+      keycloak:
+        condition: service_healthy
+      embeddings:
+        condition: service_healthy
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  worker:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: worker
+    image: knowledge-agent-worker:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:${WORKER_PORT:-6225}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      ConnectionStrings__Knowledge: "Host=postgres;Database=knowledge;Username=knowledge;Password=${POSTGRES_PASSWORD:-local-development-only}"
+      # The API owns migrations; the worker waits for it to become healthy.
+      Database__AutoMigrate: "false"
+      Storage__RootPath: "/app/data/documents"
+      Qdrant__BaseUrl: "http://qdrant:6333/"
+      Embedding__BaseUrl: "http://embeddings/"
+      Worker__MetricsUrl: "http://+:8080"
+    volumes:
+      - "documents-data:/app/data/documents"
+    depends_on:
+      api:
+        condition: service_healthy
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  ui:
+    profiles: ["app"]
+    build:
+      context: ..
+      dockerfile: Dockerfile
+      target: ui
+    image: knowledge-agent-ui:local
+    restart: unless-stopped
+    init: true
+    ports:
+      - "127.0.0.1:${UI_PORT:-3101}:8080"
+    environment:
+      ASPNETCORE_ENVIRONMENT: "${ASPNETCORE_ENVIRONMENT:-Development}"
+      # The browser uses the public issuer, while the container resolves discovery and
+      # token exchange through the Compose network.
+      Ui__Authority: "${KEYCLOAK_ISSUER:-http://localhost:8180/realms/knowledge-agent}"
+      Ui__MetadataAddress: "http://keycloak:8080/realms/knowledge-agent/.well-known/openid-configuration"
+      Ui__RequireHttpsMetadata: "false"
+      Ui__ClientId: "knowledge-ui"
+      Ui__ApiBaseUrl: "http://api:8080/"
+      DataProtection__KeysPath: "/home/app/.aspnet/DataProtection-Keys"
+      Cache__RedisConfiguration: "redis:6379"
+    volumes:
+      - "ui-keys:/home/app/.aspnet/DataProtection-Keys"
+    depends_on:
+      api:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+    security_opt: ["no-new-privileges:true"]
+    cap_drop: ["ALL"]
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:8180/health/live"]
+      interval: 10s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  redis:
+    image: redis:7.4-alpine
+    restart: unless-stopped
+    command: ["redis-server", "--appendonly", "yes"]
+    volumes: ["redis-data:/data"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+
+  postgres:
+    image: postgres:17-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: knowledge
+      POSTGRES_USER: knowledge
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-local-development-only}
+    ports: ["127.0.0.1:5433:5432"]
+    volumes:
+      - "postgres-data:/var/lib/postgresql/data"
+      - "./postgres/init.sql:/docker-entrypoint-initdb.d/01-init.sql:ro"
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U knowledge -d knowledge"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  qdrant:
+    image: qdrant/qdrant:v1.20.0
+    restart: unless-stopped
+    ports: ["127.0.0.1:6433:6333"]
+    volumes: ["qdrant-data:/qdrant/storage"]
+    healthcheck:
+      # The Qdrant image has no wget/curl; use bash's /dev/tcp for a TCP readiness probe.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/6333"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  qdrant-init:
+    image: curlimages/curl:8.12.1
+    restart: "no"
+    depends_on:
+      qdrant:
+        condition: service_healthy
+    entrypoint: ["sh", "-c"]
+    command:
+      - >-
+        until curl -fsS http://qdrant:6333/collections >/dev/null; do sleep 2; done;
+        curl -fsS -X PUT http://qdrant:6333/collections/knowledge-chunks
+        -H 'Content-Type: application/json'
+        -d '{"vectors":{"size":384,"distance":"Cosine"}}' || true
+
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.4
+    restart: unless-stopped
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: ${KEYCLOAK_ADMIN:-admin}
+      KC_BOOTSTRAP_ADMIN_PASSWORD: ${KEYCLOAK_ADMIN_PASSWORD:-local-development-only}
+      # Always issue tokens with the public issuer, even for container-to-container requests.
+      # Backchannel URLs stay dynamic so the UI and API can reach Keycloak internally.
+      KC_HOSTNAME: "${KEYCLOAK_HOSTNAME:-http://localhost:8180}"
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+    ports: ["127.0.0.1:${KEYCLOAK_PORT:-8180}:8080"]
+    volumes: ["./keycloak:/opt/keycloak/data/import:ro"]
+    healthcheck:
+      # The Keycloak image has no curl/wget; check that the HTTP port is accepting connections.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8080"]
+      interval: 5s
+      timeout: 3s
+      retries: 30
+      start_period: 20s
+
+  embeddings:
+    image: ghcr.io/huggingface/text-embeddings-inference:cpu-1.8
+    restart: unless-stopped
+    command: ["--model-id", "BAAI/bge-small-en-v1.5", "--port", "80"]
+    ports: ["127.0.0.1:8097:80"]
+    volumes: ["embedding-cache:/data"]
+    environment:
+      HF_HOME: /data
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://localhost:80/health"]
+      interval: 10s
+      timeout: 5s
+      retries: 20
+      start_period: 20s
+
+  prometheus:
+    image: prom/prometheus:v3.9.1
+    restart: unless-stopped
+    ports: ["127.0.0.1:9190:9090"]
+    extra_hosts: ["host.docker.internal:host-gateway"]
+    volumes:
+      - "./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro"
+      - "./prometheus/alerts.yml:/etc/prometheus/alerts.yml:ro"
+
+  grafana:
+    image: grafana/grafana:12.3.1
+    restart: unless-stopped
+    ports: ["127.0.0.1:3100:3000"]
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_PASSWORD:-local-development-only}
+      GF_USERS_ALLOW_SIGN_UP: "false"
+    volumes:
+      - "grafana-data:/var/lib/grafana"
+      - "./grafana/provisioning:/etc/grafana/provisioning:ro"
+      - "./grafana/dashboards:/var/lib/grafana/dashboards:ro"
+    depends_on: [prometheus]
+
+volumes:
+  postgres-data: {}
+  qdrant-data: {}
+  embedding-cache: {}
+  grafana-data: {}
+  documents-data: {}
+  opencode-data: {}
+  opencode-config: {}
+  ui-keys: {}
+  redis-data: {}
