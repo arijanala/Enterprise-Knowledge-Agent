@@ -102,6 +102,17 @@ Requires .NET 10 SDK, Docker, and a free OpenCode model.
 Demo users (passwords equal usernames, development only): `alice` (employee, engineering),
 `bob` (employee, hr), `admin` (administrator), `tenant-b-alice` (employee in `tenant-b`).
 
+Two different accounts are both named `admin`; they are not interchangeable:
+
+| Where | Username | Password |
+| --- | --- | --- |
+| Keycloak admin console, `http://localhost:8180/admin/master/console/` (`master` realm) | `admin` | `local-development-only` |
+| Application sign-in through the UI, `http://localhost:3101` (`knowledge-agent` realm) | `admin` | `admin` |
+
+The console account is the bootstrap admin and is created as a *temporary* admin, so its first login
+asks for a new password. The application users are imported from the realm file and have no such
+step.
+
 Host mode:
 
 ```powershell
@@ -110,6 +121,14 @@ Host mode:
 
 The API image includes the pinned OpenCode CLI. Set `OpenCode__Model` to a genuinely free/local
 model; without it the API starts but `/health/ready` reports the model as unavailable.
+
+Healthchecks probe the *container* port. The API, worker and UI listen on `8080` inside their
+containers, while `6224`, `6225` and `3101` are published host ports, so the probes and the Dockerfile
+`HEALTHCHECK` lines use `http://localhost:8080/health/live`; `8180` is Keycloak's published port and
+answers nothing inside the application containers. A healthcheck aimed at the wrong port marks a
+healthy API `unhealthy`, and because the worker and UI wait for `service_healthy` the stack aborts
+with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
+`docker compose -f infrastructure/docker-compose.yml --profile app ps`.
 
 ## API
 

@@ -27,6 +27,30 @@ Host ports bind to `127.0.0.1`. Copy `infrastructure/.env.example` to `infrastru
 override ports, passwords or the OpenCode model. The Keycloak issuer is configured separately from
 the internal metadata address so tokens issued through the host URL validate inside the network.
 
+## Local credentials
+
+Development only. Application passwords equal the username; the Keycloak bootstrap admin is a
+separate account with a separate password, and the two are easy to confuse.
+
+| Login | Where | Credentials |
+| --- | --- | --- |
+| Keycloak admin console | `http://localhost:8180/admin/master/console/` (`master` realm) | `admin` / `local-development-only` |
+| Application administrator | UI `http://localhost:3101` (`knowledge-agent` realm) | `admin` / `admin` |
+| Application employee | UI | `alice` / `alice`, `bob` / `bob` |
+| Second tenant | UI | `tenant-b-alice` / `alice` |
+
+`KC_BOOTSTRAP_ADMIN_USERNAME` and `KC_BOOTSTRAP_ADMIN_PASSWORD` (from `KEYCLOAK_ADMIN` and
+`KEYCLOAK_ADMIN_PASSWORD`) create the console account as a *temporary* admin, so its first console
+login forces a password change. Keycloak has no named volume, so recreating the container resets that
+account to the environment values. Application users come from
+`infrastructure/keycloak/knowledge-agent-realm.json` and are re-imported whenever the realm is
+recreated.
+
+A rejected console login means the wrong realm or the wrong password: the console URL must contain
+`/admin/master/console/`, and the application `admin`/`admin` does not work there. Keycloak records
+the attempt in its log as `type="LOGIN_ERROR"` with `realmName` and `error="invalid_user_credentials"`
+or `error="user_not_found"`, which distinguishes a bad password from a realm mismatch.
+
 ## Local dependencies (host mode)
 
 ```powershell
@@ -99,6 +123,14 @@ whenever `KEYCLOAK_PORT` changes.
 The worker never calls the model, so it does not depend on OpenCode. Readiness timeouts are bounded
 (PostgreSQL/Qdrant/OpenCode 5s, embeddings 15s). A missing TEI or OpenCode makes the API unready but
 does not stop it from serving `/health/live` or rejecting anonymous requests.
+
+Healthchecks must probe the container port, not a published one. The API, worker and UI listen on
+`8080` inside their containers (`6224`, `6225` and `3101` are host ports), so the Compose
+`healthcheck` entries and the Dockerfile `HEALTHCHECK` lines call
+`http://localhost:8080/health/live`. `8180` is Keycloak's published port and answers nothing inside
+the application containers; a probe pointed there marks a healthy API `unhealthy`, and since the
+worker and UI wait for the API to be `service_healthy` the whole stack fails to start with
+`dependency failed to start: container knowledge-agent-api-1 is unhealthy`.
 
 ## Smoke test
 
