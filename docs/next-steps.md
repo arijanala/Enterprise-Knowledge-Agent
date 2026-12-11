@@ -1,18 +1,33 @@
 # Next steps — session handoff
 
-Written 2026-12-10 at the end of a session that ran the stack against real Docker
-infrastructure, fixed the things that broke, and reviewed the code. Read this first when resuming;
-everything below was checked against the working tree at the time of writing.
+Started 2026-12-10 with a session that ran the stack against real Docker infrastructure, fixed the
+things that broke, and reviewed the code; updated 2026-12-11 when the review findings below were
+fixed. Read this first when resuming; everything below was checked against the working tree at the
+time of writing.
 
 ## Where the project stands
 
-- Branch `main`, tip `22a8c9e Keep Prometheus history in a named volume`, clean tree (this file is
-  the only uncommitted addition).
-- **All 151 tests pass** (`dotnet test EnterpriseKnowledgeAgent.sln -c Release`): 113 unit,
-  22 security, 10 integration, 6 evaluation. No skips.
-- The full stack runs from `./run.ps1` with all 10 containers healthy.
+- Branch `main`, tip `a6b70dd Make approvals, leases, streaming and rate limits safe past one
+  replica`, clean tree.
+- **All 162 tests pass** (`dotnet test EnterpriseKnowledgeAgent.sln -c Release`): 122 unit,
+  24 security, 10 integration, 6 evaluation. No skips.
+- The full stack runs from `./run.ps1` with all 10 containers healthy; it was rebuilt and restarted
+  on 2026-12-11, so the containers run the fixed code.
+- Findings 1 to 7 below are fixed; the status note under "Code review — findings" lists the tests
+  that now cover them.
 
-Verified live this session, with the real model (`opencode/big-pickle`):
+Verified live on 2026-12-11, on the rebuilt stack with the real model (`opencode/big-pickle`):
+
+- A queued run reached `WaitingForApproval`; approving it answered `202` in 0.25 s with
+  `run_status=Queued`, the worker claimed the run again about a second later and completed it, and
+  `restart_service` appears exactly once in the trajectory (one `ToolCall`, one `Observation`, one
+  `executedAt`). Deciding the same approval a second time answered `409`.
+- Rate limits are shared: two API replicas from the same image, 12 alternating requests from
+  `alice` with a rejected short goal. Requests 1–10 passed the limiter (the endpoint answered
+  `400`), 11 and 12 answered `429` from the one Redis counter, with `Retry-After` taken from the
+  key's TTL.
+
+Verified live on 2026-12-10, with the real model (`opencode/big-pickle`):
 
 - A queued run went `Queued → Running → Completed` in 8 steps; the SSE stream replayed the
   trajectory correctly.
@@ -24,6 +39,9 @@ Verified live this session, with the real model (`opencode/big-pickle`):
 - Restart round-trip kept documents, runs, the realm and console password changes.
 - Prometheus now keeps its TSDB across a recreate (same `minTime`, series grew), and the two
   orphaned anonymous volumes from before the fix were removed.
+
+Not verified yet: the UI approval form (the smoke test posted with an admin bearer token) and the
+SSE dedupe in a browser.
 
 ## How to pick this up
 
@@ -61,12 +79,14 @@ curl -s http://localhost:8180/realms/knowledge-agent/protocol/openid-connect/tok
 
 Ordered by how much damage the issue can do, not by effort.
 
-> **Status (2026-12-11):** findings 1 to 7 are fixed, in the order suggested below. The event stream
-> polls steps after its own cursor and a status-only projection, and rate-limit counters live in
-> Redis so replicas share one budget. Finding 8's tests now exist: `AgentApprovalConcurrencyTests`,
+> **Status (2026-12-11):** findings 1 to 5 and 7 are fixed, in the order suggested below. The event
+> stream polls steps after its own cursor and a status-only projection, and rate-limit counters live
+> in Redis so replicas share one budget. Finding 8's tests now exist: `AgentApprovalConcurrencyTests`,
 > `AgentLeaseHeartbeatTests`, `AgentStreamCursorTests`, `DistributedRateLimiterTests` and
-> `ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt`. The notes under each heading are kept
-> as written so the reasoning behind the fixes is still readable.
+> `ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt`. Finding 6's image job was added, then
+> removed on request the same day, so CI again only runs `docker compose config --quiet` against the
+> container definition — a bad probe port in the `Dockerfile` would still pass CI. The notes under
+> each heading are kept as written so the reasoning behind the fixes is still readable.
 
 ### 1. Approving a tool runs the rest of the plan inline on the admin's request — high
 
