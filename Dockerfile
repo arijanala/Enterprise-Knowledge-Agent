@@ -14,6 +14,9 @@ RUN apt-get update \
                 /home/app/.aspnet/DataProtection-Keys \
     && chown -R app:app /app /home/app
 
+# The repo-relative default (../../data/documents) resolves to /data/documents under the /app
+# content root, which the non-root user cannot create. Point containers at the directory this
+# stage already owns; Compose overrides it with the same value.
 ENV ASPNETCORE_URLS=http://+:8080 \
     ASPNETCORE_HTTP_PORTS=8080 \
     DOTNET_EnableDiagnostics=0 \
@@ -21,7 +24,8 @@ ENV ASPNETCORE_URLS=http://+:8080 \
     DOTNET_NOLOGO=1 \
     HOME=/home/app \
     XDG_DATA_HOME=/home/app/.local/share \
-    XDG_CONFIG_HOME=/home/app/.config
+    XDG_CONFIG_HOME=/home/app/.config \
+    Storage__RootPath=/app/data/documents
 
 # ---------- OpenCode CLI (pinned npm tarball, verified before install) ----------
 FROM runtime AS api-runtime
