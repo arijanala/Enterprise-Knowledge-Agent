@@ -76,8 +76,18 @@ public interface IAgentRunStore
 {
     Task SaveRunAsync(AgentRun run, CancellationToken ct);
     Task<AgentRun?> GetRunAsync(Guid id, string tenantId, CancellationToken ct);
+
+    /// <summary>Status only, so an event-stream poll does not load the whole run row.</summary>
+    Task<AgentRunState?> GetRunStateAsync(Guid id, string tenantId, CancellationToken ct);
+
     Task AppendStepAsync(AgentStep step, CancellationToken ct);
     Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct);
+
+    /// <summary>
+    /// Steps past <paramref name="afterSequence"/>, ordered by sequence. A stream keeps its own
+    /// cursor, so each poll reads only the rows it has not sent yet.
+    /// </summary>
+    Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct);
     Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct);
     Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct);
     Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct);
@@ -85,6 +95,20 @@ public interface IAgentRunStore
     Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct);
     Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct);
     Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);
+
+    /// <summary>
+    /// Records a decision only while the approval is still pending. Returns false when another
+    /// administrator decided it first, so the caller can answer 409 instead of resuming twice.
+    /// </summary>
+    Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct);
+
+    /// <summary>
+    /// Moves a run that is waiting for approval back onto the queue so the worker resumes it off the
+    /// approver's request. Returns false when the run is no longer waiting (cancelled, for example).
+    /// </summary>
+    Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
     /// Fails runs that are still <see cref="AgentRunStatus.Running"/> but have not been saved since
@@ -121,6 +145,9 @@ public interface IAgentRunStore
 }
 
 public sealed record AgentBacklog(int PendingApprovals, int RunningRuns, double OldestRunningAgeSeconds);
+
+/// <summary>What a stream poll needs to know about a run without reading its goal, answer or scope.</summary>
+public sealed record AgentRunState(AgentRunStatus Status, DateTimeOffset? UpdatedAt);
 
 public interface IServiceHealthStore
 {

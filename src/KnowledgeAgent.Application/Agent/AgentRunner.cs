@@ -226,6 +226,10 @@ public sealed class AgentRunner(
                 sequence = delegation.Sequence;
                 decisions += delegation.Decisions;
                 lastError = delegation.Error;
+                // The delegation stopped because the run lost its lease (cancelled or recovered
+                // elsewhere); nothing may be recorded against it.
+                if (delegation.Stopped)
+                    return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
                 await AppendAsync(run, ++sequence, AgentStepKind.SubAgent,
                     Truncate($"{specialist.Name}: {delegation.Answer}", settings.MaxObservationChars),
                     specialist.Name, decision.Task, delegation.Answer, steps, ct);
@@ -322,7 +326,10 @@ public sealed class AgentRunner(
                 }
             }
 
-            sequence = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
+            var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
+            if (executed is null)
+                return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+            sequence = executed.Value;
             run = run with { StepsUsed = decisions, UpdatedAt = clock.GetUtcNow() };
             await runs.SaveRunAsync(run, ct);
         }
@@ -411,14 +418,23 @@ public sealed class AgentRunner(
         }
 
         var arguments = DeserializeArguments(approval.Arguments);
-        sequence = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
-        return (false, run, sequence, null);
+        var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
+        if (executed is null)
+            return (true, await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run, sequence, null);
+        return (false, run, executed.Value, null);
     }
 
-    private async Task<int> ExecuteToolAsync(
+    /// <summary>
+    /// Executes one tool, extending the run lease first. Returns null when the lease is gone, which
+    /// means the run was cancelled or recovered elsewhere and nothing may run for it.
+    /// </summary>
+    private async Task<int?> ExecuteToolAsync(
         AgentRun run, IAgentTool tool, IReadOnlyDictionary<string, string> arguments, ApprovalRequest? approval,
         string userId, AccessScope scope, int sequence, List<AgentStep> steps, CancellationToken ct)
     {
+        if (!await HeartbeatAsync(run, scope, ct))
+            return null;
+
         using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.tool");
         activity?.SetTag("agent.tool.name", tool.Descriptor.Name);
         await AppendAsync(run, ++sequence, AgentStepKind.ToolCall, $"Calling {tool.Descriptor.Name}.",
@@ -569,7 +585,7 @@ public sealed class AgentRunner(
     /// delegate again and cannot call anything outside its own catalog, so the parent stays the only
     /// place privilege is decided.
     /// </summary>
-    private async Task<(int Sequence, int Decisions, string Answer, string? Error)> RunSubAgentAsync(
+    private async Task<(int Sequence, int Decisions, string Answer, string? Error, bool Stopped)> RunSubAgentAsync(
         AgentRun run, string userId, AccessScope scope, SubAgentDescriptor specialist, string task,
         int decisions, int sequence, List<AgentStep> steps, CancellationToken ct)
     {
@@ -582,7 +598,7 @@ public sealed class AgentRunner(
             .ToArray();
 
         if (available.Length == 0)
-            return (sequence, 0, "No read-only tool is available to this specialist.", "specialist_unavailable");
+            return (sequence, 0, "No read-only tool is available to this specialist.", "specialist_unavailable", false);
 
         var system = AgentPromptBuilder.BuildSubAgentSystemPrompt(
             specialist, available.Select(tool => tool.Descriptor).ToArray(), Prompts.SubAgent.Text);
@@ -592,7 +608,13 @@ public sealed class AgentRunner(
         while (used < SubAgentMaxSteps)
         {
             if (decisions + used >= run.MaxSteps)
-                return (sequence, used, "The specialist ran out of budget before answering.", "step_budget_exhausted");
+                return (sequence, used, "The specialist ran out of budget before answering.",
+                    "step_budget_exhausted", false);
+
+            // A specialist turn can take the full model timeout, and several run after the parent's
+            // last heartbeat. Extending the lease here keeps a live delegation from looking abandoned.
+            if (!await HeartbeatAsync(run, scope, ct))
+                return (sequence, used, "The run is no longer running.", "run_interrupted", true);
 
             AgentModelResponse response;
             try
@@ -606,13 +628,13 @@ public sealed class AgentRunner(
                 AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "error"));
                 logger.LogWarning("Specialist {Agent} model call failed for run {RunId}: {ErrorType}",
                     specialist.Name, run.Id, ex.GetType().Name);
-                return (sequence, used, "The specialist's model call failed.", "model_unavailable");
+                return (sequence, used, "The specialist's model call failed.", "model_unavailable", false);
             }
             used++;
 
             var decision = AgentDecisionParser.Parse(response.Text);
             if (decision.Kind == AgentDecisionKind.Answer)
-                return (sequence, used, Truncate(decision.Answer!.Trim(), settings.MaxObservationChars), null);
+                return (sequence, used, Truncate(decision.Answer!.Trim(), settings.MaxObservationChars), null, false);
 
             if (decision.Kind != AgentDecisionKind.Tool)
             {
@@ -649,6 +671,10 @@ public sealed class AgentRunner(
                 continue;
             }
 
+            // The tool call can be slow as well; refresh the lease before starting it.
+            if (!await HeartbeatAsync(run, scope, ct))
+                return (sequence, used, "The run is no longer running.", "run_interrupted", true);
+
             await AppendAsync(run, ++sequence, AgentStepKind.ToolCall,
                 $"Calling {tool.Descriptor.Name} for {specialist.Name}.",
                 tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
@@ -682,7 +708,7 @@ public sealed class AgentRunner(
         }
 
         return (sequence, used, "The specialist reached its step budget without an answer.",
-            "specialist_budget_exhausted");
+            "specialist_budget_exhausted", false);
     }
 
     private IReadOnlyList<ToolDescriptor> ToolCatalog(AgentOptions settings) =>
@@ -721,6 +747,13 @@ public sealed class AgentRunner(
 
     private static void RecordGuardrail(string reason) =>
         AgentTelemetry.Guardrails.Add(1, new KeyValuePair<string, object?>("reason", reason));
+
+    /// <summary>
+    /// Refreshes the run lease from inside a slow stretch (a specialist turn or a tool call). False
+    /// means the run was cancelled or recovered elsewhere, so nothing further may execute.
+    /// </summary>
+    private Task<bool> HeartbeatAsync(AgentRun run, AccessScope scope, CancellationToken ct) =>
+        runs.TouchRunningAsync(run.Id, scope.TenantId, clock.GetUtcNow(), ct);
 
     private async Task<AgentRun> FailAsync(AgentRun run, string reason, int decisions, CancellationToken ct)
     {

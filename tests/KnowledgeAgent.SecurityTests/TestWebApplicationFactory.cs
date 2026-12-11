@@ -47,7 +47,7 @@ public sealed class TestAuthHandler(
         value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }
 
-public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
+public sealed class TestWebApplicationFactory(bool queueRuns = false) : WebApplicationFactory<Program>
 {
     public InMemoryDocumentRepository Repository { get; } = new(TimeProvider.System);
     public FakeVectorSearch VectorSearch { get; } = new();
@@ -66,8 +66,9 @@ public sealed class TestWebApplicationFactory : WebApplicationFactory<Program>
         builder.UseEnvironment("Testing");
         builder.UseSetting("Database:AutoMigrate", "false");
         // Endpoint tests assert the first outcome of a POST, so they run inline rather than polling
-        // a background worker. Queue behavior is covered by its own unit tests.
-        builder.UseSetting("Agent:QueueRuns", "false");
+        // a background worker. Tests that exercise the queue opt in through the constructor.
+        builder.UseSetting("Agent:QueueRuns", queueRuns ? "true" : "false");
+        builder.UseSetting("Agent:QueuePollSeconds", "1");
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDocumentRepository>();

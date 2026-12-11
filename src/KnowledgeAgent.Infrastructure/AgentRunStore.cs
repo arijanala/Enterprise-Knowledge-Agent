@@ -44,6 +44,12 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         return row is null ? null : Map(row);
     }
 
+    public async Task<AgentRunState?> GetRunStateAsync(Guid id, string tenantId, CancellationToken ct) =>
+        await db.AgentRuns.AsNoTracking()
+            .Where(x => x.Id == id && x.TenantId == tenantId)
+            .Select(x => new AgentRunState(x.Status, x.UpdatedAt))
+            .FirstOrDefaultAsync(ct);
+
     public async Task AppendStepAsync(AgentStep step, CancellationToken ct)
     {
         db.AgentSteps.Add(new AgentStepRow
@@ -64,6 +70,14 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
     public async Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct) =>
         await db.AgentSteps.AsNoTracking()
             .Where(x => x.RunId == runId)
+            .OrderBy(x => x.Sequence)
+            .Select(x => new AgentStep(x.Id, x.RunId, x.Sequence, x.Kind, x.Summary,
+                x.ToolName, x.ToolArguments, x.ToolResult, x.CreatedAt))
+            .ToListAsync(ct);
+
+    public async Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct) =>
+        await db.AgentSteps.AsNoTracking()
+            .Where(x => x.RunId == runId && x.Sequence > afterSequence)
             .OrderBy(x => x.Sequence)
             .Select(x => new AgentStep(x.Id, x.RunId, x.Sequence, x.Kind, x.Summary,
                 x.ToolName, x.ToolArguments, x.ToolResult, x.CreatedAt))
@@ -92,6 +106,33 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.ExecutedAt = request.ExecutedAt;
         row.PolicyFingerprint = request.PolicyFingerprint;
         await db.SaveChangesAsync(ct);
+    }
+
+    public async Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct)
+    {
+        // Conditional update: the pending check in the endpoint happens before this write, so two
+        // administrators can both pass it. Only the update that still finds a pending row wins.
+        var affected = await db.AgentApprovals
+            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Decision, decision)
+                .SetProperty(x => x.DecidedBy, decidedBy)
+                .SetProperty(x => x.DecidedAt, (DateTimeOffset?)decidedAt)
+                .SetProperty(x => x.Comment, comment)
+                .SetProperty(x => x.PolicyFingerprint, policyFingerprint), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == AgentRunStatus.WaitingForApproval)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.Queued)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        return affected > 0;
     }
 
     public async Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct)

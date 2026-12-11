@@ -1,7 +1,9 @@
+using System.Globalization;
 using System.Security.Claims;
 using System.Text.Json;
 using System.Threading.RateLimiting;
 using KnowledgeAgent.Api;
+using KnowledgeAgent.Api.RateLimiting;
 using KnowledgeAgent.Infrastructure;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
@@ -13,6 +15,7 @@ using OpenTelemetry.Metrics;
 using Serilog;
 using Serilog.Events;
 using Serilog.Formatting.Compact;
+using StackExchange.Redis;
 
 var builder = WebApplication.CreateBuilder(args);
 
@@ -119,29 +122,38 @@ builder.Services.AddAuthorization(options =>
     options.AddPolicy("Administrator", policy => policy.RequireAuthenticatedUser().RequireRole("administrator"));
 });
 
+// Rate-limit counters are shared through Redis when it is configured. Connection failures during
+// startup are tolerated: the limiter degrades to a process-local window until Redis recovers.
+var rateLimitRedis = builder.Configuration["RateLimiting:RedisConfiguration"];
+if (!string.IsNullOrWhiteSpace(rateLimitRedis))
+{
+    var redisOptions = ConfigurationOptions.Parse(rateLimitRedis);
+    redisOptions.AbortOnConnectFail = false;
+    builder.Services.AddSingleton<IConnectionMultiplexer>(_ => ConnectionMultiplexer.Connect(redisOptions));
+}
+
+builder.Services.AddSingleton(services => new RateLimitFactory(
+    services.GetService<IConnectionMultiplexer>(),
+    services.GetRequiredService<ILogger<RateLimitFactory>>()));
+
 builder.Services.AddRateLimiter(options =>
 {
     options.RejectionStatusCode = StatusCodes.Status429TooManyRequests;
-    options.AddPolicy("search", context => RateLimitPartition.GetFixedWindowLimiter(
-        PartitionKey(context), _ => new FixedWindowRateLimiterOptions
-        {
-            PermitLimit = 60,
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0,
-            AutoReplenishment = true
-        }));
+    options.AddPolicy("search", context => RateLimitPartition.Get(
+        PartitionKey(context),
+        key => context.RequestServices.GetRequiredService<RateLimitFactory>()
+            .Create("search", key, permitLimit: 60, window: TimeSpan.FromMinutes(1))));
     // A run holds a model concurrency slot for its whole plan, so cap starts per user per minute.
-    options.AddPolicy("agent", context => RateLimitPartition.GetFixedWindowLimiter(
-        PartitionKey(context), _ => new FixedWindowRateLimiterOptions
-        {
-            PermitLimit = 10,
-            Window = TimeSpan.FromMinutes(1),
-            QueueLimit = 0,
-            AutoReplenishment = true
-        }));
+    options.AddPolicy("agent", context => RateLimitPartition.Get(
+        PartitionKey(context),
+        key => context.RequestServices.GetRequiredService<RateLimitFactory>()
+            .Create("agent", key, permitLimit: 10, window: TimeSpan.FromMinutes(1))));
     options.OnRejected = async (context, cancellationToken) =>
     {
-        context.HttpContext.Response.Headers.RetryAfter = "60";
+        var retryAfter = context.Lease.TryGetMetadata(MetadataName.RetryAfter, out var retry)
+            ? Math.Max(1, (int)Math.Ceiling(retry.TotalSeconds))
+            : 60;
+        context.HttpContext.Response.Headers.RetryAfter = retryAfter.ToString(CultureInfo.InvariantCulture);
         await context.HttpContext.Response.WriteAsJsonAsync(new ProblemDetails
         {
             Status = StatusCodes.Status429TooManyRequests,

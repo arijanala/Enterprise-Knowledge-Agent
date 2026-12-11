@@ -97,8 +97,10 @@ waiting for approval are never purged.
 
 ## Rate limits
 
-Per-tenant/subject fixed windows: runbook search 60/min, agent run start 10/min. The limits are
-in-process; multiple API replicas need a distributed store.
+Per-tenant/subject fixed windows: runbook search 60/min, agent run start 10/min. The counters live
+in Redis (`RateLimiting:RedisConfiguration`, set in Compose), so every API replica draws from the
+same budget. Without a configured store the window is process-local; when Redis is unreachable the
+limiter falls back to that process-local window rather than failing open.
 
 ## Demo realm
 
@@ -112,7 +114,7 @@ development.
 - Restrict `/metrics` and `/health/*` at the ingress.
 - Least-privilege PostgreSQL role; separate migration role.
 - Qdrant API key, private network, restricted collection access.
-- Distributed rate-limit store for multiple API replicas.
+- Point `RateLimiting:RedisConfiguration` at a shared Redis for multi-replica API deployments.
 - Backups for PostgreSQL and the document storage volume.
 - Ship `audit_events` to the SIEM and verify the retention purge.
 - Keep the trajectory evaluation gate and the security suite in CI.

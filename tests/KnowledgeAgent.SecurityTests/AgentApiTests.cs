@@ -159,6 +159,90 @@ public sealed class AgentApiTests
         Assert.Equal(HttpStatusCode.Conflict, second.StatusCode);
     }
 
+    [Fact]
+    public async Task TheEventStreamReplaysStepsFromTheCursorAndEndsWithTheRun()
+    {
+        using var factory = new TestWebApplicationFactory();
+        using var client = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var started = await client.PostAsJsonAsync("/api/agent/runs", new { goal = "what should I check for payments-api" });
+        var run = await started.Content.ReadFromJsonAsync<RunDto>(Json);
+
+        var body = await client.GetStringAsync($"/api/agent/runs/{run!.Id}/events?after=0");
+        Assert.Contains("id: 1", body);
+        Assert.Contains("event: step", body);
+        Assert.Contains("event: end", body);
+        Assert.Contains("\"status\":\"Completed\"", body);
+
+        // A cursor past the last step replays no steps but still closes with the terminal run.
+        var tail = await client.GetStringAsync($"/api/agent/runs/{run.Id}/events?after=99");
+        Assert.DoesNotContain("event: step", tail);
+        Assert.Contains("event: end", tail);
+
+        // The browser's reconnect header is honoured when ?after is stale.
+        using var replay = new HttpRequestMessage(HttpMethod.Get, $"/api/agent/runs/{run.Id}/events?after=0");
+        replay.Headers.Add("Last-Event-ID", "99");
+        var replayed = await (await client.SendAsync(replay)).Content.ReadAsStringAsync();
+        Assert.DoesNotContain("event: step", replayed);
+    }
+
+    [Fact]
+    public async Task ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt()
+    {
+        using var factory = new TestWebApplicationFactory(queueRuns: true);
+
+        var waiting = await StartPrivilegedRunAsync(factory);
+        Assert.Equal("Queued", waiting.Status);
+        // The worker consumes the privileged decision, then this answer when it resumes.
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"done","action":"answer","answer":"Restart recorded."}""");
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var approval = await WaitForPendingApprovalAsync(admin);
+        var decided = await admin.PostAsJsonAsync(
+            $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
+
+        // The decision is recorded and the plan continues on the queue worker; the approver's
+        // request must not hold the model call open.
+        Assert.Equal(HttpStatusCode.Accepted, decided.StatusCode);
+        var queued = await decided.Content.ReadFromJsonAsync<RunDto>(Json);
+        Assert.Equal("Queued", queued!.Status);
+
+        var completed = await WaitForStatusAsync(admin, waiting.Id, "Completed");
+        Assert.Equal("Restart recorded.", completed.Answer);
+
+        var detail = await admin.GetFromJsonAsync<DetailDto>($"/api/agent/runs/{waiting.Id}", Json);
+        Assert.Single(detail!.Steps, step => step.Kind == "ToolCall" && step.ToolName == "restart_service");
+    }
+
+    private static async Task<ApprovalDto> WaitForPendingApprovalAsync(HttpClient admin)
+    {
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            var pending = await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json);
+            if (pending is { Count: > 0 }) return pending[0];
+            await Task.Delay(200);
+        }
+
+        throw new TimeoutException("No pending approval appeared.");
+    }
+
+    private static async Task<RunDto> WaitForStatusAsync(HttpClient client, Guid runId, string status)
+    {
+        RunDto? last = null;
+        var deadline = DateTime.UtcNow.AddSeconds(20);
+        while (DateTime.UtcNow < deadline)
+        {
+            // The run endpoint answers with the run envelope, not a bare run.
+            var detail = await client.GetFromJsonAsync<RunDetailDto>($"/api/agent/runs/{runId}", Json);
+            last = detail?.Run;
+            if (last?.Status == status) return last;
+            await Task.Delay(200);
+        }
+
+        throw new TimeoutException($"The run did not reach {status}; last was {last?.Status}.");
+    }
+
     private static async Task<RunDto> StartPrivilegedRunAsync(
         TestWebApplicationFactory factory, string subject = "alice", string role = "employee")
     {
@@ -171,6 +255,7 @@ public sealed class AgentApiTests
     }
 
     private sealed record RunDto(Guid Id, string Status, string? Answer);
+    private sealed record RunDetailDto(RunDto Run);
     private sealed record DetailDto(List<StepDto> Steps);
     private sealed record StepDto(string Kind, string? ToolName);
     private sealed record ApprovalDto(Guid Id, Guid RunId, string ToolName, string Decision);

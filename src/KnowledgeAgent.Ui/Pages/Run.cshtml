@@ -139,9 +139,14 @@ else
                 if (!window.EventSource) return;
                 const after = @(Model.Detail!.Steps.LastOrDefault()?.Sequence ?? 0);
                 const source = new EventSource('/Run?handler=Events&id=@run.Id&after=' + after);
+                // The stream always replays from the sequence rendered above, so a reconnect would
+                // duplicate rows. Track the highest sequence seen and ignore anything already shown.
+                let lastSequence = after;
 
                 source.addEventListener('step', event => {
                     const step = JSON.parse(event.data);
+                    if (step.sequence <= lastSequence) return;
+                    lastSequence = step.sequence;
                     const body = document.getElementById('steps-body');
                     if (!body) return;
                     const row = document.createElement('tr');

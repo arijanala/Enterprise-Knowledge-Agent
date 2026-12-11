@@ -17,6 +17,7 @@ Browser ──cookie──> UI (Razor Pages)
                                           ├──> PostgreSQL  (authoritative: runs, steps, approvals,
                                           │                 services, tickets, documents, grants,
                                           │                 outbox, audit)
+                                          ├──> Redis       (shared rate-limit counters)
                                           ├──> Qdrant      (filtered vector index of runbook chunks)
                                           ├──> TEI/BGE     (embeddings)
                                           └──> OpenCode    (planning model)
@@ -90,8 +91,17 @@ executes it with the persisted scope, and lets the recovery sweep fail anything 
 crash. The time budget applies to each driving call, not to time spent waiting for a queue slot or
 a human decision.
 
-`GET /api/agent/runs/{id}/events` streams steps as server-sent events, replaying from `after` and
-ending with the terminal status. The UI proxies the stream so the bearer token stays server-side.
+An approval decision follows the same rule. The endpoint records the decision with a conditional
+update (a lost race answers `409`), moves the waiting run back to `Queued` and answers `202`, so the
+plan continues on the worker instead of inside the administrator's request. With queuing off, the
+decision resumes the run inline.
+
+`GET /api/agent/runs/{id}/events` streams steps as server-sent events, replaying from `after` or the
+browser's `Last-Event-ID` header and ending with the terminal status. The UI proxies the stream so
+the bearer token stays server-side, and ignores any step sequence it has already rendered. Each open
+stream keeps its own cursor: a poll reads only steps past the last sequence sent, plus a status-only
+projection of the run, so a dashboard left open costs two narrow queries per second instead of
+reloading the trajectory.
 
 ## Tools
 

@@ -26,6 +26,14 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
             return Task.FromResult(_runs.TryGetValue(id, out var run) && run.TenantId == tenantId ? run : null);
     }
 
+    public Task<AgentRunState?> GetRunStateAsync(Guid id, string tenantId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult(_runs.TryGetValue(id, out var run) && run.TenantId == tenantId
+                ? new AgentRunState(run.Status, run.UpdatedAt)
+                : null);
+    }
+
     public Task AppendStepAsync(AgentStep step, CancellationToken ct)
     {
         lock (_gate) _steps.Add(step);
@@ -37,6 +45,15 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         lock (_gate)
             return Task.FromResult<IReadOnlyList<AgentStep>>(
                 _steps.Where(step => step.RunId == runId).OrderBy(step => step.Sequence).ToArray());
+    }
+
+    public Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<AgentStep>>(_steps
+                .Where(step => step.RunId == runId && step.Sequence > afterSequence)
+                .OrderBy(step => step.Sequence)
+                .ToArray());
     }
 
     public Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct)
@@ -111,6 +128,39 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         {
             var match = _approvals.FirstOrDefault(entry => entry.Id == approvalId && entry.TenantId == tenantId);
             return Task.FromResult(match);
+        }
+    }
+
+    public Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var index = _approvals.FindIndex(entry =>
+                entry.Id == approvalId && entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending);
+            if (index < 0) return Task.FromResult(false);
+            _approvals[index] = _approvals[index] with
+            {
+                Decision = decision,
+                DecidedBy = decidedBy,
+                DecidedAt = decidedAt,
+                Comment = comment,
+                PolicyFingerprint = policyFingerprint
+            };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId ||
+                run.Status != AgentRunStatus.WaitingForApproval)
+                return Task.FromResult(false);
+            _runs[id] = run with { Status = AgentRunStatus.Queued, UpdatedAt = now };
+            return Task.FromResult(true);
         }
     }
 

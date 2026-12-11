@@ -44,6 +44,8 @@ services:
       Authentication__MetadataAddress: "http://keycloak:8080/realms/knowledge-agent/.well-known/openid-configuration"
       Authentication__ValidIssuer: "${KEYCLOAK_ISSUER:-http://localhost:8180/realms/knowledge-agent}"
       Authentication__RequireHttpsMetadata: "false"
+      # Rate-limit counters are shared by every API replica. Without this the window is per process.
+      RateLimiting__RedisConfiguration: "redis:6379"
     volumes:
       - "documents-data:/app/data/documents"
       - "opencode-data:/home/app/.local/share/opencode"

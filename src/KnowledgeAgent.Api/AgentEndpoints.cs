@@ -140,7 +140,8 @@ public static class AgentEndpoints
             });
 
         // Server-sent events over the durable trajectory. Polling the store keeps the stream correct
-        // across replicas and after a reconnect (Last-Event-ID is the step sequence).
+        // across replicas. Reconnects resume from the browser's Last-Event-ID header, with ?after as
+        // the fallback for clients that cannot replay it.
         api.MapGet("/runs/{id:guid}/events", async (Guid id, int? after, ClaimsPrincipal user,
             IAgentRunStore runs, HttpContext http, CancellationToken ct) =>
         {
@@ -153,40 +154,48 @@ public static class AgentEndpoints
             http.Response.Headers.CacheControl = "no-cache";
             http.Response.Headers["X-Accel-Buffering"] = "no";
             var json = new JsonSerializerOptions(JsonSerializerDefaults.Web);
-            var sequence = Math.Max(0, after ?? 0);
+            var lastEventId = int.TryParse(http.Request.Headers["Last-Event-ID"], out var headerAfter)
+                ? headerAfter
+                : 0;
+            var sequence = Math.Max(0, Math.Max(after ?? 0, lastEventId));
             var lastStatus = run.Status;
 
             try
             {
                 while (!ct.IsCancellationRequested)
                 {
-                    var steps = await runs.ListStepsAsync(id, ct);
-                    foreach (var step in steps.Where(s => s.Sequence > sequence).OrderBy(s => s.Sequence))
+                    // Cursor query on the (run, sequence) index: each poll reads only unseen steps.
+                    var steps = await runs.ListStepsAfterAsync(id, sequence, ct);
+                    foreach (var step in steps.OrderBy(step => step.Sequence))
                     {
                         sequence = step.Sequence;
                         await http.Response.WriteAsync(
                             $"id: {step.Sequence}\nevent: step\ndata: {JsonSerializer.Serialize(ToResponse(step), json)}\n\n", ct);
                     }
-                    await http.Response.Body.FlushAsync(ct);
 
-                    var current = await runs.GetRunAsync(id, scope.TenantId, ct);
-                    if (current is null) break;
+                    // A poll reads the status only; the full run is loaded once, when the stream ends.
+                    var state = await runs.GetRunStateAsync(id, scope.TenantId, ct);
+                    if (state is null) break;
 
                     // A status change is rendered server-side (answer box, approval form), so tell the
                     // page to reload rather than making it poll on its own.
-                    if (current.Status != lastStatus)
+                    if (state.Status != lastStatus)
                     {
-                        lastStatus = current.Status;
+                        lastStatus = state.Status;
                         await http.Response.WriteAsync(
-                            $"event: status\ndata: {JsonSerializer.Serialize(new { status = current.Status.ToString() }, json)}\n\n", ct);
-                        await http.Response.Body.FlushAsync(ct);
+                            $"event: status\ndata: {JsonSerializer.Serialize(new { status = state.Status.ToString() }, json)}\n\n", ct);
                     }
+                    await http.Response.Body.FlushAsync(ct);
 
-                    if (current.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
+                    if (state.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
                     {
-                        await http.Response.WriteAsync(
-                            $"event: end\ndata: {JsonSerializer.Serialize(ToResponse(current), json)}\n\n", ct);
-                        await http.Response.Body.FlushAsync(ct);
+                        var finished = await runs.GetRunAsync(id, scope.TenantId, ct);
+                        if (finished is not null)
+                        {
+                            await http.Response.WriteAsync(
+                                $"event: end\ndata: {JsonSerializer.Serialize(ToResponse(finished), json)}\n\n", ct);
+                            await http.Response.Body.FlushAsync(ct);
+                        }
                         break;
                     }
 
@@ -253,7 +262,13 @@ public static class AgentEndpoints
                     Comment = comment,
                     PolicyFingerprint = fingerprint
                 };
-                await runs.SaveApprovalAsync(decided, ct);
+                // Conditional store transition: both administrators can pass the pending check above,
+                // but only the request that still finds a pending row records the decision.
+                var recorded = await runs.TryDecideApprovalAsync(decided.Id, tenant, decided.Decision,
+                    subject, decided.DecidedAt!.Value, comment, fingerprint, ct);
+                if (!recorded)
+                    return Conflict("This approval has already been decided.", http);
+
                 var decidedLabel = decided.Decision == ApprovalDecision.Approved ? "approved" : "rejected";
                 AgentTelemetry.ApprovalsDecided.Add(1,
                     new KeyValuePair<string, object?>("decision", decidedLabel));
@@ -261,11 +276,31 @@ public static class AgentEndpoints
                     (clock.GetUtcNow() - approval.CreatedAt).TotalSeconds,
                     new KeyValuePair<string, object?>("decision", decidedLabel));
 
-                // Resume with the requester's stored scope, not the approver's. An administrator
-                // deciding a call must not widen what the rest of the run may read. Runs created
-                // before the snapshot existed fall back to the caller's scope.
                 var pendingRun = await runs.GetRunAsync(runId, tenant, ct);
                 if (pendingRun is null) return Results.NotFound();
+
+                if (settings.QueueRuns)
+                {
+                    // The rest of the plan belongs on the worker, not on the approver's request: a slow
+                    // plan must not hold the click open, and a closed tab must not cancel a call that was
+                    // just approved. The worker resumes with the approval already recorded.
+                    if (!await runs.TryRequeueForResumeAsync(runId, tenant, clock.GetUtcNow(), ct))
+                    {
+                        await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
+                            runId.ToString(), $"tool={approval.ToolName};run_status=not_waiting",
+                            http.TraceIdentifier, ct);
+                        return Conflict("The run is no longer waiting for approval.", http);
+                    }
+
+                    await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
+                        runId.ToString(), $"tool={approval.ToolName};run_status=Queued", http.TraceIdentifier, ct);
+                    return Results.Accepted($"/api/agent/runs/{runId}",
+                        ToResponse(pendingRun with { Status = AgentRunStatus.Queued }));
+                }
+
+                // Inline resume keeps the requester's stored scope, not the approver's: deciding a call
+                // must not widen what the rest of the run may read. Runs created before the snapshot
+                // existed fall back to the caller's scope.
                 var resumeScope = pendingRun.ScopeUserIds is null
                     ? RequestScope.From(user)
                     : pendingRun.ToAccessScope();

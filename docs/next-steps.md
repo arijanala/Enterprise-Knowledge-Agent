@@ -59,7 +59,14 @@ curl -s http://localhost:8180/realms/knowledge-agent/protocol/openid-connect/tok
 
 ## Code review — findings
 
-Ordered by how much damage the issue can do, not by effort. Nothing here is fixed yet.
+Ordered by how much damage the issue can do, not by effort.
+
+> **Status (2026-12-11):** findings 1 to 7 are fixed, in the order suggested below. The event stream
+> polls steps after its own cursor and a status-only projection, and rate-limit counters live in
+> Redis so replicas share one budget. Finding 8's tests now exist: `AgentApprovalConcurrencyTests`,
+> `AgentLeaseHeartbeatTests`, `AgentStreamCursorTests`, `DistributedRateLimiterTests` and
+> `ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt`. The notes under each heading are kept
+> as written so the reasoning behind the fixes is still readable.
 
 ### 1. Approving a tool runs the rest of the plan inline on the admin's request — high
 

@@ -17,7 +17,7 @@ with dropped capabilities.
 | Worker | `http://localhost:6225` | health and `/metrics` only |
 | PostgreSQL | `localhost:5433` | `knowledge` / `knowledge` / `local-development-only` |
 | Qdrant | `http://localhost:6433` | collection `knowledge-chunks`, bootstrapped at API startup |
-| Redis | internal Compose service | UI ticket/cache store; not published |
+| Redis | internal Compose service | UI ticket/cache store and API rate-limit counters; not published |
 | Keycloak | `http://localhost:8180` | realm `knowledge-agent`; master admin `admin` / `local-development-only` |
 | Embeddings (TEI) | `http://localhost:8097` | `BAAI/bge-small-en-v1.5` |
 | Prometheus | `http://localhost:9190` | scrapes `api:8080` and `worker:8080` |
@@ -219,7 +219,8 @@ conditional, so a run is recovered and audited exactly once.
 - Ingestion claims rows with `FOR UPDATE SKIP LOCKED`; outbox messages use leases.
 - Queued runs can be claimed by any API replica; the conditional claim means each run executes
   once. Keep `Agent:QueuePollSeconds` modest and scale API replicas for model concurrency.
-- Use a distributed rate-limit store with multiple API replicas.
+- Rate-limit counters live in Redis (`RateLimiting:RedisConfiguration`), so replicas share one
+  budget. Without it each replica limits on its own; a Redis outage degrades to that behavior.
 - The SSE timeline is served per replica from the shared store, so a reconnect after a deploy still
   replays the trajectory from `after`.
 

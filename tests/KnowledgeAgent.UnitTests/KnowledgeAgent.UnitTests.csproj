@@ -19,6 +19,7 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="..\..\src\KnowledgeAgent.Api\KnowledgeAgent.Api.csproj" />
     <ProjectReference Include="..\..\src\KnowledgeAgent.Application\KnowledgeAgent.Application.csproj" />
     <ProjectReference Include="..\..\src\KnowledgeAgent.Domain\KnowledgeAgent.Domain.csproj" />
     <ProjectReference Include="..\..\src\KnowledgeAgent.Infrastructure\KnowledgeAgent.Infrastructure.csproj" />

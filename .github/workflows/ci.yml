@@ -61,3 +61,34 @@ jobs:
 
       - name: Validate Docker Compose configuration
         run: docker compose -f infrastructure/docker-compose.yml config --quiet
+
+  image:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      # A bad probe port inside the image broke `run.ps1` while restore/build/test and
+      # `compose config` all stayed green, so the container itself has to be exercised.
+      - name: Build the API image
+        run: docker build --target api --tag knowledge-agent-api:ci .
+
+      - name: Assert the API container becomes healthy on 8080
+        run: |
+          set -euo pipefail
+          docker run --detach --name api-healthcheck --publish 18080:8080 knowledge-agent-api:ci
+          trap 'docker logs api-healthcheck || true; docker rm -f api-healthcheck || true' EXIT
+          for attempt in $(seq 1 40); do
+            status="$(docker inspect --format '{{.State.Health.Status}}' api-healthcheck 2>/dev/null || echo missing)"
+            echo "attempt ${attempt}: health=${status}"
+            if [ "$status" = "healthy" ]; then
+              curl -fsS http://localhost:18080/health/live
+              exit 0
+            fi
+            if [ "$status" = "unhealthy" ] || [ "$status" = "exited" ]; then
+              echo "container reported ${status}" >&2
+              exit 1
+            fi
+            sleep 3
+          done
+          echo "container did not become healthy" >&2
+          exit 1
