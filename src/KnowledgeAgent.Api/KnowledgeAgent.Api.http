@@ -1,6 +1,0 @@
-@KnowledgeAgent.Api_HostAddress = http://localhost:6224
-
-GET {{KnowledgeAgent.Api_HostAddress}}/weatherforecast/
-Accept: application/json
-
-###
