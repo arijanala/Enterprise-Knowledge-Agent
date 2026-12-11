@@ -40,8 +40,15 @@ Verified live on 2026-12-10, with the real model (`opencode/big-pickle`):
 - Prometheus now keeps its TSDB across a recreate (same `minTime`, series grew), and the two
   orphaned anonymous volumes from before the fix were removed.
 
-Not verified yet: the UI approval form (the smoke test posted with an admin bearer token) and the
-SSE dedupe in a browser.
+Checked in a real browser on 2026-12-11 (installed Chrome driven by `puppeteer-core`, headless):
+signing in through Keycloak as `admin`, opening the run page and clicking Approve took the run from
+`WaitingForApproval` to `Queued`; the worker executed `restart_service` exactly once; and the page
+live-updated to the final state without a manual reload. Forcing every event-stream request back to
+`after=0`, so the stream replayed steps the table already showed, still left the rendered sequences
+unique and contiguous. This check caught that the page's inline script had never executed at all —
+the UI sends `script-src 'self'` — so the stream now lives in `wwwroot/js/run-stream.js`.
+
+Still unverified: the CI image job in GitHub Actions (it has to run there once).
 
 ## How to pick this up
 
