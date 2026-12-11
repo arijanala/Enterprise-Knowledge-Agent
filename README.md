@@ -6,10 +6,6 @@ KnowledgeAgent is a reference implementation of the fourth capability tier of en
 agent that does not just answer a question, but chooses tools, keeps a durable trajectory, and stops
 at a human approval gate before any privileged action.
 
-It is the companion project to [Aegis Knowledge](https://github.com/arijanala/Enterprise-Knowledge-Assistant),
-which covers retrieval-augmented answering. The platform — Keycloak tenancy, PostgreSQL, Qdrant, the
-ingestion worker, observability — is reused; the product surface is new.
-
 > Reference implementation for a portfolio, not a production deployment. The privileged actions are
 > simulated; see [What is simulated](#what-is-simulated).
 
