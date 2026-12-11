@@ -90,10 +90,11 @@ Ordered by how much damage the issue can do, not by effort.
 > stream polls steps after its own cursor and a status-only projection, and rate-limit counters live
 > in Redis so replicas share one budget. Finding 8's tests now exist: `AgentApprovalConcurrencyTests`,
 > `AgentLeaseHeartbeatTests`, `AgentStreamCursorTests`, `DistributedRateLimiterTests` and
-> `ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt`. Finding 6's image job was added, then
-> removed on request the same day, so CI again only runs `docker compose config --quiet` against the
-> container definition — a bad probe port in the `Dockerfile` would still pass CI. The notes under
-> each heading are kept as written so the reasoning behind the fixes is still readable.
+> `ApprovingAQueuedRunReturnsAcceptedAndTheWorkerCompletesIt`. Finding 6's image job builds the API
+> image and waits for the container to report healthy, with `Authentication__RequireHttpsMetadata=false`
+> set because the container has no Keycloak; the image itself defaults its document root to
+> `/app/data/documents`. The notes under each heading are kept as written so the reasoning behind the
+> fixes is still readable.
 
 ### 1. Approving a tool runs the rest of the plan inline on the admin's request — high
 
