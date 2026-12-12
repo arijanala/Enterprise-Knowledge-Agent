@@ -287,17 +287,71 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         await db.AgentRuns.Where(x => x.CompletedAt != null && x.CompletedAt < olderThan)
             .ExecuteDeleteAsync(ct);
 
+    public async Task<IReadOnlyList<ApprovalRequest>> ExpireStaleApprovalsAsync(
+        DateTimeOffset issuedBefore, DateTimeOffset now, int take, CancellationToken ct)
+    {
+        var candidates = await db.AgentApprovals.AsNoTracking()
+            .Where(x => x.Decision == ApprovalDecision.Pending && x.CreatedAt < issuedBefore)
+            .OrderBy(x => x.CreatedAt)
+            .Take(take)
+            .ToListAsync(ct);
+        if (candidates.Count == 0) return [];
+
+        var expired = new List<ApprovalRequest>(candidates.Count);
+        foreach (var row in candidates)
+        {
+            // Conditional: a decision or a concurrent sweep between the read and this write wins.
+            var affected = await db.AgentApprovals
+                .Where(x => x.Id == row.Id && x.Decision == ApprovalDecision.Pending)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Decision, ApprovalDecision.Expired)
+                    .SetProperty(x => x.DecidedBy, "system")
+                    .SetProperty(x => x.DecidedAt, (DateTimeOffset?)now)
+                    .SetProperty(x => x.Comment, ApprovalPolicy.ExpiredComment), ct);
+            if (affected == 0) continue;
+
+            // The approval is no longer actionable, so the run cannot stay waiting on it.
+            await db.AgentRuns
+                .Where(x => x.Id == row.RunId && x.Status == AgentRunStatus.WaitingForApproval)
+                .ExecuteUpdateAsync(setters => setters
+                    .SetProperty(x => x.Status, AgentRunStatus.Failed)
+                    .SetProperty(x => x.FailureReason, ApprovalPolicy.ExpiredFailureReason)
+                    .SetProperty(x => x.CompletedAt, (DateTimeOffset?)now)
+                    .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+
+            expired.Add(Map(row) with
+            {
+                Decision = ApprovalDecision.Expired,
+                DecidedBy = "system",
+                DecidedAt = now,
+                Comment = ApprovalPolicy.ExpiredComment
+            });
+        }
+
+        return expired;
+    }
+
     public async Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct)
     {
         var pending = await db.AgentApprovals.CountAsync(x => x.Decision == ApprovalDecision.Pending, ct);
         var running = await db.AgentRuns.CountAsync(x => x.Status == AgentRunStatus.Running, ct);
-        if (running == 0) return new AgentBacklog(pending, 0, 0);
+
+        var oldestPending = await db.AgentApprovals
+            .Where(x => x.Decision == ApprovalDecision.Pending)
+            .Select(x => (DateTimeOffset?)x.CreatedAt)
+            .OrderBy(x => x)
+            .FirstOrDefaultAsync(ct);
+        var oldestPendingAge = oldestPending is null
+            ? 0
+            : Math.Max(0, (now - oldestPending.Value).TotalSeconds);
+
+        if (running == 0) return new AgentBacklog(pending, 0, 0, oldestPendingAge);
 
         var oldest = await db.AgentRuns.Where(x => x.Status == AgentRunStatus.Running)
             .Select(x => x.UpdatedAt ?? x.CreatedAt)
             .OrderBy(x => x)
             .FirstAsync(ct);
-        return new AgentBacklog(pending, running, Math.Max(0, (now - oldest).TotalSeconds));
+        return new AgentBacklog(pending, running, Math.Max(0, (now - oldest).TotalSeconds), oldestPendingAge);
     }
 
     private const int MaxRecoveryBatch = 500;

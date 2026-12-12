@@ -14,8 +14,9 @@
         <span class="eyebrow">Administrator</span>
         <h1>Approval inbox</h1>
         <p class="muted">
-            Privileged tool calls waiting for a decision in this tenant. The requester cannot approve
-            their own call.
+            Privileged tool calls waiting for a decision in this tenant. Each request shows what it
+            will change, whether it can be undone, and the evidence the agent used. The requester
+            cannot approve their own call.
         </p>
     </div>
 </section>
@@ -28,39 +29,67 @@
 }
 else
 {
-    <section class="card">
-        <div class="table-wrap">
-            <table>
-                <thead>
-                    <tr>
-                        <th>Requested</th>
-                        <th>Tool</th>
-                        <th>Arguments</th>
-                        <th>Requester</th>
-                        <th>Decision</th>
-                    </tr>
-                </thead>
-                <tbody>
-                    @foreach (var approval in Model.Pending)
-                    {
-                        <tr>
-                            <td>@approval.CreatedAt.ToString("u")</td>
-                            <td><code>@approval.ToolName</code></td>
-                            <td><pre>@approval.Arguments</pre></td>
-                            <td>@approval.RequestedBy</td>
-                            <td>
-                                <form method="post" asp-page-handler="Decide"
-                                      asp-route-runId="@approval.RunId" asp-route-approvalId="@approval.Id">
-                                    <input type="text" name="comment" maxlength="1024" placeholder="Reason" />
-                                    <button class="btn btn-primary btn-small" type="submit" name="decision" value="approve">Approve</button>
-                                    <button class="btn btn-quiet btn-small" type="submit" name="decision" value="reject">Reject</button>
-                                </form>
-                                <a asp-page="/Run" asp-route-id="@approval.RunId">Open timeline →</a>
-                            </td>
-                        </tr>
-                    }
-                </tbody>
-            </table>
-        </div>
-    </section>
+    @foreach (var approval in Model.Pending)
+    {
+        <section class="card approval-card">
+            <div class="section-heading">
+                <div>
+                    <span class="eyebrow">Privileged action</span>
+                    <h2><code>@approval.ToolName</code></h2>
+                    <p class="muted">
+                        Requested by <code>@approval.RequestedBy</code> · @approval.RequestedAt.ToString("u")
+                    </p>
+                </div>
+                <span class="badge @(approval.Reversible ? "badge-ok" : "badge-danger")">
+                    @(approval.Reversible ? "Reversible" : "Not reversible")
+                </span>
+            </div>
+
+            <h3>Goal</h3>
+            <p>@approval.Goal</p>
+
+            <div class="approval-impact @(approval.Reversible ? "approval-impact-ok" : "approval-impact-danger")">
+                <strong>If approved:</strong> @approval.Impact
+            </div>
+
+            @if (approval.PriorTools.Count > 0)
+            {
+                <p class="muted">Checked before asking: @string.Join(", ", approval.PriorTools)</p>
+            }
+
+            <h3>Evidence</h3>
+            @if (approval.Evidence.Count == 0)
+            {
+                <p class="muted">No observations were recorded before this request.</p>
+            }
+            else
+            {
+                @foreach (var evidence in approval.Evidence)
+                {
+                    <div class="evidence">
+                        <div class="evidence-title">@evidence.Title</div>
+                        <pre>@evidence.Detail</pre>
+                    </div>
+                }
+            }
+
+            <h3>Exact call</h3>
+            <pre>@approval.Arguments</pre>
+
+            <form method="post" asp-page-handler="Decide"
+                  asp-route-runId="@approval.RunId" asp-route-approvalId="@approval.Id">
+                <input type="text" name="comment" maxlength="1024" placeholder="Reason (recorded with the decision)" />
+                <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+                <button class="btn btn-quiet" type="submit" name="decision" value="reject">Reject</button>
+            </form>
+
+            <p class="muted approval-meta">
+                @if (approval.ExpiresAt is not null)
+                {
+                    <text>Expires @approval.ExpiresAt.Value.ToString("u") · </text>
+                }
+                <a asp-page="/Run" asp-route-id="@approval.RunId">Open full timeline →</a>
+            </p>
+        </section>
+    }
 }

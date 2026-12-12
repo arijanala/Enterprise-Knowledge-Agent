@@ -51,6 +51,33 @@ public sealed record AgentRunDetailResponse(
     IReadOnlyList<AgentStepResponse> Steps,
     IReadOnlyList<ApprovalResponse> Approvals);
 
+public sealed record ApprovalEvidenceResponse(string Kind, string Title, string Detail);
+
+/// <summary>
+/// The approval inbox is a decision surface, so it carries the payload a person needs to decide:
+/// the goal, the exact call, what it does, whether it can be undone, and the evidence the agent
+/// relied on. The trajectory remains the source of truth; this is a projection of it.
+/// </summary>
+public sealed record ApprovalContextResponse(
+    Guid Id,
+    Guid RunId,
+    string Goal,
+    string ToolName,
+    string Arguments,
+    string RequestedBy,
+    DateTimeOffset RequestedAt,
+    DateTimeOffset? ExpiresAt,
+    long? SecondsUntilExpiry,
+    string Impact,
+    bool Reversible,
+    IReadOnlyList<string> PriorTools,
+    IReadOnlyList<ApprovalEvidenceResponse> Evidence,
+    string Decision,
+    string? DecidedBy,
+    DateTimeOffset? DecidedAt,
+    string? Comment,
+    DateTimeOffset? ExecutedAt);
+
 public static class AgentEndpoints
 {
     public static IEndpointRouteBuilder MapAgentApi(this IEndpointRouteBuilder app)
@@ -212,10 +239,32 @@ public static class AgentEndpoints
 
         var admin = app.MapGroup("/api/agent").RequireAuthorization("Administrator");
 
-        admin.MapGet("/approvals", async (int? take, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        admin.MapGet("/approvals", async (int? take, ClaimsPrincipal user, IAgentRunStore runs,
+            IToolRegistry tools, IOptions<AgentOptions> agentOptions, TimeProvider clock, CancellationToken ct) =>
         {
-            var pending = await runs.ListPendingApprovalsAsync(RequestScope.Tenant(user), Math.Clamp(take ?? 50, 1, 200), ct);
-            return Results.Ok(pending.Select(ToResponse));
+            var tenant = RequestScope.Tenant(user);
+            var pending = await runs.ListPendingApprovalsAsync(tenant, Math.Clamp(take ?? 50, 1, 200), ct);
+            var now = clock.GetUtcNow();
+            var expiryHours = agentOptions.Value.ApprovalExpiryHours;
+
+            // Load each run and its trajectory once, then project every approval on it. The inbox
+            // holds a handful of approvals, so this stays a small number of narrow queries.
+            var contexts = new List<ApprovalContextResponse>(pending.Count);
+            foreach (var group in pending.GroupBy(approval => approval.RunId))
+            {
+                var run = await runs.GetRunAsync(group.Key, tenant, ct);
+                if (run is null) continue;
+
+                var steps = await runs.ListStepsAsync(group.Key, ct);
+                foreach (var approval in group)
+                {
+                    contexts.Add(ToContext(ApprovalContextBuilder.Build(
+                        run, approval, steps, tools.Find(approval.ToolName)?.Descriptor, now, expiryHours)));
+                }
+            }
+
+            contexts.Sort((left, right) => left.RequestedAt.CompareTo(right.RequestedAt));
+            return Results.Ok(contexts);
         });
 
         admin.MapPost("/runs/{runId:guid}/approvals/{approvalId:guid}",
@@ -238,12 +287,15 @@ public static class AgentEndpoints
                 if (approval.Decision != ApprovalDecision.Pending)
                     return Conflict("This approval has already been decided.", http);
 
+                var settings = agentOptions.Value;
+                if (ApprovalPolicy.IsExpired(approval, settings, clock.GetUtcNow()))
+                    return Conflict("This approval has expired; the run must be started again.", http);
+
                 // Four eyes: the person who asked for the action cannot be the person who allows it.
                 if (approval.RequestedBy == subject)
                     return Conflict("The requester cannot approve their own tool call.", http);
 
                 // Re-authorize against the policy in force now, not when the request was recorded.
-                var settings = agentOptions.Value;
                 var tool = tools.Find(approval.ToolName);
                 if (tool is null)
                     return Conflict("This tool is no longer registered.", http);
@@ -334,4 +386,13 @@ public static class AgentEndpoints
         approval.Id, approval.RunId, approval.ToolName, approval.Arguments, approval.RequestedBy,
         approval.Decision.ToString(), approval.CreatedAt, approval.DecidedBy, approval.DecidedAt, approval.Comment,
         approval.ExecutedAt);
+
+    private static ApprovalContextResponse ToContext(ApprovalContext context) => new(
+        context.Approval.Id, context.Approval.RunId, context.Run.Goal, context.Approval.ToolName,
+        context.DisplayArguments, context.Approval.RequestedBy, context.Approval.CreatedAt,
+        context.ExpiresAt, context.SecondsUntilExpiry, context.Impact, context.Reversible,
+        context.PriorTools,
+        context.Evidence.Select(item => new ApprovalEvidenceResponse(item.Kind, item.Title, item.Detail)).ToArray(),
+        context.Approval.Decision.ToString(), context.Approval.DecidedBy, context.Approval.DecidedAt,
+        context.Approval.Comment, context.Approval.ExecutedAt);
 }

@@ -6,7 +6,9 @@ public enum AgentRunStatus { Running, WaitingForApproval, Completed, Failed, Can
 // Values are persisted as integers, so new kinds are appended rather than inserted.
 public enum AgentStepKind { Thought, ToolCall, Observation, Answer, Guardrail, Approval, SubAgent }
 
-public enum ApprovalDecision { Pending, Approved, Rejected }
+// Values are persisted as integers, so new decisions are appended rather than inserted.
+// Expired is terminal and, like Rejected, is never executed.
+public enum ApprovalDecision { Pending, Approved, Rejected, Expired }
 
 /// <summary>
 /// One bounded attempt to reach a goal. A run is tenant-scoped and always attributable to the user

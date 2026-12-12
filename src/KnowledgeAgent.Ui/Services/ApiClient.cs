@@ -34,8 +34,9 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
         return await response.Content.ReadFromJsonAsync<AgentRunDetailDto>(JsonOptions, cancellationToken);
     }
 
-    public async Task<IReadOnlyList<ApprovalDto>> ListPendingApprovalsAsync(CancellationToken cancellationToken = default) =>
-        await SendListAsync<ApprovalDto>("api/agent/approvals", cancellationToken);
+    public async Task<IReadOnlyList<ApprovalContextDto>> ListPendingApprovalContextsAsync(
+        CancellationToken cancellationToken = default) =>
+        await SendListAsync<ApprovalContextDto>("api/agent/approvals", cancellationToken);
 
     public Task<AgentRunDto> DecideAsync(
         Guid runId, Guid approvalId, string decision, string? comment, CancellationToken cancellationToken = default) =>

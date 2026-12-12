@@ -101,6 +101,10 @@ public sealed class AgentRunner(
         {
             var resumed = await ResumePendingCallAsync(run, userId, scope, steps, sequence, ct);
             if (resumed.Waiting) return resumed.Run;
+            // The resume path can also end the run itself (an approval that expired, for example).
+            // Never keep planning for a run that is already terminal.
+            if (resumed.Run.Status is AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Completed)
+                return resumed.Run;
             sequence = resumed.Sequence;
             lastError = resumed.Error;
         }
@@ -350,8 +354,21 @@ public sealed class AgentRunner(
         if (approval is null)
             return (false, run, sequence, null);
 
+        var now = clock.GetUtcNow();
+
+        // Expired is terminal: an approval the system retired must never be executed, even if this
+        // resume raced the expiry sweep.
+        if (approval.Decision == ApprovalDecision.Expired)
+            return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
+
         if (approval.Decision == ApprovalDecision.Pending)
+        {
+            // A pending request that outlived the window is not actionable any more. The sweep would
+            // fail it on its next pass; doing it here keeps the resume path from waiting forever.
+            if (ApprovalPolicy.IsExpired(approval, settings, now))
+                return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
             return (true, run with { Status = AgentRunStatus.WaitingForApproval }, sequence, null);
+        }
 
         if (approval.Decision == ApprovalDecision.Rejected)
         {
@@ -366,6 +383,11 @@ public sealed class AgentRunner(
             RecordGuardrail("already_executed");
             return (false, run, sequence, $"Tool '{approval.ToolName}' was already executed. Do not repeat it.");
         }
+
+        // Approved, not yet executed, but past the window: a decision taken just before the deadline
+        // must not run the stored call just after it.
+        if (ApprovalPolicy.IsExpired(approval, settings, now))
+            return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
 
         var tool = tools.Find(approval.ToolName);
         if (tool is null)
@@ -422,6 +444,35 @@ public sealed class AgentRunner(
         if (executed is null)
             return (true, await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run, sequence, null);
         return (false, run, executed.Value, null);
+    }
+
+    /// <summary>
+    /// Ends a run whose approval is no longer actionable. The approval is marked expired so it can
+    /// never be decided later, and the run fails as <c>approval_expired</c> instead of waiting
+    /// forever. The caller returns <paramref name="Run"/> unchanged because it is already terminal.
+    /// </summary>
+    private async Task<(bool Waiting, AgentRun Run, int Sequence, string? Error)> ExpireApprovalAsync(
+        AgentRun run, ApprovalRequest approval, List<AgentStep> steps, int sequence, CancellationToken ct)
+    {
+        if (approval.Decision != ApprovalDecision.Expired)
+        {
+            await runs.SaveApprovalAsync(approval with
+            {
+                Decision = ApprovalDecision.Expired,
+                DecidedBy = "system",
+                DecidedAt = clock.GetUtcNow(),
+                Comment = ApprovalPolicy.ExpiredComment
+            }, ct);
+            AgentTelemetry.ApprovalsExpired.Add(1);
+        }
+
+        RecordGuardrail("approval_expired");
+        await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, ApprovalPolicy.ExpiredMessage,
+            approval.ToolName, null, null, steps, ct);
+        logger.LogWarning("Approval for {Tool} on run {RunId} expired; the run was stopped",
+            approval.ToolName, run.Id);
+        return (false, await FailAsync(run, ApprovalPolicy.ExpiredFailureReason, run.StepsUsed, ct),
+            sequence, ApprovalPolicy.ExpiredMessage);
     }
 
     /// <summary>

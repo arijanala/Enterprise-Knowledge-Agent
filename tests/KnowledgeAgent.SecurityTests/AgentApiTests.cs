@@ -97,6 +97,14 @@ public sealed class AgentApiTests
         var pending = await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json);
         var approval = Assert.Single(pending!);
 
+        // The inbox is a decision surface: it must carry the goal, the impact and the evidence,
+        // not only the tool name and raw arguments.
+        Assert.Equal("restart payments-api", approval.Goal);
+        Assert.Contains("Restart", approval.Impact);
+        Assert.False(approval.Reversible);
+        Assert.NotNull(approval.ExpiresAt);
+        Assert.Contains(approval.Evidence, item => item.Title == "Why the agent wants this");
+
         var decided = await admin.PostAsJsonAsync(
             $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}",
             new { decision = "approve", comment = "Checked the queue." });
@@ -258,5 +266,8 @@ public sealed class AgentApiTests
     private sealed record RunDetailDto(RunDto Run);
     private sealed record DetailDto(List<StepDto> Steps);
     private sealed record StepDto(string Kind, string? ToolName);
-    private sealed record ApprovalDto(Guid Id, Guid RunId, string ToolName, string Decision);
+    private sealed record EvidenceDto(string Kind, string Title, string Detail);
+    private sealed record ApprovalDto(
+        Guid Id, Guid RunId, string ToolName, string Decision, string Goal, string Impact,
+        bool Reversible, DateTimeOffset? ExpiresAt, List<string> PriorTools, List<EvidenceDto> Evidence);
 }

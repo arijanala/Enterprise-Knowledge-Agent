@@ -48,6 +48,9 @@ public static class AgentTelemetry
     public static readonly Histogram<double> ApprovalDecisionDuration = Meter.CreateHistogram<double>(
         "agent.approval.decision.duration", "s", "Time from approval request to human decision");
 
+    public static readonly Counter<long> ApprovalsExpired = Meter.CreateCounter<long>(
+        "agent.approvals.expired", description: "Approvals that expired without being executed");
+
     public static readonly Counter<long> RunsRecovered = Meter.CreateCounter<long>(
         "agent.runs.recovered", description: "Runs failed by the recovery sweep because their host stopped updating them");
 
@@ -72,6 +75,10 @@ public static class AgentTelemetry
     public static readonly ObservableGauge<double> OldestRunningAge = Meter.CreateObservableGauge(
         "agent.runs.running.age", () => Backlog.OldestRunningAgeSeconds, "s",
         "Age of the run that has gone longest without progress");
+
+    public static readonly ObservableGauge<double> OldestPendingApprovalAge = Meter.CreateObservableGauge(
+        "agent.approvals.pending.age", () => Backlog.OldestPendingApprovalAgeSeconds, "s",
+        "Age of the pending approval that has waited longest");
 }
 
 /// <summary>Thread-safe snapshot behind the observable gauges; updated by the API backlog worker.</summary>
@@ -80,15 +87,18 @@ public sealed class AgentBacklogMetricState
     private long _pendingApprovals;
     private long _runningRuns;
     private double _oldestRunningAgeSeconds;
+    private double _oldestPendingApprovalAgeSeconds;
 
     public long PendingApprovals => Interlocked.Read(ref _pendingApprovals);
     public long RunningRuns => Interlocked.Read(ref _runningRuns);
     public double OldestRunningAgeSeconds => Volatile.Read(ref _oldestRunningAgeSeconds);
+    public double OldestPendingApprovalAgeSeconds => Volatile.Read(ref _oldestPendingApprovalAgeSeconds);
 
     public void Update(AgentBacklog backlog)
     {
         Interlocked.Exchange(ref _pendingApprovals, backlog.PendingApprovals);
         Interlocked.Exchange(ref _runningRuns, backlog.RunningRuns);
         Volatile.Write(ref _oldestRunningAgeSeconds, backlog.OldestRunningAgeSeconds);
+        Volatile.Write(ref _oldestPendingApprovalAgeSeconds, backlog.OldestPendingApprovalAgeSeconds);
     }
 }

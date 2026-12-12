@@ -143,3 +143,15 @@ groups:
         annotations:
           summary: Privileged calls wait more than 30 minutes for a decision
           description: Administrators may be ignoring the approval inbox, or the notification path is broken.
+
+      - alert: AgentApprovalPendingTooLong
+        expr: max(agent_approvals_pending_age_seconds) > 86400
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: A pending approval has waited more than 24 hours
+          description: >-
+            Approvals expire after Agent:ApprovalExpiryHours (72 by default), so a value this high
+            means the expiry sweep is not running or the approval predates it. Check the API recovery
+            worker and the AgentApprovalExpired counter.

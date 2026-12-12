@@ -6,11 +6,18 @@ namespace KnowledgeAgent.Application.Agent;
 
 public sealed record ToolParameter(string Name, string Type, string Description, bool Required = true);
 
+/// <summary>
+/// A tool as the model and the approval gate see it. <see cref="Impact"/> and <see cref="Reversible"/>
+/// exist for the person deciding a privileged call: an approver needs to know what changes and
+/// whether it can be undone, not only the tool name and arguments.
+/// </summary>
 public sealed record ToolDescriptor(
     string Name,
     string Description,
     IReadOnlyList<ToolParameter> Parameters,
-    bool RequiresApproval);
+    bool RequiresApproval,
+    string? Impact = null,
+    bool Reversible = true);
 
 /// <summary>Everything a tool may know about the caller. Values come from the validated JWT only.</summary>
 public sealed record ToolInvocationContext(string TenantId, string UserId, AccessScope Scope, Guid RunId);
@@ -133,6 +140,14 @@ public interface IAgentRunStore
     /// <summary>Deletes finished runs older than the cutoff; steps and approvals cascade.</summary>
     Task<int> PurgeFinishedAsync(DateTimeOffset olderThan, CancellationToken ct);
 
+    /// <summary>
+    /// Expires pending approvals requested before <paramref name="issuedBefore"/> and fails the run
+    /// that is still waiting on them. The approval transition is conditional, so two replicas cannot
+    /// expire the same approval twice. Returns the approvals this call expired, for auditing.
+    /// </summary>
+    Task<IReadOnlyList<ApprovalRequest>> ExpireStaleApprovalsAsync(
+        DateTimeOffset issuedBefore, DateTimeOffset now, int take, CancellationToken ct);
+
     /// <summary>Tenant-independent counts for the operational gauges.</summary>
     Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct);
 
@@ -144,7 +159,9 @@ public interface IAgentRunStore
     Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct);
 }
 
-public sealed record AgentBacklog(int PendingApprovals, int RunningRuns, double OldestRunningAgeSeconds);
+public sealed record AgentBacklog(
+    int PendingApprovals, int RunningRuns, double OldestRunningAgeSeconds,
+    double OldestPendingApprovalAgeSeconds = 0);
 
 /// <summary>What a stream poll needs to know about a run without reading its goal, answer or scope.</summary>
 public sealed record AgentRunState(AgentRunStatus Status, DateTimeOffset? UpdatedAt);

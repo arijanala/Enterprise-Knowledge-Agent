@@ -167,7 +167,8 @@ tool call, tagged with outcome and tool name only.
 Committed alert rules in `infrastructure/prometheus/alerts.yml` cover scrape failures, retrieval
 error rate and latency, ACL rejections, ingestion failures, outbox failures, agent run failures and
 guardrail rate, agent tool failures, slow approval decisions, stuck runs (oldest running age),
-approval inbox backlog, outbound integration failures and recovery-sweep spikes. Tune thresholds to
+approval inbox backlog, stale pending approvals (oldest pending age above 24 hours), outbound
+integration failures and recovery-sweep spikes. Tune thresholds to
 the tenant SLO; the file is a starting point, not a paging policy.
 
 ## Retention
@@ -180,7 +181,9 @@ The worker runs `RetentionWorker` on `Retention:PurgeIntervalMinutes`:
 | `Retention:RunDays` | 30 | finished agent runs, steps and approvals |
 
 A value of `0` disables that purge. Runs that are still running or waiting for approval are never
-purged. Document storage is untouched by this worker.
+purged. Document storage is untouched by this worker. An approval that expires is retired and its
+waiting run is failed, which gives the run a `CompletedAt`; `Retention:RunDays` then applies to it.
+Without expiry a waiting run would never be collected.
 
 ## Resilience
 
@@ -210,6 +213,19 @@ gets one `agent.run.recovered` audit event (actor `system`, identifiers only) an
 The lease must exceed `Agent:TimeoutSeconds` plus one model or tool turn; startup validation rejects
 a lease at or below the timeout. The sweep runs on every API replica, and the store transition is
 conditional, so a run is recovered and audited exactly once.
+
+## Approval expiry
+
+A privileged call stays actionable for `Agent:ApprovalExpiryHours` (72 by default; `0` disables).
+`AgentRunRecoveryWorker` runs `IAgentRunRecovery.ExpireStaleApprovalsAsync` on the same sweep:
+a pending approval past the window is marked `Expired`, a run still in `WaitingForApproval` is failed
+as `approval_expired`, and one `agent.approval.expired` audit event is written per approval. The
+store transition is conditional, so replicas cannot retire the same approval twice, and the runner
+re-checks expiry on resume, so a decision that races the sweep still cannot execute.
+
+`agent_approvals_pending_age_seconds` is the age of the oldest pending approval, and
+`AgentApprovalPendingTooLong` fires above 24 hours (which usually means the sweep is not running).
+`agent_approvals_expired_total` counts retired approvals.
 
 ## Scaling
 

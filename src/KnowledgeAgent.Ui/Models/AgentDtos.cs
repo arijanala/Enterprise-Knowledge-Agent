@@ -35,6 +35,28 @@ public sealed record ApprovalDto(
     string? Comment,
     DateTimeOffset? ExecutedAt);
 
+public sealed record ApprovalEvidenceDto(string Kind, string Title, string Detail);
+
+public sealed record ApprovalContextDto(
+    Guid Id,
+    Guid RunId,
+    string Goal,
+    string ToolName,
+    string Arguments,
+    string RequestedBy,
+    DateTimeOffset RequestedAt,
+    DateTimeOffset? ExpiresAt,
+    long? SecondsUntilExpiry,
+    string Impact,
+    bool Reversible,
+    IReadOnlyList<string> PriorTools,
+    IReadOnlyList<ApprovalEvidenceDto> Evidence,
+    string Decision,
+    string? DecidedBy,
+    DateTimeOffset? DecidedAt,
+    string? Comment,
+    DateTimeOffset? ExecutedAt);
+
 public sealed record AgentRunDetailDto(
     AgentRunDto Run,
     IReadOnlyList<AgentStepDto> Steps,

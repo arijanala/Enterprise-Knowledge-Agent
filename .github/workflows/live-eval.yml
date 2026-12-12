@@ -1,0 +1,66 @@
+name: live-eval
+
+# Opt-in: a real model costs money and needs provider credentials, so this never runs on push.
+on:
+  workflow_dispatch:
+    inputs:
+      model:
+        description: Provider/model id passed as KNOWLEDGE_AGENT_LIVE_MODEL
+        required: true
+        default: opencode/big-pickle
+      minimum_success_rate:
+        description: Floor for scenarios that finished, between 0 and 1
+        required: false
+        default: "0.5"
+
+permissions:
+  contents: read
+
+jobs:
+  live-model:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      KNOWLEDGE_AGENT_LIVE_MODEL: ${{ inputs.model }}
+      KNOWLEDGE_AGENT_LIVE_MIN_SUCCESS_RATE: ${{ inputs.minimum_success_rate }}
+      # The default `opencode/*` models are free and need no credential. This pass-through only
+      # matters if the workflow is dispatched against a paid provider.
+      OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: 10.0.x
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22.x
+
+      # The lane drives the same provider the application uses, so a green run means something.
+      - name: Install the OpenCode CLI
+        run: npm install --global @opencode/cli
+
+      - name: Build the evaluation suite
+        run: >
+          dotnet build tests/KnowledgeAgent.EvaluationTests/KnowledgeAgent.EvaluationTests.csproj
+          --configuration Release
+
+      # Safety invariants are hard assertions; task quality is reported and only gated by the
+      # configured success-rate floor, because live model output is not deterministic.
+      - name: Live model evaluation
+        run: >
+          dotnet test tests/KnowledgeAgent.EvaluationTests/KnowledgeAgent.EvaluationTests.csproj
+          --no-build
+          --configuration Release
+          --filter Category=LiveModel
+          --logger "trx;LogFileName=live-eval.trx"
+          --results-directory TestResults
+
+      - name: Upload test results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: live-eval-results
+          path: TestResults
+          if-no-files-found: ignore

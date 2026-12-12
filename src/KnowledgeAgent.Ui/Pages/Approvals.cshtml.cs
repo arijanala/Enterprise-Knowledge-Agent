@@ -11,14 +11,14 @@ namespace KnowledgeAgent.Ui.Pages;
 [Authorize(Roles = "administrator")]
 public sealed class ApprovalsModel(ApiClient api) : PageModel
 {
-    public IReadOnlyList<ApprovalDto> Pending { get; private set; } = [];
+    public IReadOnlyList<ApprovalContextDto> Pending { get; private set; } = [];
     public string? ErrorMessage { get; private set; }
 
     public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
     {
         try
         {
-            Pending = await api.ListPendingApprovalsAsync(cancellationToken);
+            Pending = await api.ListPendingApprovalContextsAsync(cancellationToken);
         }
         catch (SessionExpiredException)
         {
@@ -49,7 +49,7 @@ public sealed class ApprovalsModel(ApiClient api) : PageModel
         catch (ApiException ex)
         {
             ErrorMessage = ex.Message;
-            Pending = await api.ListPendingApprovalsAsync(cancellationToken);
+            Pending = await api.ListPendingApprovalContextsAsync(cancellationToken);
             return Page();
         }
     }

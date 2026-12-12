@@ -41,7 +41,10 @@ Worker ──> PostgreSQL (ingestion queue, outbox, retention)
    - pending → stay waiting;
    - rejected → record a guardrail step and continue planning;
    - approved and not executed → execute the **stored** arguments once, mark `ExecutedAt`;
-   - approved and already executed → guardrail, do not repeat.
+   - approved and already executed → guardrail, do not repeat;
+   - expired → mark the approval `Expired`, fail the run as `approval_expired`, do not take the call.
+     Expiry is checked here as well as when the decision is recorded, so a decision made just before
+     the deadline cannot execute just after it.
 6. Execute the tool, truncate the observation, append `ToolCall` and `Observation` steps.
 7. Stop on an answer, on the step budget, on the time budget, or on a model failure.
 
@@ -150,8 +153,10 @@ The agent sees only passages that survived the recheck.
 3. Page handlers call the API with the user's bearer token; expired tokens are refreshed, and a
    failed refresh clears the session.
 4. The API derives tenant and subject from the token, so the UI never sends them.
-5. The run timeline and approval inbox render from the API; approval decisions post back through the
-   UI and are authorized again by the API.
+5. The run timeline renders from the API. The approval inbox renders a projection built by
+   `ApprovalContextBuilder` — goal, impact, reversibility and the evidence recorded before the
+   request — so the decision surface carries what a person needs, not only the stored arguments.
+   Decisions post back through the UI and are authorized again by the API.
 
 ## Observability
 

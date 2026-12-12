@@ -63,6 +63,12 @@ what makes the gate meaningful:
 - **One decision.** A decided approval cannot be flipped; a second decision returns 409.
 - **Executed once.** After execution the approval is marked `ExecutedAt`. A repeated request for the
   same invocation becomes a guardrail step instead of a second side effect.
+- **Time-bounded.** An approval is actionable for `Agent:ApprovalExpiryHours` (72 by default).
+  A decision after the window is refused, and an approval granted just before the deadline is
+  re-checked at execution time, so the stored call cannot run just after it. Expired approvals are
+  marked `Expired` and their run fails as `approval_expired`; they are never executed. The sweep
+  that retires them runs on the API recovery worker, and the runner enforces the same check on
+  resume, so an inline deployment reaches the same outcome.
 - **Policy-bound.** Each request stores a fingerprint of the tool's approval policy. Before
   execution the runner recomputes it; if the policy changed after the decision (for example a
   deployment removed the tool from the allow-list, or a new approval requirement appeared), the
@@ -72,6 +78,13 @@ what makes the gate meaningful:
 
 Approvals are tenant-scoped, cascade-delete with the run, and record requester, decider, timestamp
 and optional comment.
+
+A decision needs more than a tool name. The inbox projects the durable trajectory into a payload:
+the run goal, the exact stored arguments, the tool's declared impact and whether it is reversible,
+the tools already called, and the reasoning, runbook passage and observations recorded *before* the
+request. Steps written after the request are excluded, so the approver sees what the agent knew when
+it asked. The projection is computed from stored rows (`ApprovalContextBuilder`); the API endpoint
+returns it, and the UI only renders it.
 
 ## Prompt injection
 

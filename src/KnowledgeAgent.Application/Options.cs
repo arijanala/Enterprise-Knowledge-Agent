@@ -90,6 +90,13 @@ public sealed class AgentOptions
     public int TimeoutSeconds { get; set; } = 120;
     public int MaxObservationChars { get; set; } = 4000;
     public int MaxGoalChars { get; set; } = 2000;
+    /// <summary>
+    /// How long a privileged call stays actionable after it is requested. A decision made after this
+    /// window is refused, and an approved call older than this is never executed. The check is
+    /// repeated at execution time, not only when the decision is made, so an approval granted just
+    /// before the deadline cannot execute just after it. 0 disables expiry; that is not recommended.
+    /// </summary>
+    public int ApprovalExpiryHours { get; set; } = 72;
     /// <summary>Optional allow-list. Empty means every registered tool is available.</summary>
     public string[] AllowedTools { get; set; } = [];
     /// <summary>

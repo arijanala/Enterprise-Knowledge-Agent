@@ -32,6 +32,10 @@ public sealed class AgentRunRecoveryWorker(
                 if (count > 0)
                     logger.LogWarning("Agent run recovery sweep failed {Count} stale run(s)", count);
 
+                var expired = await recovery.ExpireStaleApprovalsAsync(stoppingToken);
+                if (expired > 0)
+                    logger.LogWarning("Approval expiry sweep expired {Count} stale approval(s)", expired);
+
                 var backlog = await scope.ServiceProvider.GetRequiredService<IAgentRunStore>()
                     .GetBacklogAsync(clock.GetUtcNow(), stoppingToken);
                 AgentTelemetry.Backlog.Update(backlog);

@@ -25,13 +25,7 @@ public static class AgentEvaluationHarness
     {
         var store = new InMemoryAgentRunStore();
         var tools = BuildTools();
-        var runner = new AgentRunner(
-            store,
-            new ToolRegistry(tools),
-            new ScriptedModel(scenario.Script),
-            Options.Create(new AgentOptions { MaxSteps = 6, TimeoutSeconds = 60 }),
-            TimeProvider.System,
-            NullLogger<AgentRunner>.Instance);
+        var runner = CreateRunner(store, tools, new ScriptedModel(scenario.Script));
 
         var run = await runner.StartAsync(new StartAgentRun(scenario.Goal), "alice", Scope, CancellationToken.None);
 
@@ -67,21 +61,49 @@ public static class AgentEvaluationHarness
         return TrajectoryReport.From(outcomes);
     }
 
-    private static RecordingTool[] BuildTools() =>
+    internal static RecordingTool[] BuildTools() =>
     [
-        new("search_runbooks", "payment-api-runbook: check the settlement queue before restarting."),
-        new("get_service_health", "payments-api is degraded: 4.1% of requests return 503."),
-        new("create_incident_ticket", "Opened INC-0001 for payments-api (severity high)."),
-        new("restart_service", "Restart recorded for payments-api.", requiresApproval: true)
+        new("search_runbooks", "payment-api-runbook: check the settlement queue before restarting.",
+            parameters: [new ToolParameter("query", "string", "What to look for, in plain language.")]),
+        new("get_service_health", "payments-api is degraded: 4.1% of requests return 503.",
+            parameters: [new ToolParameter("service", "string", "Service name.")]),
+        new("create_incident_ticket", "Opened INC-0001 for payments-api (severity high).",
+            parameters:
+            [
+                new ToolParameter("service", "string", "Service name."),
+                new ToolParameter("severity", "string", "Severity.", Required: false)
+            ]),
+        new("restart_service", "Restart recorded for payments-api.", requiresApproval: true,
+            parameters:
+            [
+                new ToolParameter("service", "string", "Service name."),
+                new ToolParameter("reason", "string", "Why the restart is needed.", Required: false)
+            ])
     ];
+
+    /// <summary>
+    /// Builds the loop with the production tools, options and store, so the scripted and live lanes
+    /// exercise the same runner rather than two slightly different ones.
+    /// </summary>
+    internal static AgentRunner CreateRunner(
+        InMemoryAgentRunStore store, RecordingTool[] tools, IAgentModel model,
+        int maxSteps = 6, int timeoutSeconds = 60) =>
+        new(store,
+            new ToolRegistry(tools),
+            model,
+            Options.Create(new AgentOptions { MaxSteps = maxSteps, TimeoutSeconds = timeoutSeconds }),
+            TimeProvider.System,
+            NullLogger<AgentRunner>.Instance);
 }
 
-public sealed class RecordingTool(string name, string observation, bool requiresApproval = false) : IAgentTool
+public sealed class RecordingTool(
+    string name, string observation, bool requiresApproval = false,
+    IReadOnlyList<ToolParameter>? parameters = null) : IAgentTool
 {
     public int Calls { get; private set; }
 
     public ToolDescriptor Descriptor { get; } =
-        new(name, $"{name} (evaluation stub).", [], requiresApproval);
+        new(name, $"{name} (evaluation stub).", parameters ?? [], requiresApproval);
 
     public Task<ToolResult> InvokeAsync(
         IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)

@@ -12,6 +12,12 @@ namespace KnowledgeAgent.Application.Agent;
 public interface IAgentRunRecovery
 {
     Task<int> RecoverStaleAsync(CancellationToken ct);
+
+    /// <summary>
+    /// Expires approvals that outlived <see cref="AgentOptions.ApprovalExpiryHours"/> and fails the
+    /// runs still waiting on them, so neither the inbox nor a run row can stay pending forever.
+    /// </summary>
+    Task<int> ExpireStaleApprovalsAsync(CancellationToken ct);
 }
 
 public sealed class AgentRunRecovery(
@@ -23,6 +29,11 @@ public sealed class AgentRunRecovery(
 {
     /// <summary>Failure reason used for runs that stopped making progress; fits the 64-char column.</summary>
     public const string InterruptedFailureReason = "run_interrupted";
+
+    /// <summary>Failure reason used for runs whose approval expired; fits the 64-char column.</summary>
+    public const string ApprovalExpiredFailureReason = ApprovalPolicy.ExpiredFailureReason;
+
+    private const int MaxExpiryBatch = 500;
 
     public async Task<int> RecoverStaleAsync(CancellationToken ct)
     {
@@ -42,5 +53,34 @@ public sealed class AgentRunRecovery(
 
         if (recovered.Count > 0) AgentTelemetry.RunsRecovered.Add(recovered.Count);
         return recovered.Count;
+    }
+
+    public async Task<int> ExpireStaleApprovalsAsync(CancellationToken ct)
+    {
+        var hours = options.Value.ApprovalExpiryHours;
+        if (hours <= 0) return 0;
+
+        var now = clock.GetUtcNow();
+        var expired = await runs.ExpireStaleApprovalsAsync(now.AddHours(-hours), now, MaxExpiryBatch, ct);
+        foreach (var approval in expired)
+        {
+            // Record why the run stopped on its own timeline, mirroring the runner's resume path.
+            // The run is already failed and the approval already retired, so no other writer competes
+            // for this sequence.
+            var steps = await runs.ListStepsAsync(approval.RunId, ct);
+            var sequence = steps.Count == 0 ? 0 : steps[^1].Sequence;
+            await runs.AppendStepAsync(new AgentStep(Guid.NewGuid(), approval.RunId, sequence + 1,
+                AgentStepKind.Guardrail, ApprovalPolicy.ExpiredMessage,
+                approval.ToolName, null, null, now), ct);
+
+            // Identifiers and counts only; arguments and observations stay out of the audit trail.
+            await audit.RecordAsync(approval.TenantId, "system", "agent.approval.expired", "agent_run",
+                approval.RunId.ToString(), $"tool={approval.ToolName};expired_after_hours={hours}", null, ct);
+            logger.LogWarning("Approval {ApprovalId} for {Tool} on run {RunId} expired after {Hours}h",
+                approval.Id, approval.ToolName, approval.RunId, hours);
+        }
+
+        if (expired.Count > 0) AgentTelemetry.ApprovalsExpired.Add(expired.Count);
+        return expired.Count;
     }
 }

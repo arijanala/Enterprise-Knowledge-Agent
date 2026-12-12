@@ -569,3 +569,59 @@ textarea {
         transition: none;
     }
 }
+
+/* Approval inbox: the payload a human needs to decide a privileged call. */
+.approval-card h3 {
+    font-size: 0.95rem;
+    margin: 1.1rem 0 0.4rem;
+}
+
+.approval-impact {
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    margin: 0.85rem 0;
+    padding: 0.85rem 1rem;
+}
+
+.approval-impact-danger {
+    background: var(--danger-bg);
+    border-color: #fecaca;
+    color: var(--danger);
+}
+
+.approval-impact-ok {
+    background: var(--success-bg);
+    border-color: #a7f3d0;
+    color: #065f46;
+}
+
+.badge-ok {
+    background: var(--success-bg);
+    color: #065f46;
+}
+
+.badge-danger {
+    background: var(--danger-bg);
+    color: var(--danger);
+}
+
+.evidence {
+    border-left: 3px solid var(--line);
+    margin: 0.7rem 0;
+    padding-left: 0.85rem;
+}
+
+.evidence-title {
+    font-weight: 600;
+    margin-bottom: 0.25rem;
+}
+
+.evidence pre,
+.approval-card pre {
+    max-height: 240px;
+    overflow: auto;
+}
+
+.approval-meta {
+    margin-top: 0.75rem;
+}

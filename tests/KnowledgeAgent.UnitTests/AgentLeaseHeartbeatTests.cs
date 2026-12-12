@@ -129,6 +129,9 @@ public sealed class AgentLeaseHeartbeatTests
             _inner.CancelAsync(id, tenantId, createdBy, now, ct);
         public Task<int> PurgeFinishedAsync(DateTimeOffset olderThan, CancellationToken ct) =>
             _inner.PurgeFinishedAsync(olderThan, ct);
+        public Task<IReadOnlyList<ApprovalRequest>> ExpireStaleApprovalsAsync(
+            DateTimeOffset issuedBefore, DateTimeOffset now, int take, CancellationToken ct) =>
+            _inner.ExpireStaleApprovalsAsync(issuedBefore, now, take, ct);
         public Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct) =>
             _inner.GetBacklogAsync(now, ct);
         public Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct) =>

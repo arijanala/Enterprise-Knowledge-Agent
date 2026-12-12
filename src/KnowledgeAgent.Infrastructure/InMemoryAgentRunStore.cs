@@ -255,16 +255,66 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         }
     }
 
+    public Task<IReadOnlyList<ApprovalRequest>> ExpireStaleApprovalsAsync(
+        DateTimeOffset issuedBefore, DateTimeOffset now, int take, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var candidates = _approvals
+                .Where(approval => approval.Decision == ApprovalDecision.Pending && approval.CreatedAt < issuedBefore)
+                .OrderBy(approval => approval.CreatedAt)
+                .Take(take)
+                .ToArray();
+
+            var expired = new List<ApprovalRequest>(candidates.Length);
+            foreach (var candidate in candidates)
+            {
+                var index = _approvals.FindIndex(approval =>
+                    approval.Id == candidate.Id && approval.Decision == ApprovalDecision.Pending);
+                if (index < 0) continue;
+
+                var updated = _approvals[index] with
+                {
+                    Decision = ApprovalDecision.Expired,
+                    DecidedBy = "system",
+                    DecidedAt = now,
+                    Comment = ApprovalPolicy.ExpiredComment
+                };
+                _approvals[index] = updated;
+
+                if (_runs.TryGetValue(updated.RunId, out var run) && run.Status == AgentRunStatus.WaitingForApproval)
+                {
+                    _runs[updated.RunId] = run with
+                    {
+                        Status = AgentRunStatus.Failed,
+                        FailureReason = ApprovalPolicy.ExpiredFailureReason,
+                        UpdatedAt = now,
+                        CompletedAt = now
+                    };
+                }
+
+                expired.Add(updated);
+            }
+
+            return Task.FromResult<IReadOnlyList<ApprovalRequest>>(expired);
+        }
+    }
+
     public Task<AgentBacklog> GetBacklogAsync(DateTimeOffset now, CancellationToken ct)
     {
         lock (_gate)
         {
-            var pending = _approvals.Count(approval => approval.Decision == ApprovalDecision.Pending);
+            var pendingApprovals = _approvals
+                .Where(approval => approval.Decision == ApprovalDecision.Pending)
+                .ToArray();
             var running = _runs.Values.Where(run => run.Status == AgentRunStatus.Running).ToArray();
             var oldestAge = running.Length == 0
                 ? 0
                 : running.Max(run => Math.Max(0, (now - (run.UpdatedAt ?? run.CreatedAt)).TotalSeconds));
-            return Task.FromResult(new AgentBacklog(pending, running.Length, oldestAge));
+            var oldestPendingAge = pendingApprovals.Length == 0
+                ? 0
+                : pendingApprovals.Max(approval => Math.Max(0, (now - approval.CreatedAt).TotalSeconds));
+            return Task.FromResult(new AgentBacklog(pendingApprovals.Length, running.Length, oldestAge, oldestPendingAge));
         }
     }
 

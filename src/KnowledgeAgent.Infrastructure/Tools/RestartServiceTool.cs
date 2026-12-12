@@ -15,7 +15,10 @@ public sealed class RestartServiceTool(IServiceHealthStore services, TimeProvide
             new ToolParameter("service", "string", "Service name to restart."),
             new ToolParameter("reason", "string", "Why the restart is needed.", Required: false)
         ],
-        RequiresApproval: true);
+        RequiresApproval: true,
+        Impact: "Restarts the service. In-flight requests are dropped and clients may see errors "
+              + "until the service is healthy again.",
+        Reversible: false);
 
     public async Task<ToolResult> InvokeAsync(
         IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)

@@ -64,6 +64,7 @@ public static class ServiceCollectionExtensions
                            o.MaxGoalChars is >= 100 and <= 10_000 &&
                            o.AllowedTools.Length <= 32 &&
                            o.RunLeaseSeconds > o.TimeoutSeconds && o.RunLeaseSeconds <= 86_400 &&
+                           o.ApprovalExpiryHours is >= 0 and <= 8_760 &&
                            o.RecoveryIntervalSeconds is >= 5 and <= 3_600 &&
                            o.QueuePollSeconds is >= 1 and <= 30,
                 "Agent step, time or size budgets are invalid; the run lease must exceed the run timeout.")

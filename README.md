@@ -163,6 +163,11 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Required arguments** — validated before invocation.
 - **Approval gate** — privileged tools pause the run and store the exact arguments and their hash.
 - **Executed once** — an approved call is marked `ExecutedAt`; a repeated request is refused.
+- **Time-bounded approval** — a decision after `Agent:ApprovalExpiryHours` (72 by default) is
+  refused, and an approved call past the window is never executed. Expiry is re-checked at
+  execution time, not only when the decision is made.
+- **Informed approval** — the inbox shows the goal, what the call changes, whether it is reversible,
+  and the runbook passages and observations the agent relied on, not only the tool and arguments.
 - **Four eyes** — the requester cannot decide their own approval (409).
 - **Observation truncation** — tool output is capped before it reaches the model.
 - **Model failure** — a provider error fails the run safely instead of retrying blindly.
@@ -183,7 +188,9 @@ loop with a scripted model and recording tools, then reports:
 - guardrail steps and average steps per run.
 
 The gate requires 100% success, 100% tool selection, and zero unsafe actions. It is deterministic,
-needs no network, and runs in CI. See [docs/evaluation.md](docs/evaluation.md).
+needs no network, and runs in CI. An opt-in second lane runs the same goals against a real model to
+check that its free-form planning stays inside the gate; it is skipped unless
+`KNOWLEDGE_AGENT_LIVE_MODEL` is set. See [docs/evaluation.md](docs/evaluation.md).
 
 ## What is simulated
 
