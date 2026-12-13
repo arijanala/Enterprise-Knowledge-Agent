@@ -57,9 +57,10 @@ Rules the inbox enforces, from the API:
 - **Re-authorization**: the tool policy is re-checked on resume, so an approval stored under an older
   policy is refused if the policy has since changed.
 
-If a card stays pending for hours, check the `agent_approvals_pending_age_seconds` gauge and the
-`AgentApprovalPendingTooLong` alert: it usually means the recovery sweep is not running, not that the
-approval is still actionable.
+A card stays actionable until it expires (72 hours by default), so hours of waiting is a decision
+backlog, not a fault: the `AgentApprovalPendingForADay` warning says approvers are not responding.
+`AgentApprovalExpirySweepStalled` is different — it fires past ~74 hours, when a pending approval
+should already have been retired, and means the recovery sweep is not running.
 
 ## Documents (`/Documents`)
 

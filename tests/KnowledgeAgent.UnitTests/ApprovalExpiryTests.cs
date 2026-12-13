@@ -67,7 +67,13 @@ public sealed class ApprovalExpiryTests
         Assert.Equal(AgentRunStatus.Failed, resumed.Status);
         Assert.Equal(ApprovalPolicy.ExpiredFailureReason, resumed.FailureReason);
         Assert.Equal(0, tool.Calls);
-        Assert.Equal(ApprovalDecision.Expired, Assert.Single(store.Approvals).Decision);
+
+        // The expiry is conditional, so it cannot overwrite a decision that landed first: the admin's
+        // approval stays on record and only the execution is refused.
+        var stored = Assert.Single(store.Approvals);
+        Assert.Equal(ApprovalDecision.Approved, stored.Decision);
+        Assert.Equal("admin", stored.DecidedBy);
+        Assert.Null(stored.ExecutedAt);
     }
 
     [Fact]

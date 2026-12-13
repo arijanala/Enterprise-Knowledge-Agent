@@ -456,14 +456,13 @@ public sealed class AgentRunner(
     {
         if (approval.Decision != ApprovalDecision.Expired)
         {
-            await runs.SaveApprovalAsync(approval with
-            {
-                Decision = ApprovalDecision.Expired,
-                DecidedBy = "system",
-                DecidedAt = clock.GetUtcNow(),
-                Comment = ApprovalPolicy.ExpiredComment
-            }, ct);
-            AgentTelemetry.ApprovalsExpired.Add(1);
+            // Conditional: a decision taken between the read above and this write must not be erased by
+            // the expiry. Losing the race keeps the human's answer on record, and the call still never
+            // runs because this path only fails the run.
+            var retired = await runs.TryDecideApprovalAsync(approval.Id, approval.TenantId,
+                ApprovalDecision.Expired, "system", clock.GetUtcNow(), ApprovalPolicy.ExpiredComment,
+                approval.PolicyFingerprint, ct);
+            if (retired) AgentTelemetry.ApprovalsExpired.Add(1);
         }
 
         RecordGuardrail("approval_expired");

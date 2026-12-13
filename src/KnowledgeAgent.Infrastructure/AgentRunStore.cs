@@ -67,6 +67,40 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         await db.SaveChangesAsync(ct);
     }
 
+    public async Task<int> MaxStepSequenceAsync(Guid runId, CancellationToken ct) =>
+        await db.AgentSteps.Where(x => x.RunId == runId)
+            .Select(x => (int?)x.Sequence)
+            .MaxAsync(ct) ?? 0;
+
+    public async Task<bool> TryAppendStepAsync(AgentStep step, CancellationToken ct)
+    {
+        var row = new AgentStepRow
+        {
+            Id = step.Id,
+            RunId = step.RunId,
+            Sequence = step.Sequence,
+            Kind = step.Kind,
+            Summary = step.Summary,
+            ToolName = step.ToolName,
+            ToolArguments = step.ToolArguments,
+            ToolResult = step.ToolResult,
+            CreatedAt = step.CreatedAt
+        };
+        db.AgentSteps.Add(row);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            return true;
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" })
+        {
+            // Another writer took this (RunId, Sequence). The timeline already explains the run, so the
+            // loser gives up its duplicate rather than failing the caller.
+            db.Entry(row).State = EntityState.Detached;
+            return false;
+        }
+    }
+
     public async Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct) =>
         await db.AgentSteps.AsNoTracking()
             .Where(x => x.RunId == runId)
@@ -156,25 +190,25 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
     public async Task<IReadOnlyList<AgentRun>> ListRunsAsync(
         string tenantId, AgentRunQuery query, CancellationToken ct)
     {
-        var runs = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
-        if (!string.IsNullOrWhiteSpace(query.CreatedBy))
-            runs = runs.Where(x => x.CreatedBy == query.CreatedBy);
-        if (query.Status is { } status)
-            runs = runs.Where(x => x.Status == status);
-        if (query.CreatedFrom is { } from)
-            runs = runs.Where(x => x.CreatedAt >= from);
-        if (query.CreatedBefore is { } before)
-            runs = runs.Where(x => x.CreatedAt < before);
-
-        var rows = await runs
+        var rows = await Filtered(tenantId, query)
             .OrderByDescending(x => x.CreatedAt)
+            // Postgres leaves equal timestamps unordered, so Id breaks the tie and a page boundary
+            // cannot repeat or skip a run created in the same instant.
+            .ThenByDescending(x => x.Id)
             .Skip(Math.Max(query.Skip, 0))
             .Take(Math.Clamp(query.Take, 1, 100))
             .ToListAsync(ct);
         return rows.Select(Map).ToArray();
     }
 
-    public async Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct)
+    public Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct) =>
+        Filtered(tenantId, query).CountAsync(ct);
+
+    /// <summary>
+    /// The filters the list and its count share. They are written once so a page and the total it is
+    /// compared against cannot drift apart.
+    /// </summary>
+    private IQueryable<AgentRunRow> Filtered(string tenantId, AgentRunQuery query)
     {
         var runs = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
         if (!string.IsNullOrWhiteSpace(query.CreatedBy))
@@ -185,8 +219,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
             runs = runs.Where(x => x.CreatedAt >= from);
         if (query.CreatedBefore is { } before)
             runs = runs.Where(x => x.CreatedAt < before);
-
-        return await runs.CountAsync(ct);
+        return runs;
     }
 
     public async Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)

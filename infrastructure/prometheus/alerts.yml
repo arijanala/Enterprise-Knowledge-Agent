@@ -144,14 +144,30 @@ groups:
           summary: Privileged calls wait more than 30 minutes for a decision
           description: Administrators may be ignoring the approval inbox, or the notification path is broken.
 
-      - alert: AgentApprovalPendingTooLong
+      # A day-old pending approval is still actionable: expiry is at 72 hours, so this is a backlog
+      # of decisions, not a broken sweep. The critical alert below is the broken-sweep signal.
+      - alert: AgentApprovalPendingForADay
         expr: max(agent_approvals_pending_age_seconds) > 86400
         for: 5m
         labels:
+          severity: warning
+        annotations:
+          summary: A privileged call has waited more than 24 hours for a decision
+          description: >-
+            The approval is still inside its window (Agent:ApprovalExpiryHours, 72 by default), so
+            the gate is working. Whoever owns the inbox is not deciding, or the notification path is
+            broken. Chase the approvers, not the sweep.
+
+      # Expiry retires a pending approval at 72 hours; two hours of grace keeps clock skew and a slow
+      # sweep from paging. Anything older means nothing is retiring approvals at all.
+      - alert: AgentApprovalExpirySweepStalled
+        expr: max(agent_approvals_pending_age_seconds) > 266400
+        for: 15m
+        labels:
           severity: critical
         annotations:
-          summary: A pending approval has waited more than 24 hours
+          summary: A pending approval outlived the expiry window
           description: >-
-            Approvals expire after Agent:ApprovalExpiryHours (72 by default), so a value this high
-            means the expiry sweep is not running or the approval predates it. Check the API recovery
-            worker and the AgentApprovalExpired counter.
+            Pending approvals are retired at Agent:ApprovalExpiryHours (72 by default), so a value
+            past ~74 hours means the expiry sweep is not running. Check the API recovery worker and
+            the agent_approvals_expired_total counter.

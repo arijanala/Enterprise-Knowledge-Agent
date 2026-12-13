@@ -40,6 +40,27 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         return Task.CompletedTask;
     }
 
+    public Task<int> MaxStepSequenceAsync(Guid runId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult(_steps
+                .Where(step => step.RunId == runId)
+                .Select(step => step.Sequence)
+                .DefaultIfEmpty(0)
+                .Max());
+    }
+
+    public Task<bool> TryAppendStepAsync(AgentStep step, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (_steps.Any(existing => existing.RunId == step.RunId && existing.Sequence == step.Sequence))
+                return Task.FromResult(false);
+            _steps.Add(step);
+            return Task.FromResult(true);
+        }
+    }
+
     public Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct)
     {
         lock (_gate)
@@ -97,12 +118,10 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         lock (_gate)
         {
             var runs = _runs.Values
-                .Where(run => run.TenantId == tenantId &&
-                              (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
-                              (query.Status is null || run.Status == query.Status) &&
-                              (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
-                              (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore))
+                .Where(run => Matches(run, tenantId, query))
                 .OrderByDescending(run => run.CreatedAt)
+                // Same tie-breaker as the Postgres store, so paging is stable when timestamps repeat.
+                .ThenByDescending(run => run.Id)
                 .Skip(Math.Max(query.Skip, 0))
                 .Take(Math.Clamp(query.Take, 1, 100))
                 .ToArray();
@@ -113,15 +132,16 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
     public Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct)
     {
         lock (_gate)
-        {
-            var total = _runs.Values.Count(run => run.TenantId == tenantId &&
-                                                  (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
-                                                  (query.Status is null || run.Status == query.Status) &&
-                                                  (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
-                                                  (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore));
-            return Task.FromResult(total);
-        }
+            return Task.FromResult(_runs.Values.Count(run => Matches(run, tenantId, query)));
     }
+
+    /// <summary>The filters the list and its count share, so a page and its total cannot drift apart.</summary>
+    private static bool Matches(AgentRun run, string tenantId, AgentRunQuery query) =>
+        run.TenantId == tenantId &&
+        (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
+        (query.Status is null || run.Status == query.Status) &&
+        (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
+        (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore);
 
     public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
     {

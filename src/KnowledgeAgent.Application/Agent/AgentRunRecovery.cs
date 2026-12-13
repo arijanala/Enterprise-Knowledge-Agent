@@ -64,12 +64,12 @@ public sealed class AgentRunRecovery(
         var expired = await runs.ExpireStaleApprovalsAsync(now.AddHours(-hours), now, MaxExpiryBatch, ct);
         foreach (var approval in expired)
         {
-            // Record why the run stopped on its own timeline, mirroring the runner's resume path.
-            // The run is already failed and the approval already retired, so no other writer competes
-            // for this sequence.
-            var steps = await runs.ListStepsAsync(approval.RunId, ct);
-            var sequence = steps.Count == 0 ? 0 : steps[^1].Sequence;
-            await runs.AppendStepAsync(new AgentStep(Guid.NewGuid(), approval.RunId, sequence + 1,
+            // Record why the run stopped on its own timeline, mirroring the runner's resume path. The
+            // run is already failed and the approval retired, but a resume that loaded the trajectory
+            // before this sweep can still be appending its own guardrail, so the insert is conditional:
+            // losing the race leaves the other step in place rather than failing the sweep.
+            var sequence = await runs.MaxStepSequenceAsync(approval.RunId, ct) + 1;
+            await runs.TryAppendStepAsync(new AgentStep(Guid.NewGuid(), approval.RunId, sequence,
                 AgentStepKind.Guardrail, ApprovalPolicy.ExpiredMessage,
                 approval.ToolName, null, null, now), ct);
 

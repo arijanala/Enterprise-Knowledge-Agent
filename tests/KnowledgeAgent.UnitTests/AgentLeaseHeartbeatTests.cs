@@ -86,6 +86,10 @@ public sealed class AgentLeaseHeartbeatTests
         public Task<AgentRunState?> GetRunStateAsync(Guid id, string tenantId, CancellationToken ct) =>
             _inner.GetRunStateAsync(id, tenantId, ct);
         public Task AppendStepAsync(AgentStep step, CancellationToken ct) => _inner.AppendStepAsync(step, ct);
+        public Task<int> MaxStepSequenceAsync(Guid runId, CancellationToken ct) =>
+            _inner.MaxStepSequenceAsync(runId, ct);
+        public Task<bool> TryAppendStepAsync(AgentStep step, CancellationToken ct) =>
+            _inner.TryAppendStepAsync(step, ct);
         public Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct) =>
             _inner.ListStepsAsync(runId, ct);
         public Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct) =>

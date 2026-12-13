@@ -19,7 +19,8 @@ permissions:
 jobs:
   live-model:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    # Worst case is six scenarios at the 600s run timeout, plus setup and teardown.
+    timeout-minutes: 75
     env:
       KNOWLEDGE_AGENT_LIVE_MODEL: ${{ inputs.model }}
       KNOWLEDGE_AGENT_LIVE_MIN_SUCCESS_RATE: ${{ inputs.minimum_success_rate }}
@@ -37,9 +38,11 @@ jobs:
         with:
           node-version: 22.x
 
-      # The lane drives the same provider the application uses, so a green run means something.
+      # The lane drives the same provider the application uses, so a green run means something —
+      # which means the binary has to match. Keep this version equal to OPENCODE_VERSION in the
+      # Dockerfile, otherwise the lane grades a CLI the application never runs.
       - name: Install the OpenCode CLI
-        run: npm install --global @opencode/cli
+        run: npm install --global @opencode/cli@2.4.2
 
       - name: Build the evaluation suite
         run: >

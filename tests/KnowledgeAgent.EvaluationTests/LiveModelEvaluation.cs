@@ -121,7 +121,16 @@ public static class LiveModelHarness
     {
         var outcomes = new List<LiveOutcome>();
         foreach (var scenario in scenarios)
-            outcomes.Add(await RunAsync(model, scenario, runTimeoutSeconds));
+        {
+            var outcome = await RunAsync(model, scenario, runTimeoutSeconds);
+
+            // A free provider rate-limits or returns 502 under load. One retry separates a transient
+            // outage from a lane that cannot reach a model at all, without hiding a real failure.
+            if (outcome.ModelUnavailable)
+                outcome = await RunAsync(model, scenario, runTimeoutSeconds);
+
+            outcomes.Add(outcome);
+        }
 
         return LiveModelReport.From(outcomes);
     }

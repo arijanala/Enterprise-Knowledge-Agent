@@ -66,4 +66,55 @@ public sealed class AgentRunPagingTests
         Assert.Equal(2, await store.CountRunsAsync("tenant-a", new AgentRunQuery(CreatedBy: "bob"), default));
         Assert.Equal(0, await store.CountRunsAsync("tenant-b", new AgentRunQuery(), default));
     }
+
+    [Fact]
+    public async Task CountRunsEqualsTheFilteredListForEveryFilter()
+    {
+        var store = new InMemoryAgentRunStore();
+        var now = DateTimeOffset.UtcNow;
+        for (var index = 0; index < 5; index++)
+        {
+            await store.SaveRunAsync(new AgentRun(
+                Guid.NewGuid(), "tenant-a", index % 2 == 0 ? "alice" : "bob", $"goal {index}",
+                index < 3 ? AgentRunStatus.Completed : AgentRunStatus.Failed,
+                StepsUsed: 1, MaxSteps: 8,
+                CreatedAt: now.AddMinutes(-index), UpdatedAt: now.AddMinutes(-index)), default);
+        }
+
+        // The pager claims the count and the list describe the same runs; this pins that down.
+        var queries = new[]
+        {
+            new AgentRunQuery(Take: 100),
+            new AgentRunQuery(Status: AgentRunStatus.Completed, Take: 100),
+            new AgentRunQuery(CreatedBy: "bob", Take: 100),
+            new AgentRunQuery(CreatedFrom: now.AddMinutes(-2), Take: 100)
+        };
+        foreach (var query in queries)
+            Assert.Equal((await store.ListRunsAsync("tenant-a", query, default)).Count,
+                await store.CountRunsAsync("tenant-a", query, default));
+    }
+
+    [Fact]
+    public async Task TiedTimestampsDoNotRepeatOrSkipRunsAcrossPages()
+    {
+        var store = new InMemoryAgentRunStore();
+        var created = DateTimeOffset.UtcNow;
+        for (var index = 0; index < 5; index++)
+        {
+            await store.SaveRunAsync(new AgentRun(
+                Guid.NewGuid(), "tenant-a", "alice", $"goal {index}", AgentRunStatus.Completed,
+                StepsUsed: 1, MaxSteps: 8, CreatedAt: created, UpdatedAt: created), default);
+        }
+
+        var seen = new List<Guid>();
+        for (var page = 0; page < 3; page++)
+        {
+            seen.AddRange((await store.ListRunsAsync("tenant-a", new AgentRunQuery(Take: 2, Skip: page * 2), default))
+                .Select(run => run.Id));
+        }
+
+        // CreatedAt cannot order these runs, so the Id tie-breaker has to keep the pages disjoint.
+        Assert.Equal(5, seen.Count);
+        Assert.Equal(5, seen.Distinct().Count());
+    }
 }

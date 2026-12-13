@@ -92,7 +92,9 @@ public static class ApprovalContextBuilder
             run,
             approval,
             impact,
-            tool?.Reversible ?? true,
+            // Fail closed: a tool removed since the request, or one that never declared metadata,
+            // must not be presented to an approver as undoable.
+            tool?.Reversible ?? false,
             PrettyArguments(approval.Arguments),
             priorTools,
             evidence,

@@ -101,6 +101,16 @@ public interface IAgentRunStore
     Task<AgentRunState?> GetRunStateAsync(Guid id, string tenantId, CancellationToken ct);
 
     Task AppendStepAsync(AgentStep step, CancellationToken ct);
+
+    /// <summary>The highest sequence written for a run, or 0 when its timeline is empty.</summary>
+    Task<int> MaxStepSequenceAsync(Guid runId, CancellationToken ct);
+
+    /// <summary>
+    /// Appends a step only if its sequence is still free. The unique (RunId, Sequence) index makes two
+    /// writers of the same slot collide; the sweep uses this so a resume racing it backs off instead of
+    /// throwing, and returns false when another writer won.
+    /// </summary>
+    Task<bool> TryAppendStepAsync(AgentStep step, CancellationToken ct);
     Task<IReadOnlyList<AgentStep>> ListStepsAsync(Guid runId, CancellationToken ct);
 
     /// <summary>

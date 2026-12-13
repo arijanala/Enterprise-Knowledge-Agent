@@ -90,7 +90,8 @@ public sealed class ApprovalContextBuilderTests
         var context = ApprovalContextBuilder.Build(run, approval, [], tool: null, Now, expiryHours: 0);
 
         Assert.Equal("This action changes a system.", context.Impact);
-        Assert.True(context.Reversible);
+        // A tool removed since the request cannot be shown to an approver as undoable.
+        Assert.False(context.Reversible);
         Assert.Equal("not json", context.DisplayArguments);
         Assert.Null(context.ExpiresAt);
         Assert.Null(context.SecondsUntilExpiry);

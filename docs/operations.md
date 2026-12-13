@@ -226,9 +226,12 @@ as `approval_expired`, and one `agent.approval.expired` audit event is written p
 store transition is conditional, so replicas cannot retire the same approval twice, and the runner
 re-checks expiry on resume, so a decision that races the sweep still cannot execute.
 
-`agent_approvals_pending_age_seconds` is the age of the oldest pending approval, and
-`AgentApprovalPendingTooLong` fires above 24 hours (which usually means the sweep is not running).
-`agent_approvals_expired_total` counts retired approvals.
+`agent_approvals_pending_age_seconds` is the age of the oldest pending approval. Two alerts read it,
+because a backlog and a broken sweep look different: `AgentApprovalPendingForADay` is a warning above
+24 hours (the approval is still actionable, so approvers are not deciding or the notification path is
+broken), while `AgentApprovalExpirySweepStalled` is critical above 74 hours, past the 72-hour expiry
+plus slack, which is the point where the sweep cannot be running. `agent_approvals_expired_total`
+counts retired approvals.
 
 ## Scaling
 

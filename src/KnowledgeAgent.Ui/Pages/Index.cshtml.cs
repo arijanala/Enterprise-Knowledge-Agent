@@ -105,8 +105,10 @@ public sealed class IndexModel(ApiClient api) : PageModel
         PageIndex = Math.Max(PageIndex, 1);
         // The count comes from the same filters, so page links and "page X of Y" agree.
         TotalCount = await api.CountRunsAsync(Status, From, To, cancellationToken);
-        Runs = await api.ListRunsAsync(Status, From, To, PageSize, (PageIndex - 1) * PageSize,
-            cancellationToken);
+        // Long arithmetic, clamped to the API's own skip bound, so an absurd pageNumber cannot
+        // overflow into a negative offset that silently shows page one.
+        var skip = (int)Math.Clamp((long)(PageIndex - 1) * PageSize, 0, 100_000);
+        Runs = await api.ListRunsAsync(Status, From, To, PageSize, skip, cancellationToken);
     }
 
     private async Task<IActionResult> ReloadAsync(CancellationToken cancellationToken)
