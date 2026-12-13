@@ -15,6 +15,12 @@ public sealed class IndexModel(ApiClient api) : PageModel
     public static readonly string[] Statuses =
         ["Queued", "Running", "WaitingForApproval", "Completed", "Failed", "Cancelled"];
 
+    /// <summary>How many runs one page of the history shows.</summary>
+    public const int PageSize = 20;
+
+    /// <summary>One-based page of the history, newest first; filters are kept across pages.</summary>
+    public int PageIndex { get; private set; } = 1;
+
     [BindProperty]
     public string Goal { get; set; } = "";
 
@@ -30,6 +36,10 @@ public sealed class IndexModel(ApiClient api) : PageModel
     public IReadOnlyList<AgentRunDto> Runs { get; private set; } = [];
     public string? ErrorMessage { get; private set; }
 
+    /// <summary>Whether an older page exists, so the list does not need a count query.</summary>
+    public bool HasOlder { get; private set; }
+    public bool HasNewer => PageIndex > 1;
+
     public bool IsSignedIn => User.Identity?.IsAuthenticated == true;
     public bool IsAdministrator => User.IsInRole("administrator");
     public bool HasFilters => !string.IsNullOrWhiteSpace(Status) || From is not null || To is not null;
@@ -37,6 +47,11 @@ public sealed class IndexModel(ApiClient api) : PageModel
     public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
     {
         if (!IsSignedIn) return Page();
+
+        // Read the page explicitly: a BindProperty named "page" collides with Page(), and Razor
+        // swallows a query key called "page" as its own route value, so the key is pageNumber.
+        // A junk or missing value means the first page.
+        if (int.TryParse(Request.Query["pageNumber"], out var page) && page > 1) PageIndex = page;
 
         try
         {
@@ -82,8 +97,15 @@ public sealed class IndexModel(ApiClient api) : PageModel
         }
     }
 
-    private async Task LoadRunsAsync(CancellationToken cancellationToken) =>
-        Runs = await api.ListRunsAsync(Status, From, To, 20, cancellationToken);
+    private async Task LoadRunsAsync(CancellationToken cancellationToken)
+    {
+        PageIndex = Math.Max(PageIndex, 1);
+        // One row beyond the page tells us whether an older page exists.
+        var page = await api.ListRunsAsync(Status, From, To, PageSize + 1, (PageIndex - 1) * PageSize,
+            cancellationToken);
+        HasOlder = page.Count > PageSize;
+        Runs = page.Take(PageSize).ToArray();
+    }
 
     private async Task<IActionResult> ReloadAsync(CancellationToken cancellationToken)
     {

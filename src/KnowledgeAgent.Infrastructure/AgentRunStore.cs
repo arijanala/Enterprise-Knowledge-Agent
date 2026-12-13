@@ -168,6 +168,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
 
         var rows = await runs
             .OrderByDescending(x => x.CreatedAt)
+            .Skip(Math.Max(query.Skip, 0))
             .Take(Math.Clamp(query.Take, 1, 100))
             .ToListAsync(ct);
         return rows.Select(Map).ToArray();

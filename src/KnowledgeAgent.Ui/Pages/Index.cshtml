@@ -128,7 +128,7 @@ else
                 <h2>Recent runs</h2>
                 <p class="muted">
                     @(Model.IsAdministrator ? "Every run in this tenant" : "Your runs in this tenant"),
-                    newest first, up to 20 shown.
+                    newest first, @IndexModel.PageSize per page. Filters also apply to older pages.
                 </p>
             </div>
         </div>
@@ -163,9 +163,11 @@ else
         @if (Model.Runs.Count == 0)
         {
             <p class="muted">
-                @(Model.HasFilters
-                    ? "No runs match these filters. Clear them to see the newest runs."
-                    : "No runs yet. Start one above.")
+                @(Model.PageIndex > 1
+                    ? "No runs on this page."
+                    : Model.HasFilters
+                        ? "No runs match these filters. Clear them to see the newest runs."
+                        : "No runs yet. Start one above.")
             </p>
         }
         else
@@ -196,5 +198,21 @@ else
                 </table>
             </div>
         }
+
+        <div class="inline-form">
+            @if (Model.HasNewer)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex - 1)"
+                   asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
+                   asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">← Newer runs</a>
+            }
+            <span class="muted">Page @Model.PageIndex</span>
+            @if (Model.HasOlder)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex + 1)"
+                   asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
+                   asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">Older runs →</a>
+            }
+        </div>
     </section>
 }

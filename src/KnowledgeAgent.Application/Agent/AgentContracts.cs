@@ -81,14 +81,16 @@ public sealed record AgentToolCall(string Tool, IReadOnlyDictionary<string, stri
 
 /// <summary>
 /// Filters for the run list. A null field does not filter; <see cref="CreatedBefore"/> is exclusive
-/// so a date range needs no off-by-one adjustment at midnight.
+/// so a date range needs no off-by-one adjustment at midnight. <see cref="Skip"/> pages past the
+/// newest rows, which is how an administrator reaches older runs.
 /// </summary>
 public sealed record AgentRunQuery(
     string? CreatedBy = null,
     AgentRunStatus? Status = null,
     DateTimeOffset? CreatedFrom = null,
     DateTimeOffset? CreatedBefore = null,
-    int Take = 20);
+    int Take = 20,
+    int Skip = 0);
 
 public interface IAgentRunStore
 {

@@ -24,10 +24,11 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
             JsonContent.Create(new { goal }, options: JsonOptions), cancellationToken);
 
     public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(
-        string? status = null, DateOnly? from = null, DateOnly? to = null, int take = 20,
+        string? status = null, DateOnly? from = null, DateOnly? to = null, int take = 20, int skip = 0,
         CancellationToken cancellationToken = default)
     {
         var query = new List<string> { $"take={take}" };
+        if (skip > 0) query.Add($"skip={skip}");
         if (!string.IsNullOrWhiteSpace(status)) query.Add($"status={Uri.EscapeDataString(status.Trim())}");
         if (from is not null) query.Add($"from={from.Value:yyyy-MM-dd}");
         if (to is not null) query.Add($"to={to.Value:yyyy-MM-dd}");

@@ -119,7 +119,7 @@ public static class AgentEndpoints
             }
         }).RequireRateLimiting("agent");
 
-        api.MapGet("/runs", async (int? take, string? status, DateOnly? from, DateOnly? to,
+        api.MapGet("/runs", async (int? take, int? skip, string? status, DateOnly? from, DateOnly? to,
             ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
         {
             var scope = RequestScope.From(user);
@@ -159,7 +159,8 @@ public static class AgentEndpoints
                 CreatedBefore: to is null
                     ? null
                     : new DateTimeOffset(to.Value.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
-                Take: Math.Clamp(take ?? 20, 1, 100)), ct);
+                Take: Math.Clamp(take ?? 20, 1, 100),
+                Skip: Math.Clamp(skip ?? 0, 0, 100_000)), ct);
             return Results.Ok(recent.Select(ToResponse));
         });
 

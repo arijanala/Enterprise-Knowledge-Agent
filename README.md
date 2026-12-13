@@ -141,7 +141,7 @@ to a clean install.
 | Method | Route | Access |
 | --- | --- | --- |
 | `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user |
-| `GET` | `/api/agent/runs?status=&from=&to=` | Own runs; administrators see the tenant; filters by status and date |
+| `GET` | `/api/agent/runs?status=&from=&to=&skip=` | Own runs; administrators see the tenant; filters by status and date, pages with `take` and `skip` |
 | `GET` | `/api/agent/runs/{id}` | Owner or tenant administrator |
 | `GET` | `/api/agent/runs/{id}/events` | Owner or tenant administrator; SSE step stream |
 | `POST` | `/api/agent/runs/{id}/cancel` | Owner or tenant administrator |

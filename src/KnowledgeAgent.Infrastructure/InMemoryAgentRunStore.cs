@@ -103,6 +103,7 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
                               (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
                               (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore))
                 .OrderByDescending(run => run.CreatedAt)
+                .Skip(Math.Max(query.Skip, 0))
                 .Take(Math.Clamp(query.Take, 1, 100))
                 .ToArray();
             return Task.FromResult<IReadOnlyList<AgentRun>>(runs);
