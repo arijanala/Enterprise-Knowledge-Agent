@@ -40,4 +40,30 @@ public sealed class AgentRunPagingTests
         // Paging never crosses a tenant boundary.
         Assert.Empty(await store.ListRunsAsync("tenant-b", new AgentRunQuery(Take: 2, Skip: 1), default));
     }
+
+    [Fact]
+    public async Task CountRunsIgnoresPagingAndFollowsTheFilters()
+    {
+        var store = new InMemoryAgentRunStore();
+        var now = DateTimeOffset.UtcNow;
+        var statuses = new[]
+        {
+            AgentRunStatus.Completed, AgentRunStatus.Completed, AgentRunStatus.Completed,
+            AgentRunStatus.Failed, AgentRunStatus.Failed
+        };
+        for (var index = 0; index < statuses.Length; index++)
+        {
+            await store.SaveRunAsync(new AgentRun(
+                Guid.NewGuid(), "tenant-a", index % 2 == 0 ? "alice" : "bob", $"goal {index}",
+                statuses[index], StepsUsed: 1, MaxSteps: 8,
+                CreatedAt: now.AddMinutes(-index), UpdatedAt: now.AddMinutes(-index)), default);
+        }
+
+        // The pager asks for the total of the filtered history, not of one page.
+        Assert.Equal(5, await store.CountRunsAsync("tenant-a", new AgentRunQuery(Take: 2, Skip: 4), default));
+        Assert.Equal(3, await store.CountRunsAsync("tenant-a",
+            new AgentRunQuery(Status: AgentRunStatus.Completed), default));
+        Assert.Equal(2, await store.CountRunsAsync("tenant-a", new AgentRunQuery(CreatedBy: "bob"), default));
+        Assert.Equal(0, await store.CountRunsAsync("tenant-b", new AgentRunQuery(), default));
+    }
 }

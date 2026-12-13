@@ -101,6 +101,8 @@ public sealed class AgentLeaseHeartbeatTests
         public Task<IReadOnlyList<AgentRun>> ListRunsAsync(
             string tenantId, AgentRunQuery query, CancellationToken ct) =>
             _inner.ListRunsAsync(tenantId, query, ct);
+        public Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct) =>
+            _inner.CountRunsAsync(tenantId, query, ct);
         public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct) =>
             _inner.ListApprovalsAsync(runId, ct);
         public Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct) =>

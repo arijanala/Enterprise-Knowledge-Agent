@@ -110,6 +110,19 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         }
     }
 
+    public Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var total = _runs.Values.Count(run => run.TenantId == tenantId &&
+                                                  (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
+                                                  (query.Status is null || run.Status == query.Status) &&
+                                                  (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
+                                                  (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore));
+            return Task.FromResult(total);
+        }
+    }
+
     public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
     {
         lock (_gate)

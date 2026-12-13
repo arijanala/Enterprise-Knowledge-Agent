@@ -57,6 +57,8 @@ public sealed record ApprovalContextDto(
     string? Comment,
     DateTimeOffset? ExecutedAt);
 
+public sealed record RunCountDto(int Total);
+
 public sealed record AgentRunDetailDto(
     AgentRunDto Run,
     IReadOnlyList<AgentStepDto> Steps,

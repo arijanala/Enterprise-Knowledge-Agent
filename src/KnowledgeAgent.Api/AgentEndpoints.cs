@@ -122,46 +122,29 @@ public static class AgentEndpoints
         api.MapGet("/runs", async (int? take, int? skip, string? status, DateOnly? from, DateOnly? to,
             ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
         {
+            var filter = RunFilter.Parse(status, from, to);
+            if (filter.Error is not null) return filter.Error;
+
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
-
-            AgentRunStatus? statusFilter = null;
-            if (!string.IsNullOrWhiteSpace(status))
-            {
-                // Match a declared name only: Enum.TryParse would also accept numeric values.
-                var name = Enum.GetNames<AgentRunStatus>().FirstOrDefault(candidate =>
-                    string.Equals(candidate, status.Trim(), StringComparison.OrdinalIgnoreCase));
-                if (name is null)
-                    return Results.ValidationProblem(new Dictionary<string, string[]>
-                    {
-                        ["status"] =
-                        [
-                            $"Unknown run status. Use one of: {string.Join(", ", Enum.GetNames<AgentRunStatus>())}."
-                        ]
-                    });
-                statusFilter = Enum.Parse<AgentRunStatus>(name);
-            }
-
-            if (from is not null && to is not null && from > to)
-                return Results.ValidationProblem(new Dictionary<string, string[]>
-                {
-                    ["to"] = ["The end date must not be before the start date."]
-                });
-
-            // Employees see their own runs; administrators see the tenant's runs. The end date is
-            // inclusive here, so it becomes an exclusive bound at the next midnight in UTC.
-            var recent = await runs.ListRunsAsync(scope.TenantId, new AgentRunQuery(
-                CreatedBy: scope.IsAdministrator ? null : subject,
-                Status: statusFilter,
-                CreatedFrom: from is null
-                    ? null
-                    : new DateTimeOffset(from.Value.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
-                CreatedBefore: to is null
-                    ? null
-                    : new DateTimeOffset(to.Value.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
+            var recent = await runs.ListRunsAsync(scope.TenantId, filter.Query(scope, subject,
                 Take: Math.Clamp(take ?? 20, 1, 100),
                 Skip: Math.Clamp(skip ?? 0, 0, 100_000)), ct);
             return Results.Ok(recent.Select(ToResponse));
+        });
+
+        // The pager needs the size of the filtered history, not only the page it is showing, so the
+        // count is its own read with the same filters rather than a wider query on every page.
+        api.MapGet("/runs/count", async (string? status, DateOnly? from, DateOnly? to,
+            ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        {
+            var filter = RunFilter.Parse(status, from, to);
+            if (filter.Error is not null) return filter.Error;
+
+            var scope = RequestScope.From(user);
+            var total = await runs.CountRunsAsync(
+                scope.TenantId, filter.Query(scope, RequestScope.Subject(user)), ct);
+            return Results.Ok(new RunCountResponse(total));
         });
 
         api.MapGet("/runs/{id:guid}", async (Guid id, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
@@ -398,6 +381,61 @@ public static class AgentEndpoints
             });
 
         return app;
+    }
+
+    public sealed record RunCountResponse(int Total);
+
+    /// <summary>
+    /// Filters shared by the run list and its count, parsed once so a page and its total always
+    /// describe the same set of runs. Employees see their own runs; administrators see the tenant's.
+    /// The end date is inclusive, so it becomes an exclusive bound at the next midnight in UTC.
+    /// </summary>
+    private sealed record RunFilter(
+        AgentRunStatus? Status, DateTimeOffset? CreatedFrom, DateTimeOffset? CreatedBefore)
+    {
+        public IResult? Error { get; init; }
+
+        public static RunFilter Parse(string? status, DateOnly? from, DateOnly? to)
+        {
+            AgentRunStatus? statusFilter = null;
+            if (!string.IsNullOrWhiteSpace(status))
+            {
+                // Match a declared name only: Enum.TryParse would also accept numeric values.
+                var name = Enum.GetNames<AgentRunStatus>().FirstOrDefault(candidate =>
+                    string.Equals(candidate, status.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (name is null)
+                    return new RunFilter(null, null, null)
+                    {
+                        Error = Results.ValidationProblem(new Dictionary<string, string[]>
+                        {
+                            ["status"] =
+                            [
+                                $"Unknown run status. Use one of: {string.Join(", ", Enum.GetNames<AgentRunStatus>())}."
+                            ]
+                        })
+                    };
+                statusFilter = Enum.Parse<AgentRunStatus>(name);
+            }
+
+            if (from is not null && to is not null && from > to)
+                return new RunFilter(statusFilter, null, null)
+                {
+                    Error = Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["to"] = ["The end date must not be before the start date."]
+                    })
+                };
+
+            return new RunFilter(statusFilter,
+                from is null ? null : new DateTimeOffset(from.Value.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
+                to is null
+                    ? null
+                    : new DateTimeOffset(to.Value.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero));
+        }
+
+        public AgentRunQuery Query(AccessScope scope, string subject, int Take = 20, int Skip = 0) =>
+            new(CreatedBy: scope.IsAdministrator ? null : subject, Status: Status,
+                CreatedFrom: CreatedFrom, CreatedBefore: CreatedBefore, Take: Take, Skip: Skip);
     }
 
     private static IResult Conflict(string detail, HttpContext http) =>

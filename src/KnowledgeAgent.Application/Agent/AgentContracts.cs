@@ -112,6 +112,10 @@ public interface IAgentRunStore
     Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct);
     Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct);
     Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct);
+
+    /// <summary>The size of the filtered history, ignoring <see cref="AgentRunQuery.Skip"/> and
+    /// <see cref="AgentRunQuery.Take"/>, so a pager can show how many pages there are.</summary>
+    Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct);
     Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct);
     Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct);
     Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);

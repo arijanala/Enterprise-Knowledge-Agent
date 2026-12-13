@@ -174,6 +174,21 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         return rows.Select(Map).ToArray();
     }
 
+    public async Task<int> CountRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct)
+    {
+        var runs = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
+        if (!string.IsNullOrWhiteSpace(query.CreatedBy))
+            runs = runs.Where(x => x.CreatedBy == query.CreatedBy);
+        if (query.Status is { } status)
+            runs = runs.Where(x => x.Status == status);
+        if (query.CreatedFrom is { } from)
+            runs = runs.Where(x => x.CreatedAt >= from);
+        if (query.CreatedBefore is { } before)
+            runs = runs.Where(x => x.CreatedAt < before);
+
+        return await runs.CountAsync(ct);
+    }
+
     public async Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
     {
         var rows = await db.AgentApprovals.AsNoTracking()

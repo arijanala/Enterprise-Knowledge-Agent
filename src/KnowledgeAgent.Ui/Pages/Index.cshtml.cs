@@ -36,8 +36,11 @@ public sealed class IndexModel(ApiClient api) : PageModel
     public IReadOnlyList<AgentRunDto> Runs { get; private set; } = [];
     public string? ErrorMessage { get; private set; }
 
-    /// <summary>Whether an older page exists, so the list does not need a count query.</summary>
-    public bool HasOlder { get; private set; }
+    /// <summary>Runs the current filters match, across every page.</summary>
+    public int TotalCount { get; private set; }
+
+    public int PageCount => Math.Max(1, (TotalCount + PageSize - 1) / PageSize);
+    public bool HasOlder => PageIndex < PageCount;
     public bool HasNewer => PageIndex > 1;
 
     public bool IsSignedIn => User.Identity?.IsAuthenticated == true;
@@ -100,11 +103,10 @@ public sealed class IndexModel(ApiClient api) : PageModel
     private async Task LoadRunsAsync(CancellationToken cancellationToken)
     {
         PageIndex = Math.Max(PageIndex, 1);
-        // One row beyond the page tells us whether an older page exists.
-        var page = await api.ListRunsAsync(Status, From, To, PageSize + 1, (PageIndex - 1) * PageSize,
+        // The count comes from the same filters, so page links and "page X of Y" agree.
+        TotalCount = await api.CountRunsAsync(Status, From, To, cancellationToken);
+        Runs = await api.ListRunsAsync(Status, From, To, PageSize, (PageIndex - 1) * PageSize,
             cancellationToken);
-        HasOlder = page.Count > PageSize;
-        Runs = page.Take(PageSize).ToArray();
     }
 
     private async Task<IActionResult> ReloadAsync(CancellationToken cancellationToken)

@@ -223,10 +223,11 @@ values here are a Keycloak user configuration problem, not an application proble
 ## Run list (`/`)
 
 The workspace lists runs 20 at a time, newest first, with **Older runs** and **Newer runs** links that
-keep the current filters: yours, or the whole tenant if you are an administrator. Reaching back
-further needs no date filter — page until you find the run. The **status** and **from/to** date
-filters are applied by the API, not by the browser, so they search the tenant's history rather than
-the visible rows, and they reset paging to the first page. Statuses are `Queued`, `Running`,
+keep the current filters: yours, or the whole tenant if you are an administrator. The pager states the
+page, how many pages the filters match and the filtered total, so a narrowing filter that returns
+fewer pages is visible immediately. Reaching back further needs no date filter — page until you find
+the run. The **status** and **from/to** date filters are applied by the API, not by the browser, so
+they search the tenant's history rather than the visible rows, and they reset paging to the first page. Statuses are `Queued`, `Running`,
 `WaitingForApproval`, `Completed`, `Failed`, `Cancelled`.
 
 Use it to answer "what happened overnight" before opening individual timelines, and to find runs

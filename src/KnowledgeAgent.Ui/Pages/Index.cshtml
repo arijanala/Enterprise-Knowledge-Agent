@@ -128,7 +128,8 @@ else
                 <h2>Recent runs</h2>
                 <p class="muted">
                     @(Model.IsAdministrator ? "Every run in this tenant" : "Your runs in this tenant"),
-                    newest first, @IndexModel.PageSize per page. Filters also apply to older pages.
+                    newest first, @IndexModel.PageSize per page. The total follows the filters, so it
+                    changes when you narrow them.
                 </p>
             </div>
         </div>
@@ -206,7 +207,11 @@ else
                    asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
                    asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">← Newer runs</a>
             }
-            <span class="muted">Page @Model.PageIndex</span>
+            @* A page past the end has no rows, so "Page 9 of 2" would only confuse; the Newer link is the way back. *@
+            @if (Model.PageIndex <= Model.PageCount)
+            {
+                <span class="muted">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
+            }
             @if (Model.HasOlder)
             {
                 <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex + 1)"

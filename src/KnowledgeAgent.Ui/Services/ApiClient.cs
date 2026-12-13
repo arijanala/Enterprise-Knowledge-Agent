@@ -35,6 +35,21 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
         return await SendListAsync<AgentRunDto>("api/agent/runs?" + string.Join('&', query), cancellationToken);
     }
 
+    /// <summary>How many runs the same filters match, so the pager can show how many pages exist.</summary>
+    public async Task<int> CountRunsAsync(
+        string? status = null, DateOnly? from = null, DateOnly? to = null,
+        CancellationToken cancellationToken = default)
+    {
+        var query = new List<string>();
+        if (!string.IsNullOrWhiteSpace(status)) query.Add($"status={Uri.EscapeDataString(status.Trim())}");
+        if (from is not null) query.Add($"from={from.Value:yyyy-MM-dd}");
+        if (to is not null) query.Add($"to={to.Value:yyyy-MM-dd}");
+        var path = query.Count == 0
+            ? "api/agent/runs/count"
+            : "api/agent/runs/count?" + string.Join('&', query);
+        return (await SendAsync<RunCountDto>(HttpMethod.Get, path, null, cancellationToken)).Total;
+    }
+
     public async Task<AgentRunDetailDto?> GetRunAsync(Guid id, CancellationToken cancellationToken = default)
     {
         using var response = await SendCoreAsync(HttpMethod.Get, $"api/agent/runs/{id}", null, cancellationToken);
