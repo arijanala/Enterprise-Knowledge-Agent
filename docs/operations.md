@@ -1,5 +1,8 @@
 # Operations
 
+This page covers the stack, settings and background workers. For the administrator pages and the
+document access-check workflow, see the [administrator runbook](runbook.md).
+
 ## Container stack
 
 `run.ps1` builds the application images and starts the full stack. The API image includes the pinned

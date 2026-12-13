@@ -28,6 +28,8 @@ at a human approval gate before any privileged action.
 | Read-only specialists and parallel read-only tool calls | `Application/Agent/SubAgentCatalog.cs`, `AgentRunner` |
 | Durable run queue and server-sent timeline | `IAgentRunQueue`, `QueuedAgentRunWorker`, `GET /api/agent/runs/{id}/events` |
 | Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
+| Incident queue visible outside a run transcript | `incident_tickets`, `GET /api/incidents`, UI `/Incidents` |
+| Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
 | Outbound integrations: Jira, webhook, live health probe, configured HTTP tools | `Infrastructure/Integrations/` |
 | Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
@@ -139,16 +141,21 @@ to a clean install.
 | Method | Route | Access |
 | --- | --- | --- |
 | `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user |
-| `GET` | `/api/agent/runs` | Own runs; administrators see the tenant |
+| `GET` | `/api/agent/runs?status=&from=&to=` | Own runs; administrators see the tenant; filters by status and date |
 | `GET` | `/api/agent/runs/{id}` | Owner or tenant administrator |
 | `GET` | `/api/agent/runs/{id}/events` | Owner or tenant administrator; SSE step stream |
 | `POST` | `/api/agent/runs/{id}/cancel` | Owner or tenant administrator |
-| `GET`/`POST`/`DELETE` | `/api/admin/documents`, `/api/admin/documents/{id}` | Administrator; list, upload, delete |
+| `GET`/`POST`/`DELETE` | `/api/admin/documents`, `/api/admin/documents/{id}` | Administrator; list, upload, inspect, delete |
 | `GET`/`PUT` | `/api/admin/documents/{id}/grants` | Administrator; replace document ACLs |
+| `GET` | `/api/admin/documents/{id}/access?subject=&groups=&roles=` | Administrator; explains why a reader can or cannot read a document |
+| `GET` | `/api/admin/principals?q=` | Administrator; grant principals in the tenant, for picking a subject in the access explainer |
 | `GET` | `/api/agent/approvals` | Administrator; pending approvals in the tenant |
 | `POST` | `/api/agent/runs/{runId}/approvals/{approvalId}` | Administrator; `approve` or `reject` |
 | `GET` | `/api/runbooks/search?q=` | Employee; ACL-filtered runbook passages |
 | `GET` | `/api/admin/audit` | Administrator; newest audit events |
+| `GET` | `/api/services` | Employee; the service catalog with status and last restart |
+| `GET` | `/api/incidents?service=&status=` | Employee; tickets in the tenant, `open` by default, `resolved` or `all` for history |
+| `POST` | `/api/admin/incidents/{id}/resolve` | Administrator; closes an open ticket and records who did it |
 
 A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 (`step_budget_exhausted`, `time_budget_exhausted`, `model_unavailable`).
@@ -222,6 +229,7 @@ The authorization, approval, persistence and guardrail code is real; the side ef
 - [Security model](docs/security.md)
 - [Evaluation](docs/evaluation.md)
 - [Operations](docs/operations.md)
+- [Administrator runbook](docs/runbook.md)
 
 ## Repository layout
 
@@ -234,5 +242,5 @@ src/KnowledgeAgent.Worker          ingestion, outbox, retention
 src/KnowledgeAgent.Ui              Razor Pages workspace and approval inbox
 tests/                             unit, security, integration, trajectory evaluation
 infrastructure/                    compose, Keycloak realm, Prometheus, Grafana
-docs/                              architecture, security, evaluation, operations
+docs/                              architecture, security, evaluation, operations, runbook
 ```

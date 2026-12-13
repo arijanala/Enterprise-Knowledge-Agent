@@ -11,6 +11,8 @@
     --success-bg: #ecfdf5;
     --danger: #b91c1c;
     --danger-bg: #fef2f2;
+    --warn: #b45309;
+    --warn-bg: #fffbeb;
     --radius: 14px;
     --radius-lg: 22px;
     --shadow: 0 12px 32px rgba(15, 23, 42, 0.07);
@@ -159,6 +161,55 @@ button, input, textarea, select {
     background: var(--surface-soft);
     color: var(--ink);
     text-decoration: none;
+}
+
+/* ---------- Grouped navigation (administrator pages) ---------- */
+
+.nav-group {
+    position: relative;
+}
+
+.nav-group > summary {
+    cursor: pointer;
+    list-style: none;
+    white-space: nowrap;
+}
+
+.nav-group > summary::-webkit-details-marker {
+    display: none;
+}
+
+.nav-group > summary::after {
+    content: "▾";
+    display: inline-block;
+    font-size: 0.7em;
+    margin-left: 0.4rem;
+    vertical-align: middle;
+}
+
+.nav-group[open] > summary {
+    background: var(--surface-soft);
+    color: var(--ink);
+}
+
+.nav-group-menu {
+    background: var(--surface);
+    border: 1px solid var(--line);
+    border-radius: 12px;
+    box-shadow: 0 12px 30px rgba(15, 23, 42, 0.12);
+    display: flex;
+    flex-direction: column;
+    left: 0;
+    min-width: 11rem;
+    padding: 0.35rem;
+    position: absolute;
+    top: calc(100% + 0.4rem);
+    z-index: 30;
+}
+
+.nav-group-menu .nav-link {
+    border-radius: 8px;
+    padding: 0.45rem 0.7rem;
 }
 
 .account {
@@ -396,7 +447,9 @@ button, input, textarea, select {
 /* ---------- Badges ---------- */
 
 .badge {
+    background: var(--line);
     border-radius: 999px;
+    color: #334155;
     display: inline-block;
     font-size: 0.72rem;
     font-weight: 700;
@@ -603,6 +656,11 @@ textarea {
 .badge-danger {
     background: var(--danger-bg);
     color: var(--danger);
+}
+
+.badge-warn {
+    background: var(--warn-bg);
+    color: var(--warn);
 }
 
 .evidence {

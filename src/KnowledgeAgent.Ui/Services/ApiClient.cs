@@ -23,8 +23,16 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
         SendAsync<AgentRunDto>(HttpMethod.Post, "api/agent/runs",
             JsonContent.Create(new { goal }, options: JsonOptions), cancellationToken);
 
-    public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(CancellationToken cancellationToken = default) =>
-        await SendListAsync<AgentRunDto>("api/agent/runs?take=20", cancellationToken);
+    public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(
+        string? status = null, DateOnly? from = null, DateOnly? to = null, int take = 20,
+        CancellationToken cancellationToken = default)
+    {
+        var query = new List<string> { $"take={take}" };
+        if (!string.IsNullOrWhiteSpace(status)) query.Add($"status={Uri.EscapeDataString(status.Trim())}");
+        if (from is not null) query.Add($"from={from.Value:yyyy-MM-dd}");
+        if (to is not null) query.Add($"to={to.Value:yyyy-MM-dd}");
+        return await SendListAsync<AgentRunDto>("api/agent/runs?" + string.Join('&', query), cancellationToken);
+    }
 
     public async Task<AgentRunDetailDto?> GetRunAsync(Guid id, CancellationToken cancellationToken = default)
     {
@@ -59,6 +67,37 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
         return await http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
     }
 
+    // ------------------------------------------------------------ services
+
+    public async Task<IReadOnlyList<ServiceHealthDto>> ListServicesAsync(
+        CancellationToken cancellationToken = default) =>
+        await SendListAsync<ServiceHealthDto>("api/services", cancellationToken);
+
+    // ------------------------------------------------------------ incidents
+
+    public async Task<IReadOnlyList<IncidentTicketDto>> ListIncidentsAsync(
+        string? service = null, string? status = "open", CancellationToken cancellationToken = default)
+    {
+        var query = new List<string> { $"status={Uri.EscapeDataString(status ?? "open")}" };
+        if (!string.IsNullOrWhiteSpace(service)) query.Add($"service={Uri.EscapeDataString(service)}");
+        return await SendListAsync<IncidentTicketDto>("api/incidents?" + string.Join('&', query),
+            cancellationToken);
+    }
+
+    public async Task ResolveIncidentAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Post, $"api/admin/incidents/{id}/resolve",
+            content: null, cancellationToken);
+        await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    // ------------------------------------------------------------ audit (administrator)
+
+    public async Task<IReadOnlyList<AuditEntryDto>> ListAuditAsync(
+        int take = 100, CancellationToken cancellationToken = default) =>
+        await SendListAsync<AuditEntryDto>(
+            $"api/admin/audit?take={Math.Clamp(take, 1, 200)}", cancellationToken);
+
     // ------------------------------------------------------------ documents (administrator)
 
     public async Task<AdminDocumentPageDto> ListDocumentsAsync(
@@ -68,6 +107,14 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
             ? "api/admin/documents"
             : $"api/admin/documents?query={Uri.EscapeDataString(query)}";
         return await SendAsync<AdminDocumentPageDto>(HttpMethod.Get, path, null, cancellationToken);
+    }
+
+    public async Task<AdminDocumentDto?> GetDocumentAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Get, $"api/admin/documents/{id}", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<AdminDocumentDto>(JsonOptions, cancellationToken);
     }
 
     public async Task UploadDocumentAsync(
@@ -89,6 +136,25 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
     {
         using var response = await SendCoreAsync(HttpMethod.Delete, $"api/admin/documents/{id}", null, cancellationToken);
         await EnsureSuccessAsync(response, cancellationToken);
+    }
+
+    /// <summary>Grant principals in the tenant, for picking a subject in the access explainer.</summary>
+    public async Task<IReadOnlyList<PrincipalDto>> ListPrincipalsAsync(
+        string? query = null, int take = 100, CancellationToken cancellationToken = default)
+    {
+        var path = $"api/admin/principals?take={Math.Clamp(take, 1, 200)}";
+        if (!string.IsNullOrWhiteSpace(query)) path += $"&q={Uri.EscapeDataString(query.Trim())}";
+        return await SendListAsync<PrincipalDto>(path, cancellationToken);
+    }
+
+    public async Task<AccessCheckDto> CheckDocumentAccessAsync(
+        Guid id, string subject, string? groups, string? roles, CancellationToken cancellationToken = default)
+    {
+        var query = new List<string> { $"subject={Uri.EscapeDataString(subject)}" };
+        if (!string.IsNullOrWhiteSpace(groups)) query.Add($"groups={Uri.EscapeDataString(groups)}");
+        if (!string.IsNullOrWhiteSpace(roles)) query.Add($"roles={Uri.EscapeDataString(roles)}");
+        return await SendAsync<AccessCheckDto>(HttpMethod.Get,
+            $"api/admin/documents/{id}/access?" + string.Join('&', query), null, cancellationToken);
     }
 
     public async Task ReplaceGrantsAsync(

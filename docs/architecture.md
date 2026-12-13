@@ -127,7 +127,7 @@ Every tool receives a `ToolInvocationContext` built from the validated token: te
 | `agent_steps` | Dense per-run sequence: thought, tool call, observation, answer, guardrail, approval. |
 | `agent_approvals` | Tool, arguments JSON, arguments hash, requester, decision, decider, `ExecutedAt`. |
 | `service_health` | Demo service catalog with status, summary and last restart. |
-| `incident_tickets` | Tickets created by the agent. |
+| `incident_tickets` | Tickets created by the agent, with who resolved them and when. |
 | `documents`, `document_grants` | Runbook corpus and ACLs (chunks live in Qdrant). |
 | `audit_events` | Append-only operational audit. |
 

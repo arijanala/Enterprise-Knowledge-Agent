@@ -1,0 +1,133 @@
+@page
+@model IncidentsModel
+@{
+    ViewData["Title"] = "Incidents";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Operations</span>
+        <h1>Incidents</h1>
+        <p class="muted">
+            Tickets the agent opened with <code>create_incident_ticket</code> in this tenant. The local
+            tracker is the record of truth; Jira or the configured webhook is a mirror, and a failed
+            mirror does not remove the ticket here. A resolved ticket keeps who closed it and when.
+        </p>
+    </div>
+</section>
+
+<section class="card">
+    <div class="page-heading">
+        <div>
+            <h2>@(Model.Status is "resolved" ? "Resolved" : Model.Status is "all" ? "All" : "Open") tickets</h2>
+            <p class="muted">@Model.Tickets.Count ticket(s) matching the filters, newest first.</p>
+        </div>
+        <form method="get" class="inline-form">
+            <input type="search" name="service" value="@Model.Service" maxlength="128"
+                   placeholder="Filter by service" />
+            <label>
+                Status
+                <select name="status">
+                    @foreach (var status in IncidentsModel.Statuses)
+                    {
+                        if (status == Model.Status)
+                        {
+                            <option value="@status" selected>@status</option>
+                        }
+                        else
+                        {
+                            <option value="@status">@status</option>
+                        }
+                    }
+                </select>
+            </label>
+            <button class="btn btn-quiet" type="submit">Filter</button>
+            @if (!string.IsNullOrWhiteSpace(Model.Service))
+            {
+                <a class="btn btn-quiet" asp-page="/Incidents" asp-route-status="@Model.Status">Clear service</a>
+            }
+        </form>
+    </div>
+
+    @if (Model.Tickets.Count == 0)
+    {
+        <p class="muted">
+            @(Model.Status switch
+            {
+                "resolved" => "No incidents have been resolved yet.",
+                "all" => "No incident tickets have been opened in this tenant.",
+                _ => string.IsNullOrWhiteSpace(Model.Service)
+                    ? "No open incidents. Ask the agent to open one when you find a problem."
+                    : "No open incidents for that service."
+            })
+        </p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Reference</th>
+                        <th>Service</th>
+                        <th>Severity</th>
+                        <th>Summary</th>
+                        <th>Opened by</th>
+                        <th>Opened</th>
+                        <th>Status</th>
+                        <th>Resolved</th>
+                        @if (Model.IsAdministrator)
+                        {
+                            <th></th>
+                        }
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var ticket in Model.Tickets)
+                    {
+                        <tr>
+                            <td><code>@ticket.Reference</code></td>
+                            <td>@ticket.Service</td>
+                            <td>
+                                <span class="badge @(ticket.Severity is "SEV-1" or "SEV-2" ? "badge-danger" : "")">@ticket.Severity</span>
+                            </td>
+                            <td>@ticket.Summary</td>
+                            <td><code>@ticket.CreatedBy</code></td>
+                            <td>@ticket.CreatedAt.ToString("u")</td>
+                            <td><span class="badge @(ticket.Status == "resolved" ? "badge-ok" : "")">@ticket.Status</span></td>
+                            <td>
+                                @if (ticket.ResolvedAt is null)
+                                {
+                                    <span class="muted">—</span>
+                                }
+                                else
+                                {
+                                    <div><code>@(ticket.ResolvedBy ?? "—")</code></div>
+                                    <div class="muted">@ticket.ResolvedAt.Value.ToString("u")</div>
+                                }
+                            </td>
+                            @if (Model.IsAdministrator)
+                            {
+                                <td>
+                                    @if (ticket.Status == "open")
+                                    {
+                                        <form method="post" asp-page-handler="Resolve" asp-route-id="@ticket.Id"
+                                              asp-route-service="@Model.Service" asp-route-status="@Model.Status"
+                                              onsubmit="return confirm('Resolve this incident and remove it from the open queue?');">
+                                            <button class="btn btn-quiet btn-small" type="submit">Resolve</button>
+                                        </form>
+                                    }
+                                </td>
+                            }
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>

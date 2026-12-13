@@ -11,14 +11,28 @@ namespace KnowledgeAgent.Ui.Pages;
 [AllowAnonymous]
 public sealed class IndexModel(ApiClient api) : PageModel
 {
+    /// <summary>A run's statuses; the API validates whatever value arrives.</summary>
+    public static readonly string[] Statuses =
+        ["Queued", "Running", "WaitingForApproval", "Completed", "Failed", "Cancelled"];
+
     [BindProperty]
     public string Goal { get; set; } = "";
+
+    [BindProperty(SupportsGet = true)]
+    public string? Status { get; set; }
+
+    [BindProperty(SupportsGet = true)]
+    public DateOnly? From { get; set; }
+
+    [BindProperty(SupportsGet = true)]
+    public DateOnly? To { get; set; }
 
     public IReadOnlyList<AgentRunDto> Runs { get; private set; } = [];
     public string? ErrorMessage { get; private set; }
 
     public bool IsSignedIn => User.Identity?.IsAuthenticated == true;
     public bool IsAdministrator => User.IsInRole("administrator");
+    public bool HasFilters => !string.IsNullOrWhiteSpace(Status) || From is not null || To is not null;
 
     public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
     {
@@ -26,7 +40,7 @@ public sealed class IndexModel(ApiClient api) : PageModel
 
         try
         {
-            Runs = await api.ListRunsAsync(cancellationToken);
+            await LoadRunsAsync(cancellationToken);
         }
         catch (SessionExpiredException)
         {
@@ -68,9 +82,12 @@ public sealed class IndexModel(ApiClient api) : PageModel
         }
     }
 
+    private async Task LoadRunsAsync(CancellationToken cancellationToken) =>
+        Runs = await api.ListRunsAsync(Status, From, To, 20, cancellationToken);
+
     private async Task<IActionResult> ReloadAsync(CancellationToken cancellationToken)
     {
-        try { Runs = await api.ListRunsAsync(cancellationToken); }
+        try { await LoadRunsAsync(cancellationToken); }
         catch (ApiException) { }
         catch (SessionExpiredException) { }
         return Page();

@@ -11,6 +11,10 @@ public sealed record AdminDocumentDto(
     long SizeBytes,
     DateTimeOffset CreatedAt,
     string? FailureReason,
-    IReadOnlyList<DocumentGrantDto> Grants);
+    IReadOnlyList<DocumentGrantDto> Grants,
+    int Attempts,
+    string? ContentHash,
+    DateTimeOffset? UpdatedAt,
+    DateTimeOffset? ProcessingStartedAt);
 
 public sealed record AdminDocumentPageDto(IReadOnlyList<AdminDocumentDto> Items, int TotalCount);

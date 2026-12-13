@@ -76,7 +76,7 @@ else
                         {
                             <tr>
                                 <td>
-                                    <strong>@document.Name</strong>
+                                    <a asp-page="/Document" asp-route-id="@document.Id"><strong>@document.Name</strong></a>
                                     @if (!string.IsNullOrWhiteSpace(document.FailureReason))
                                     {
                                         <div class="muted">@document.FailureReason</div>

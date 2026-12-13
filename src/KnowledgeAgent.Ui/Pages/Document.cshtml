@@ -1,0 +1,180 @@
+@page "{id:guid}"
+@model DocumentModel
+@{
+    ViewData["Title"] = Model.Document?.Name ?? "Document";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+@if (Model.Document is null)
+{
+    <section class="card">
+        <p class="muted">This document is not available. <a asp-page="/Documents">Back to documents</a></p>
+    </section>
+}
+else
+{
+    <section class="page-heading">
+        <div>
+            <span class="eyebrow">Administrator</span>
+            <h1>@Model.Document.Name</h1>
+            <p class="muted">
+                Department <strong>@Model.Document.Department</strong> ·
+                added @Model.Document.CreatedAt.ToString("u") ·
+                <code>@Model.Document.Id</code>
+            </p>
+        </div>
+        <span class="badge">@Model.Document.State</span>
+    </section>
+
+    @if (Model.Document.State == "Failed")
+    {
+        <div class="alert alert-error" role="alert">
+            <strong>Ingestion failed.</strong>
+            @(string.IsNullOrWhiteSpace(Model.Document.FailureReason)
+                ? "No failure reason was recorded."
+                : Model.Document.FailureReason)
+        </div>
+    }
+
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>Ingestion</h2>
+                <p class="muted">
+                    A document is retrievable only in <strong>Ready</strong>. Until then it exists but no
+                    search can return it.
+                </p>
+            </div>
+            <div class="inline-form">
+                <span class="badge @Model.StageClass("Pending")">Pending</span>
+                <span class="badge @Model.StageClass("Processing")">Processing</span>
+                <span class="badge @Model.StageClass("Ready")">Ready</span>
+            </div>
+        </div>
+
+        <div class="table-wrap">
+            <table>
+                <tbody>
+                    <tr>
+                        <th>State</th>
+                        <td><span class="badge">@Model.Document.State</span></td>
+                    </tr>
+                    <tr>
+                        <th>Attempts</th>
+                        <td>
+                            @Model.Document.Attempts
+                            @if (Model.Document.Attempts > 1)
+                            {
+                                <span class="muted">The worker requeues a failed document until the configured attempt limit.</span>
+                            }
+                        </td>
+                    </tr>
+                    <tr>
+                        <th>Processing started</th>
+                        <td>@(Model.Document.ProcessingStartedAt?.ToString("u") ?? "—")</td>
+                    </tr>
+                    <tr>
+                        <th>Last updated</th>
+                        <td>@(Model.Document.UpdatedAt?.ToString("u") ?? "—")</td>
+                    </tr>
+                    <tr>
+                        <th>Failure reason</th>
+                        <td>
+                            @if (string.IsNullOrWhiteSpace(Model.Document.FailureReason))
+                            {
+                                <span class="muted">—</span>
+                            }
+                            else
+                            {
+                                <span>@Model.Document.FailureReason</span>
+                            }
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>File</h2>
+                <p class="muted">The stored original, as the ingestion worker received it.</p>
+            </div>
+        </div>
+        <div class="table-wrap">
+            <table>
+                <tbody>
+                    <tr>
+                        <th>Content type</th>
+                        <td>@(string.IsNullOrWhiteSpace(Model.Document.ContentType) ? "—" : Model.Document.ContentType)</td>
+                    </tr>
+                    <tr>
+                        <th>Size</th>
+                        <td>@((Model.Document.SizeBytes / 1024.0).ToString("0.0")) KB</td>
+                    </tr>
+                    <tr>
+                        <th>Content hash</th>
+                        <td>
+                            @if (string.IsNullOrWhiteSpace(Model.Document.ContentHash))
+                            {
+                                <span class="muted">—</span>
+                            }
+                            else
+                            {
+                                <code>@Model.Document.ContentHash</code>
+                            }
+                        </td>
+                    </tr>
+                </tbody>
+            </table>
+        </div>
+    </section>
+
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>Access</h2>
+                <p class="muted">
+                    Administrators read every document in the tenant. These grants only narrow what
+                    everyone else can retrieve, and the vector index follows them through the outbox.
+                </p>
+            </div>
+            <div class="inline-form">
+                <a class="btn btn-quiet" asp-page="/DocumentAccess" asp-route-id="@Model.Document.Id">Check access</a>
+                <a class="btn btn-quiet" asp-page="/Documents">Manage documents</a>
+            </div>
+        </div>
+
+        @if (Model.Document.Grants.Count == 0)
+        {
+            <p class="muted">No grants: administrators only.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Kind</th>
+                            <th>Principal</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var grant in Model.Document.Grants)
+                        {
+                            <tr>
+                                <td>@grant.PrincipalType</td>
+                                <td><code>@grant.PrincipalId</code></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+}

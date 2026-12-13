@@ -54,6 +54,28 @@ public sealed class DocumentAdminService(
     }
 
     /// <summary>
+    /// Principals that grants in this tenant name, which is what an administrator picks from when
+    /// explaining a read decision. It is derived from grants, not an identity directory: a user who
+    /// has never been granted anything does not appear.
+    /// </summary>
+    public async Task<IReadOnlyList<PrincipalSummary>> ListPrincipalsAsync(
+        string tenantId, string? query, int? take, CancellationToken ct)
+    {
+        var principals = await documents.ListPrincipalsAsync(tenantId, ct);
+        var term = query?.Trim();
+        var matches = string.IsNullOrEmpty(term)
+            ? principals
+            : principals.Where(principal =>
+                principal.PrincipalId.Contains(term, StringComparison.OrdinalIgnoreCase)).ToArray();
+
+        return matches
+            .OrderBy(principal => principal.PrincipalType)
+            .ThenBy(principal => principal.PrincipalId, StringComparer.Ordinal)
+            .Take(Math.Clamp(take ?? 50, 1, 200))
+            .ToArray();
+    }
+
+    /// <summary>
     /// Replaces the read grants for a document. Administrator access is implicit, so the grant list
     /// only narrows what non-administrators can read.
     /// </summary>

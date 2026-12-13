@@ -25,11 +25,21 @@
             {
                 <nav class="nav" aria-label="Main navigation">
                     <a asp-page="/Index" class="nav-link">Workspace</a>
+                    <a asp-page="/Incidents" class="nav-link">Incidents</a>
+                    <a asp-page="/Services" class="nav-link">Services</a>
                     @if (isAdmin)
                     {
-                        <a asp-page="/Approvals" class="nav-link">Approvals</a>
-                        <a asp-page="/Documents" class="nav-link">Documents</a>
+                        @* A disclosure rather than a scripted menu: no JavaScript needed to open it. *@
+                        <details class="nav-group" data-nav-group>
+                            <summary class="nav-link">Administration</summary>
+                            <div class="nav-group-menu">
+                                <a asp-page="/Approvals" class="nav-link">Approvals</a>
+                                <a asp-page="/Documents" class="nav-link">Documents</a>
+                                <a asp-page="/Audit" class="nav-link">Audit</a>
+                            </div>
+                        </details>
                     }
+                    <a asp-page="/Account" class="nav-link">Session</a>
                 </nav>
             }
 

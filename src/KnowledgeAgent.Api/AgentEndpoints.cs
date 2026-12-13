@@ -119,13 +119,47 @@ public static class AgentEndpoints
             }
         }).RequireRateLimiting("agent");
 
-        api.MapGet("/runs", async (int? take, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+        api.MapGet("/runs", async (int? take, string? status, DateOnly? from, DateOnly? to,
+            ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
         {
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
-            // Employees see their own runs; administrators see the tenant's runs.
-            var recent = await runs.ListRunsAsync(scope.TenantId, scope.IsAdministrator ? null : subject,
-                Math.Clamp(take ?? 20, 1, 100), ct);
+
+            AgentRunStatus? statusFilter = null;
+            if (!string.IsNullOrWhiteSpace(status))
+            {
+                // Match a declared name only: Enum.TryParse would also accept numeric values.
+                var name = Enum.GetNames<AgentRunStatus>().FirstOrDefault(candidate =>
+                    string.Equals(candidate, status.Trim(), StringComparison.OrdinalIgnoreCase));
+                if (name is null)
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["status"] =
+                        [
+                            $"Unknown run status. Use one of: {string.Join(", ", Enum.GetNames<AgentRunStatus>())}."
+                        ]
+                    });
+                statusFilter = Enum.Parse<AgentRunStatus>(name);
+            }
+
+            if (from is not null && to is not null && from > to)
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["to"] = ["The end date must not be before the start date."]
+                });
+
+            // Employees see their own runs; administrators see the tenant's runs. The end date is
+            // inclusive here, so it becomes an exclusive bound at the next midnight in UTC.
+            var recent = await runs.ListRunsAsync(scope.TenantId, new AgentRunQuery(
+                CreatedBy: scope.IsAdministrator ? null : subject,
+                Status: statusFilter,
+                CreatedFrom: from is null
+                    ? null
+                    : new DateTimeOffset(from.Value.ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
+                CreatedBefore: to is null
+                    ? null
+                    : new DateTimeOffset(to.Value.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero),
+                Take: Math.Clamp(take ?? 20, 1, 100)), ct);
             return Results.Ok(recent.Select(ToResponse));
         });
 

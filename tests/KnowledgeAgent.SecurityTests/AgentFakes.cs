@@ -60,10 +60,14 @@ public sealed class InMemoryIncidentTicketStore : IIncidentTicketStore
 {
     private readonly List<IncidentTicket> _tickets = [];
 
-    public Task<IReadOnlyList<IncidentTicket>> ListOpenAsync(string tenantId, string? service, CancellationToken ct) =>
+    public Task<IReadOnlyList<IncidentTicket>> ListAsync(
+        string tenantId, string? service, string? status, int take, CancellationToken ct) =>
         Task.FromResult<IReadOnlyList<IncidentTicket>>(_tickets
-            .Where(ticket => ticket.TenantId == tenantId && ticket.Status == "open" &&
+            .Where(ticket => ticket.TenantId == tenantId &&
+                             (status is null || ticket.Status == status) &&
                              (service is null || ticket.Service == service))
+            .OrderByDescending(ticket => ticket.CreatedAt)
+            .Take(take)
             .ToArray());
 
     public Task<IncidentTicket> CreateAsync(
@@ -74,5 +78,21 @@ public sealed class InMemoryIncidentTicketStore : IIncidentTicketStore
             service, severity, summary, "open", createdBy, now);
         _tickets.Add(ticket);
         return Task.FromResult(ticket);
+    }
+
+    public Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct)
+    {
+        var index = _tickets.FindIndex(ticket =>
+            ticket.Id == id && ticket.TenantId == tenantId && ticket.Status == "open");
+        if (index < 0) return Task.FromResult<IncidentTicket?>(null);
+
+        _tickets[index] = _tickets[index] with
+        {
+            Status = "resolved",
+            ResolvedBy = resolvedBy,
+            ResolvedAt = now
+        };
+        return Task.FromResult<IncidentTicket?>(_tickets[index]);
     }
 }

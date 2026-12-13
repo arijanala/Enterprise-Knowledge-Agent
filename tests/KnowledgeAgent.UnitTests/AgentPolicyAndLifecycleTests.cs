@@ -188,7 +188,8 @@ public sealed class AgentPolicyAndLifecycleTests
     {
         public async Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct)
         {
-            var run = (await store.ListRunsAsync("tenant-a", "alice", 1, ct)).Single();
+            var run = (await store.ListRunsAsync("tenant-a",
+                new AgentRunQuery(CreatedBy: "alice", Take: 1), ct)).Single();
             await store.CancelAsync(run.Id, "tenant-a", "alice", DateTimeOffset.UtcNow, ct);
             return new AgentModelResponse(Answer("Should never be recorded."), "scripted");
         }

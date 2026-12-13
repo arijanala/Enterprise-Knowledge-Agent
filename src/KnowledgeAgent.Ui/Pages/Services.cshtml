@@ -1,0 +1,79 @@
+@page
+@model ServicesModel
+@{
+    ViewData["Title"] = "Services";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Operations</span>
+        <h1>Services</h1>
+        <p class="muted">
+            The catalog the agent reads with <code>get_service_health</code>, so you can see the state
+            it saw. When a live health probe is configured it replaces these rows; when the probe
+            cannot answer, the catalog is used instead of leaving the agent blind.
+        </p>
+    </div>
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Catalog</h2>
+            <p class="muted">@Model.Services.Count service(s) in this tenant.</p>
+        </div>
+    </div>
+
+    @if (Model.Services.Count == 0)
+    {
+        <p class="muted">No services are registered in this tenant.</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Service</th>
+                        <th>Status</th>
+                        <th>Summary</th>
+                        <th>Updated</th>
+                        <th>Last restart</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var service in Model.Services)
+                    {
+                        <tr>
+                            <td><code>@service.Name</code></td>
+                            <td>
+                                <span class="badge @ServicesModel.BadgeClass(service.Status)">@service.Status</span>
+                            </td>
+                            <td>@service.Summary</td>
+                            <td>@service.UpdatedAt.ToString("u")</td>
+                            <td>
+                                @if (service.LastRestartAt is null)
+                                {
+                                    <span class="muted">Never</span>
+                                }
+                                else
+                                {
+                                    @service.LastRestartAt.Value.ToString("u")
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+        <p class="muted">
+            A restart time is recorded when an approved <code>restart_service</code> call executes. A run
+            that is waiting for approval has not restarted anything yet.
+        </p>
+    }
+</section>

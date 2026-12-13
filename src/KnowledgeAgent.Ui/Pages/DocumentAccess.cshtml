@@ -1,0 +1,240 @@
+@page "{id:guid}"
+@model DocumentAccessModel
+@{
+    ViewData["Title"] = "Access check";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Administrator</span>
+        <h1>Access check</h1>
+        <p class="muted">
+            @if (Model.Document is not null)
+            {
+                <text>
+                    Does a given reader pass the ACL for <strong>@Model.Document.Name</strong>?
+                    This evaluates the same check retrieval uses, without the administrator bypass.
+                </text>
+            }
+        </p>
+    </div>
+    @if (Model.Document is not null)
+    {
+        <div class="inline-form">
+            <a class="btn btn-quiet" asp-page="/Document" asp-route-id="@Model.Document.Id">Back to document</a>
+        </div>
+    }
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Reader</h2>
+            <p class="muted">
+                Groups and roles match exactly as the token carries them — a Keycloak group
+                <code>/engineering</code> does not match a grant for <code>engineering</code>.
+            </p>
+        </div>
+    </div>
+    <form method="get">
+        <label>
+            Subject id
+            <input type="text" name="subject" value="@Model.Subject" maxlength="256" required
+                   placeholder="Keycloak subject id, not the username" />
+        </label>
+        <label>
+            Groups
+            <input type="text" name="groups" value="@Model.Groups" maxlength="2000"
+                   placeholder="engineering, hr" />
+        </label>
+        <label>
+            Roles
+            <input type="text" name="roles" value="@Model.Roles" maxlength="2000"
+                   placeholder="employee" />
+        </label>
+        <button class="btn btn-primary" type="submit">Check access</button>
+    </form>
+
+    @if (Model.Document is not null && Model.Document.Grants.Count > 0)
+    {
+        <p class="muted">
+            This document is granted to:
+            @string.Join(" · ", Model.Document.Grants.Select(grant => $"{grant.PrincipalType}:{grant.PrincipalId}"))
+        </p>
+    }
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Known principals</h2>
+            <p class="muted">
+                Everyone a grant in this tenant names, so you can pick a reader instead of pasting an
+                id from the token. This list comes from grants rather than a user directory: a person
+                who has never been granted anything is not on it, so paste their subject id above.
+            </p>
+        </div>
+    </div>
+
+    <form method="get" class="inline-form">
+        @if (!string.IsNullOrWhiteSpace(Model.Subject))
+        {
+            <input type="hidden" name="subject" value="@Model.Subject" />
+        }
+        @if (!string.IsNullOrWhiteSpace(Model.Groups))
+        {
+            <input type="hidden" name="groups" value="@Model.Groups" />
+        }
+        @if (!string.IsNullOrWhiteSpace(Model.Roles))
+        {
+            <input type="hidden" name="roles" value="@Model.Roles" />
+        }
+        <label>
+            Filter by principal id
+            <input type="search" name="q" value="@Model.Q" maxlength="128"
+                   placeholder="engineering" />
+        </label>
+        <button class="btn btn-quiet" type="submit">Filter</button>
+        @if (!string.IsNullOrWhiteSpace(Model.Q))
+        {
+            <a class="btn btn-quiet" asp-page="/DocumentAccess" asp-route-id="@Model.Id"
+               asp-route-subject="@Model.Subject" asp-route-groups="@Model.Groups"
+               asp-route-roles="@Model.Roles">Clear filter</a>
+        }
+    </form>
+
+    @if (Model.Principals.Count == 0)
+    {
+        <p class="muted">
+            @(string.IsNullOrWhiteSpace(Model.Q)
+                ? "No grant in this tenant names a principal yet, so there is nothing to pick. Paste a subject id in the form above."
+                : "No grant in this tenant names a principal matching that filter. Paste a subject id in the form above instead.")
+        </p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Kind</th>
+                        <th>Principal</th>
+                        <th>Documents</th>
+                        <th></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var principal in Model.Principals)
+                    {
+                        <tr>
+                            <td><span class="badge">@principal.PrincipalType</span></td>
+                            <td><code>@principal.PrincipalId</code></td>
+                            <td>@principal.GrantCount</td>
+                            <td>
+                                <a class="btn btn-quiet btn-small" asp-page="/DocumentAccess"
+                                   asp-route-id="@Model.Id"
+                                   asp-route-subject="@Model.PickSubject(principal)"
+                                   asp-route-groups="@Model.PickGroups(principal)"
+                                   asp-route-roles="@Model.PickRoles(principal)"
+                                   asp-route-q="@Model.Q">@DocumentAccessModel.PickLabel(principal)</a>
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+
+        @if (Model.Principals.Count >= DocumentAccessModel.PrincipalLimit)
+        {
+            <p class="muted">
+                Showing the first @DocumentAccessModel.PrincipalLimit principals. Filter to narrow the
+                list when the tenant has more.
+            </p>
+        }
+    }
+</section>
+
+@if (Model.Result is not null)
+{
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>Verdict</h2>
+                <p class="muted">
+                    Reader <code>@Model.Result.Subject</code> ·
+                    groups <code>@(Model.Result.Groups.Count == 0 ? "none" : string.Join(", ", Model.Result.Groups))</code> ·
+                    roles <code>@(Model.Result.Roles.Count == 0 ? "none" : string.Join(", ", Model.Result.Roles))</code>
+                </p>
+            </div>
+            <span class="badge @(Model.Result.Allowed ? "badge-ok" : "badge-danger")">
+                @(Model.Result.Allowed ? "Allowed" : "Denied")
+            </span>
+        </div>
+
+        <p>@Model.Result.Reason</p>
+
+        <p class="muted">
+            Ingestion state is <strong>@Model.Result.DocumentState</strong>@(Model.Result.Retrievable
+                ? ", so the document is retrievable now."
+                : ", so the document is not retrievable even with access — the ACL and the state are separate checks.")
+        </p>
+    </section>
+
+    <section class="card">
+        <div class="section-heading">
+            <div>
+                <h2>Grants</h2>
+                <p class="muted">How each grant on this document evaluates for this reader.</p>
+            </div>
+        </div>
+
+        @if (Model.Result.Grants.Count == 0)
+        {
+            <p class="muted">This document has no grants.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Kind</th>
+                            <th>Principal</th>
+                            <th>Applies to this document</th>
+                            <th>Grants read</th>
+                            <th>Matches reader</th>
+                            <th>Counts</th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var grant in Model.Result.Grants)
+                        {
+                            <tr>
+                                <td>@grant.PrincipalType</td>
+                                <td><code>@grant.PrincipalId</code></td>
+                                <td>@(grant.AppliesToDocument ? "Yes" : "No")</td>
+                                <td>@(grant.GrantsRead ? "Yes" : "No")</td>
+                                <td>@(grant.MatchesPrincipal ? "Yes" : "No")</td>
+                                <td>
+                                    <span class="badge @(grant.Counts ? "badge-ok" : "")">
+                                        @(grant.Counts ? "Counts" : "No")
+                                    </span>
+                                </td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            <p class="muted">
+                A grant counts only when all three hold: it belongs to this document, it grants
+                <code>read</code>, and its principal is the reader's subject id, one of their groups
+                or one of their roles.
+            </p>
+        }
+    </section>
+}

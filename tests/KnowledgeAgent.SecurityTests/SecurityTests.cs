@@ -192,6 +192,208 @@ public sealed class SecurityTests
         Assert.Equal(HttpStatusCode.Forbidden, response.StatusCode);
     }
 
+    [Fact]
+    public async Task OpenIncidentsAreReadableByEmployeesAndScopedToTheirTenant()
+    {
+        using var factory = new TestWebApplicationFactory();
+        var now = DateTimeOffset.UtcNow;
+        await factory.Tickets.CreateAsync("tenant-a", "payments-api", "SEV-2", "503s for a subset of merchants", "alice", now, default);
+        await factory.Tickets.CreateAsync("tenant-a", "search-api", "SEV-4", "slow dashboard", "bob", now, default);
+        await factory.Tickets.CreateAsync("tenant-b", "payments-api", "SEV-1", "tenant B outage", "alice", now, default);
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/incidents")).StatusCode);
+
+        using var client = factory.Client("bob", "tenant-a", "employee", "hr");
+        var all = await client.GetFromJsonAsync<List<IncidentDto>>("/api/incidents", Json);
+
+        Assert.Equal(2, all!.Count);
+        Assert.DoesNotContain(all, ticket => ticket.Summary == "tenant B outage");
+
+        var filtered = await client.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?service=payments-api", Json);
+
+        var ticket = Assert.Single(filtered!);
+        Assert.Equal("SEV-2", ticket.Severity);
+        Assert.Equal("alice", ticket.CreatedBy);
+    }
+
+    [Fact]
+    public async Task AccessCheckExplainsWhyAReaderIsDeniedOrAllowed()
+    {
+        using var factory = new TestWebApplicationFactory();
+        await SeedAsync(factory);
+
+        using var employee = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var forbidden = await employee.GetAsync($"/api/admin/documents/{EngineeringDocument}/access?subject=user-bob");
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var denied = await admin.GetFromJsonAsync<AccessCheckView>(
+            $"/api/admin/documents/{EngineeringDocument}/access?subject=user-bob&groups=hr&roles=employee", Json);
+
+        Assert.False(denied!.Allowed);
+        Assert.Equal("Ready", denied.DocumentState);
+        Assert.True(denied.Retrievable);
+        Assert.Contains(denied.Grants, grant =>
+            grant.PrincipalId == "engineering" && !grant.MatchesPrincipal && !grant.Counts);
+
+        var allowed = await admin.GetFromJsonAsync<AccessCheckView>(
+            $"/api/admin/documents/{EngineeringDocument}/access?subject=user-alice&groups=engineering", Json);
+
+        Assert.True(allowed!.Allowed);
+        Assert.Contains("group 'engineering'", allowed.Reason);
+
+        Assert.Equal(HttpStatusCode.BadRequest,
+            (await admin.GetAsync($"/api/admin/documents/{EngineeringDocument}/access")).StatusCode);
+
+        using var otherTenant = factory.Client("admin", "tenant-b", "administrator");
+        Assert.Equal(HttpStatusCode.NotFound, (await otherTenant.GetAsync(
+            $"/api/admin/documents/{EngineeringDocument}/access?subject=user-bob")).StatusCode);
+    }
+
+    [Fact]
+    public async Task KnownPrincipalsCanBeListedForTheAccessExplainer()
+    {
+        using var factory = new TestWebApplicationFactory();
+        await SeedAsync(factory);
+
+        using var employee = factory.Client("alice", "tenant-a", "employee", "engineering");
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await employee.GetAsync("/api/admin/principals")).StatusCode);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var principals = await admin.GetFromJsonAsync<List<PrincipalView>>("/api/admin/principals", Json);
+
+        Assert.Equal(4, principals!.Count);
+        Assert.Contains(principals, principal =>
+            principal.PrincipalType == "group" && principal.PrincipalId == "engineering" && principal.GrantCount == 1);
+        Assert.Contains(principals, principal =>
+            principal.PrincipalType == "role" && principal.PrincipalId == "employee");
+
+        var filtered = await admin.GetFromJsonAsync<List<PrincipalView>>("/api/admin/principals?q=ENG", Json);
+        Assert.Equal("engineering", Assert.Single(filtered!).PrincipalId);
+
+        var capped = await admin.GetFromJsonAsync<List<PrincipalView>>("/api/admin/principals?take=1", Json);
+        Assert.Single(capped!);
+
+        using var otherTenant = factory.Client("admin", "tenant-b", "administrator");
+        var tenantB = await otherTenant.GetFromJsonAsync<List<PrincipalView>>("/api/admin/principals", Json);
+        Assert.Equal("engineering", Assert.Single(tenantB!).PrincipalId);
+    }
+
+    [Fact]
+    public async Task RunListCanBeFilteredByStatusAndDateRange()
+    {
+        using var factory = new TestWebApplicationFactory();
+        using var client = factory.Client("alice", "tenant-a", "employee", "engineering");
+        (await client.PostAsJsonAsync("/api/agent/runs", new { goal = "what should I check for payments-api" }))
+            .EnsureSuccessStatusCode();
+
+        var completed = await client.GetFromJsonAsync<List<RunListDto>>("/api/agent/runs?status=completed", Json);
+        Assert.Equal("Completed", Assert.Single(completed!).Status);
+
+        var failed = await client.GetFromJsonAsync<List<RunListDto>>("/api/agent/runs?status=Failed", Json);
+        Assert.Empty(failed!);
+
+        var tomorrow = DateOnly.FromDateTime(DateTime.UtcNow.AddDays(1)).ToString("yyyy-MM-dd");
+        var today = DateOnly.FromDateTime(DateTime.UtcNow).ToString("yyyy-MM-dd");
+
+        var future = await client.GetFromJsonAsync<List<RunListDto>>($"/api/agent/runs?from={tomorrow}", Json);
+        Assert.Empty(future!);
+
+        var todayOnly = await client.GetFromJsonAsync<List<RunListDto>>(
+            $"/api/agent/runs?from={today}&to={today}", Json);
+        Assert.Single(todayOnly!);
+
+        Assert.Equal(HttpStatusCode.BadRequest, (await client.GetAsync("/api/agent/runs?status=bogus")).StatusCode);
+        Assert.Equal(HttpStatusCode.BadRequest,
+            (await client.GetAsync($"/api/agent/runs?from={tomorrow}&to={today}")).StatusCode);
+    }
+
+    [Fact]
+    public async Task DocumentDetailIsAdministratorOnlyAndCarriesTheIngestionLifecycle()
+    {
+        using var factory = new TestWebApplicationFactory();
+        await SeedAsync(factory);
+
+        using var employee = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var forbidden = await employee.GetAsync($"/api/admin/documents/{EngineeringDocument}");
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var document = await admin.GetFromJsonAsync<AdminDocumentDetailDto>(
+            $"/api/admin/documents/{EngineeringDocument}", Json);
+
+        Assert.NotNull(document);
+        Assert.Equal("deployment.md", document!.Name);
+        Assert.Equal("Ready", document.State);
+        Assert.Contains(document.Grants, grant => grant.PrincipalId == "engineering");
+
+        using var otherTenant = factory.Client("admin", "tenant-b", "administrator");
+        var foreign = await otherTenant.GetAsync($"/api/admin/documents/{EngineeringDocument}");
+        Assert.Equal(HttpStatusCode.NotFound, foreign.StatusCode);
+    }
+
+    [Fact]
+    public async Task ServiceCatalogIsTenantScopedAndReadableByEmployees()
+    {
+        using var factory = new TestWebApplicationFactory();
+        await factory.ServiceHealth.UpsertAsync(new ServiceHealth("tenant-b", "billing-api", "healthy",
+            "No errors.", DateTimeOffset.UtcNow), default);
+
+        using var anonymous = factory.CreateClient();
+        Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/services")).StatusCode);
+
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var services = await alice.GetFromJsonAsync<List<ServiceDto>>("/api/services", Json);
+
+        var catalog = services!;
+        Assert.Equal(["payments-api", "search-api"], catalog.Select(service => service.Name));
+        Assert.Equal("degraded", catalog[0].Status);
+
+        using var otherTenant = factory.Client("alice", "tenant-b", "employee", "engineering");
+        var foreign = await otherTenant.GetFromJsonAsync<List<ServiceDto>>("/api/services", Json);
+        Assert.Equal("billing-api", Assert.Single(foreign!).Name);
+    }
+
+    [Fact]
+    public async Task OnlyAnAdministratorCanResolveAnIncidentAndTheClosureIsAudited()
+    {
+        using var factory = new TestWebApplicationFactory();
+        var ticket = await factory.Tickets.CreateAsync("tenant-a", "payments-api", "SEV-2",
+            "503s for a subset of merchants", "alice", DateTimeOffset.UtcNow, default);
+
+        using var employee = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var forbidden = await employee.PostAsync($"/api/admin/incidents/{ticket.Id}/resolve", null);
+        Assert.Equal(HttpStatusCode.Forbidden, forbidden.StatusCode);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var resolved = await admin.PostAsync($"/api/admin/incidents/{ticket.Id}/resolve", null);
+        resolved.EnsureSuccessStatusCode();
+
+        var open = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents", Json);
+        Assert.Empty(open!);
+        Assert.Contains(factory.Audit.Entries, entry =>
+            entry.Action == "incident.resolve" && entry.ActorId == "admin" &&
+            entry.ResourceId == ticket.Id.ToString());
+
+        var resolvedHistory = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=resolved", Json);
+        var closed = Assert.Single(resolvedHistory!);
+        Assert.Equal("resolved", closed.Status);
+        Assert.Equal("admin", closed.ResolvedBy);
+        Assert.NotNull(closed.ResolvedAt);
+
+        var all = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=all", Json);
+        Assert.Single(all!);
+
+        var rejected = await admin.GetAsync("/api/incidents?status=snoozed");
+        Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
+
+        // A replay finds no open ticket instead of reporting the closure twice.
+        var replay = await admin.PostAsync($"/api/admin/incidents/{ticket.Id}/resolve", null);
+        Assert.Equal(HttpStatusCode.NotFound, replay.StatusCode);
+    }
+
     private static async Task<SearchDto> SearchAsync(HttpClient client, string query)
     {
         var response = await client.GetAsync("/api/runbooks/search?q=" + Uri.EscapeDataString(query));
@@ -237,4 +439,28 @@ public sealed class SecurityTests
     private sealed record SearchDto(List<PassageDto> Passages, int RetrievedCandidates, int RejectedCandidates);
     private sealed record PassageDto(Guid DocumentId, string DocumentName, int ChunkIndex, string Text, double Score);
     private sealed record AuditDto(Guid Id, string ActorId, string Action, string ResourceType);
+
+    private sealed record RunListDto(Guid Id, string Status, string Goal);
+
+    private sealed record AccessCheckView(
+        Guid DocumentId, string DocumentName, string DocumentState, bool Retrievable,
+        bool Allowed, string Reason, List<GrantCheckView> Grants);
+
+    private sealed record GrantCheckView(
+        string PrincipalType, string PrincipalId, bool AppliesToDocument, bool GrantsRead,
+        bool MatchesPrincipal, bool Counts);
+
+    private sealed record ServiceDto(string Name, string Status, string Summary);
+
+    private sealed record AdminDocumentDetailDto(
+        Guid Id, string Name, string State, List<GrantView> Grants, int Attempts,
+        string? FailureReason, string? ContentHash, DateTimeOffset? ProcessingStartedAt);
+
+    private sealed record GrantView(string PrincipalType, string PrincipalId);
+
+    private sealed record PrincipalView(string PrincipalType, string PrincipalId, int GrantCount);
+
+    private sealed record IncidentDto(
+        Guid Id, string Reference, string Service, string Severity, string Summary, string Status,
+        string CreatedBy, string? ResolvedBy, DateTimeOffset? ResolvedAt);
 }

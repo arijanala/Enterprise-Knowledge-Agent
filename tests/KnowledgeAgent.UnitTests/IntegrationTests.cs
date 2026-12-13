@@ -160,7 +160,8 @@ public sealed class IntegrationTests
 
     private sealed class StubTicketStore : IIncidentTicketStore
     {
-        public Task<IReadOnlyList<IncidentTicket>> ListOpenAsync(string tenantId, string? service, CancellationToken ct) =>
+        public Task<IReadOnlyList<IncidentTicket>> ListAsync(
+            string tenantId, string? service, string? status, int take, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<IncidentTicket>>([]);
 
         public Task<IncidentTicket> CreateAsync(
@@ -168,5 +169,9 @@ public sealed class IntegrationTests
             DateTimeOffset now, CancellationToken ct) =>
             Task.FromResult(new IncidentTicket(Guid.NewGuid(), tenantId, "INC-1", service, severity,
                 summary, "Open", createdBy, now));
+
+        public Task<IncidentTicket?> ResolveAsync(
+            Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct) =>
+            Task.FromResult<IncidentTicket?>(null);
     }
 }

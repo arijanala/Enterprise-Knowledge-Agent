@@ -1,0 +1,205 @@
+@page
+@model AccountModel
+@{
+    ViewData["Title"] = "Your session";
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Signed in</span>
+        <h1>Your session</h1>
+        <p class="muted">
+            What the API reads from your token on every request. Retrieval, approvals and audit
+            entries are all derived from these claims; nothing here is chosen by the browser.
+        </p>
+    </div>
+    @if (!string.IsNullOrWhiteSpace(Model.TenantId))
+    {
+        <span class="badge badge-tenant">@Model.TenantId</span>
+    }
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Identity</h2>
+            <p class="muted">The subject id is the actor recorded in the audit log and in user grants.</p>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <tbody>
+                <tr>
+                    <th>Subject</th>
+                    <td><code>@(Model.Subject ?? "—")</code></td>
+                </tr>
+                <tr>
+                    <th>Username</th>
+                    <td>@(Model.UserName ?? "—")</td>
+                </tr>
+                <tr>
+                    <th>Name</th>
+                    <td>@(Model.DisplayName ?? "—")</td>
+                </tr>
+                <tr>
+                    <th>Email</th>
+                    <td>@(Model.Email ?? "—")</td>
+                </tr>
+                <tr>
+                    <th>Tenant</th>
+                    <td>
+                        @if (string.IsNullOrWhiteSpace(Model.TenantId))
+                        {
+                            <span class="muted">Missing — the API rejects every request without it.</span>
+                        }
+                        else
+                        {
+                            <code>@Model.TenantId</code>
+                        }
+                    </td>
+                </tr>
+                <tr>
+                    <th>Administrator</th>
+                    <td>
+                        @if (Model.IsAdministrator)
+                        {
+                            <span class="badge badge-admin">administrator</span>
+                            <span class="muted">Reads every document in the tenant and decides approvals.</span>
+                        }
+                        else
+                        {
+                            <span class="muted">No — you see only documents granted to you, your groups or your roles.</span>
+                        }
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Access</h2>
+            <p class="muted">
+                Document grants match these values exactly as the token carries them. A group named
+                <code>/engineering</code> in Keycloak does not match a grant for <code>engineering</code>.
+            </p>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <thead>
+                <tr>
+                    <th>Kind</th>
+                    <th>Values</th>
+                </tr>
+            </thead>
+            <tbody>
+                <tr>
+                    <th>Groups</th>
+                    <td>
+                        @if (Model.Groups.Count == 0)
+                        {
+                            <span class="muted">None</span>
+                        }
+                        else
+                        {
+                            @foreach (var group in Model.Groups)
+                            {
+                                <span class="badge">@group</span>
+                            }
+                        }
+                    </td>
+                </tr>
+                <tr>
+                    <th>Roles</th>
+                    <td>
+                        @if (Model.Roles.Count == 0)
+                        {
+                            <span class="muted">None</span>
+                        }
+                        else
+                        {
+                            @foreach (var role in Model.Roles)
+                            {
+                                <span class="badge">@role</span>
+                            }
+                        }
+                    </td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+    <p class="muted">
+        Wrong values here? They come from your Keycloak user groups and realm roles, not from this
+        application. An administrator can also grant a document to your subject id directly.
+    </p>
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Token</h2>
+            <p class="muted">Tokens stay server-side; the browser only holds an opaque session cookie.</p>
+        </div>
+    </div>
+    <div class="table-wrap">
+        <table>
+            <tbody>
+                <tr>
+                    <th>Access token expires</th>
+                    <td>
+                        @if (Model.TokenExpiresAt is null)
+                        {
+                            <span class="muted">Not exposed by this session.</span>
+                        }
+                        else
+                        {
+                            @Model.TokenExpiresAt.Value.ToString("u")
+                        }
+                    </td>
+                </tr>
+                <tr>
+                    <th>Refreshes automatically</th>
+                    <td>@(Model.CanRefresh ? "Yes" : "No — you will be asked to sign in again at expiry.")</td>
+                </tr>
+            </tbody>
+        </table>
+    </div>
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>All claims</h2>
+            <p class="muted">Everything else the token carried.</p>
+        </div>
+    </div>
+    @if (Model.OtherClaims.Count == 0)
+    {
+        <p class="muted">No further claims.</p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>Claim</th>
+                        <th>Value</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var claim in Model.OtherClaims)
+                    {
+                        <tr>
+                            <td><code>@claim.Type</code></td>
+                            <td><code>@claim.Value</code></td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>

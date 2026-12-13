@@ -79,6 +79,17 @@ public sealed record AgentToolCall(string Tool, IReadOnlyDictionary<string, stri
 
 // ---------------------------------------------------------------- persistence
 
+/// <summary>
+/// Filters for the run list. A null field does not filter; <see cref="CreatedBefore"/> is exclusive
+/// so a date range needs no off-by-one adjustment at midnight.
+/// </summary>
+public sealed record AgentRunQuery(
+    string? CreatedBy = null,
+    AgentRunStatus? Status = null,
+    DateTimeOffset? CreatedFrom = null,
+    DateTimeOffset? CreatedBefore = null,
+    int Take = 20);
+
 public interface IAgentRunStore
 {
     Task SaveRunAsync(AgentRun run, CancellationToken ct);
@@ -98,7 +109,7 @@ public interface IAgentRunStore
     Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct);
     Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct);
     Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct);
-    Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct);
+    Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, AgentRunQuery query, CancellationToken ct);
     Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct);
     Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct);
     Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);
@@ -176,10 +187,24 @@ public interface IServiceHealthStore
 
 public interface IIncidentTicketStore
 {
-    Task<IReadOnlyList<IncidentTicket>> ListOpenAsync(string tenantId, string? service, CancellationToken ct);
+    /// <summary>
+    /// Newest tickets in the tenant. A null <paramref name="status"/> returns every status; the
+    /// open-queue callers pass <c>"open"</c> so a closed ticket is never mistaken for an active one.
+    /// </summary>
+    Task<IReadOnlyList<IncidentTicket>> ListAsync(
+        string tenantId, string? service, string? status, int take, CancellationToken ct);
+
     Task<IncidentTicket> CreateAsync(
         string tenantId, string service, string severity, string summary, string createdBy,
         DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Moves one open ticket to resolved and records who closed it. Returns null when no open
+    /// ticket with that id exists in the tenant, so a replayed resolve reports nothing changed
+    /// instead of succeeding twice.
+    /// </summary>
+    Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct);
 }
 
 // ---------------------------------------------------------------- queue

@@ -153,11 +153,23 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         return row is null ? null : Map(row);
     }
 
-    public async Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct)
+    public async Task<IReadOnlyList<AgentRun>> ListRunsAsync(
+        string tenantId, AgentRunQuery query, CancellationToken ct)
     {
-        var query = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
-        if (!string.IsNullOrWhiteSpace(createdBy)) query = query.Where(x => x.CreatedBy == createdBy);
-        var rows = await query.OrderByDescending(x => x.CreatedAt).Take(take).ToListAsync(ct);
+        var runs = db.AgentRuns.AsNoTracking().Where(x => x.TenantId == tenantId);
+        if (!string.IsNullOrWhiteSpace(query.CreatedBy))
+            runs = runs.Where(x => x.CreatedBy == query.CreatedBy);
+        if (query.Status is { } status)
+            runs = runs.Where(x => x.Status == status);
+        if (query.CreatedFrom is { } from)
+            runs = runs.Where(x => x.CreatedAt >= from);
+        if (query.CreatedBefore is { } before)
+            runs = runs.Where(x => x.CreatedAt < before);
+
+        var rows = await runs
+            .OrderByDescending(x => x.CreatedAt)
+            .Take(Math.Clamp(query.Take, 1, 100))
+            .ToListAsync(ct);
         return rows.Select(Map).ToArray();
     }
 

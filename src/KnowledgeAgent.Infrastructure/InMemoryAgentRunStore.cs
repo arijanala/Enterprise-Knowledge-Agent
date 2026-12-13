@@ -91,15 +91,19 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         }
     }
 
-    public Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct)
+    public Task<IReadOnlyList<AgentRun>> ListRunsAsync(
+        string tenantId, AgentRunQuery query, CancellationToken ct)
     {
         lock (_gate)
         {
             var runs = _runs.Values
                 .Where(run => run.TenantId == tenantId &&
-                              (string.IsNullOrWhiteSpace(createdBy) || run.CreatedBy == createdBy))
+                              (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
+                              (query.Status is null || run.Status == query.Status) &&
+                              (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
+                              (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore))
                 .OrderByDescending(run => run.CreatedAt)
-                .Take(take)
+                .Take(Math.Clamp(query.Take, 1, 100))
                 .ToArray();
             return Task.FromResult<IReadOnlyList<AgentRun>>(runs);
         }

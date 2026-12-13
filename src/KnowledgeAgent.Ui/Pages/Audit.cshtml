@@ -1,0 +1,118 @@
+@page
+@model AuditModel
+@{
+    ViewData["Title"] = "Audit log";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Administrator</span>
+        <h1>Audit log</h1>
+        <p class="muted">
+            Every governed action recorded for this tenant: retrieval searches, runs and their
+            tool calls, approval decisions, document and grant changes. Actors are Keycloak subject
+            ids, never display names, and the correlation id matches the API trace id used in logs.
+        </p>
+    </div>
+</section>
+
+<section class="card">
+    <form method="get" class="page-heading">
+        <div>
+            <h2>Events</h2>
+            <p class="muted">
+                Showing the newest @Model.LoadedCount of up to @Model.Take events in this tenant.
+                The filter narrows those rows; it does not query the archive.
+            </p>
+        </div>
+        <div class="inline-form">
+            <input type="search" name="q" value="@Model.Q" maxlength="128"
+                   placeholder="Filter by action, actor, resource or trace id" />
+            <label>
+                Show
+                <select name="take">
+                    @foreach (var size in AuditModel.PageSizes)
+                    {
+                        if (size == Model.Take)
+                        {
+                            <option value="@size" selected>@size</option>
+                        }
+                        else
+                        {
+                            <option value="@size">@size</option>
+                        }
+                    }
+                </select>
+            </label>
+            <button class="btn btn-quiet" type="submit">Apply</button>
+        </div>
+    </form>
+
+    @if (Model.Entries.Count == 0)
+    {
+        <p class="muted">
+            @(Model.LoadedCount == 0
+                ? "No audit events have been recorded in this tenant yet."
+                : "No events match the filter in the rows loaded above.")
+        </p>
+    }
+    else
+    {
+        <div class="table-wrap">
+            <table>
+                <thead>
+                    <tr>
+                        <th>When</th>
+                        <th>Actor</th>
+                        <th>Action</th>
+                        <th>Resource</th>
+                        <th>Detail</th>
+                        <th>Trace</th>
+                    </tr>
+                </thead>
+                <tbody>
+                    @foreach (var entry in Model.Entries)
+                    {
+                        <tr>
+                            <td>@entry.CreatedAt.ToString("u")</td>
+                            <td><code>@entry.ActorId</code></td>
+                            <td><span class="badge">@entry.Action</span></td>
+                            <td>
+                                <code>@entry.ResourceType</code>
+                                @if (!string.IsNullOrWhiteSpace(entry.ResourceId))
+                                {
+                                    <div class="muted">@entry.ResourceId</div>
+                                }
+                            </td>
+                            <td>
+                                @if (string.IsNullOrWhiteSpace(entry.Detail))
+                                {
+                                    <span class="muted">—</span>
+                                }
+                                else
+                                {
+                                    <div class="muted">@entry.Detail</div>
+                                }
+                            </td>
+                            <td>
+                                @if (string.IsNullOrWhiteSpace(entry.CorrelationId))
+                                {
+                                    <span class="muted">—</span>
+                                }
+                                else
+                                {
+                                    <code>@entry.CorrelationId</code>
+                                }
+                            </td>
+                        </tr>
+                    }
+                </tbody>
+            </table>
+        </div>
+    }
+</section>

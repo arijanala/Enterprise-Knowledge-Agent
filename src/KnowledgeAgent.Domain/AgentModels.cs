@@ -102,4 +102,6 @@ public sealed record IncidentTicket(
     string Summary,
     string Status,
     string CreatedBy,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    string? ResolvedBy = null,
+    DateTimeOffset? ResolvedAt = null);

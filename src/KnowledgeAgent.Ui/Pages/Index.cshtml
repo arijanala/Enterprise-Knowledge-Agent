@@ -126,12 +126,47 @@ else
         <div class="section-heading">
             <div>
                 <h2>Recent runs</h2>
-                <p class="muted">@(Model.IsAdministrator ? "Every run in this tenant." : "Your runs in this tenant.")</p>
+                <p class="muted">
+                    @(Model.IsAdministrator ? "Every run in this tenant" : "Your runs in this tenant"),
+                    newest first, up to 20 shown.
+                </p>
             </div>
         </div>
+
+        <form method="get" class="inline-form">
+            <label>
+                Status
+                <select name="status">
+                    <option value="">Any</option>
+                    @foreach (var status in IndexModel.Statuses)
+                    {
+                        if (string.Equals(status, Model.Status, StringComparison.OrdinalIgnoreCase))
+                        {
+                            <option value="@status" selected>@status</option>
+                        }
+                        else
+                        {
+                            <option value="@status">@status</option>
+                        }
+                    }
+                </select>
+            </label>
+            <label>From <input type="date" name="from" value="@Model.From?.ToString("yyyy-MM-dd")" /></label>
+            <label>To <input type="date" name="to" value="@Model.To?.ToString("yyyy-MM-dd")" /></label>
+            <button class="btn btn-quiet btn-small" type="submit">Filter</button>
+            @if (Model.HasFilters)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Index">Clear</a>
+            }
+        </form>
+
         @if (Model.Runs.Count == 0)
         {
-            <p class="muted">No runs yet. Start one above.</p>
+            <p class="muted">
+                @(Model.HasFilters
+                    ? "No runs match these filters. Clear them to see the newest runs."
+                    : "No runs yet. Start one above.")
+            </p>
         }
         else
         {

@@ -98,8 +98,9 @@ public sealed class AgentLeaseHeartbeatTests
             _inner.GetLatestApprovalAsync(runId, ct);
         public Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct) =>
             _inner.GetApprovalAsync(approvalId, tenantId, ct);
-        public Task<IReadOnlyList<AgentRun>> ListRunsAsync(string tenantId, string? createdBy, int take, CancellationToken ct) =>
-            _inner.ListRunsAsync(tenantId, createdBy, take, ct);
+        public Task<IReadOnlyList<AgentRun>> ListRunsAsync(
+            string tenantId, AgentRunQuery query, CancellationToken ct) =>
+            _inner.ListRunsAsync(tenantId, query, ct);
         public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct) =>
             _inner.ListApprovalsAsync(runId, ct);
         public Task<IReadOnlyList<ApprovalRequest>> ListPendingApprovalsAsync(string tenantId, int take, CancellationToken ct) =>

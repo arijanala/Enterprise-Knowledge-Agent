@@ -20,9 +20,41 @@ public sealed record AdminDocumentResponse(
     long SizeBytes,
     DateTimeOffset CreatedAt,
     string? FailureReason,
-    IReadOnlyList<DocumentGrantResponse> Grants);
+    IReadOnlyList<DocumentGrantResponse> Grants,
+    int Attempts,
+    string? ContentHash,
+    DateTimeOffset? UpdatedAt,
+    DateTimeOffset? ProcessingStartedAt);
 
 public sealed record AdminDocumentPageResponse(IReadOnlyList<AdminDocumentResponse> Items, int TotalCount);
+
+/// <summary>A principal a grant in the tenant names, offered for picking a subject to explain.</summary>
+public sealed record PrincipalSummaryResponse(string PrincipalType, string PrincipalId, int GrantCount)
+{
+    public static PrincipalSummaryResponse From(PrincipalSummary principal) => new(
+        principal.PrincipalType.ToString().ToLowerInvariant(), principal.PrincipalId, principal.GrantCount);
+}
+
+public sealed record GrantCheckResponse(
+    string PrincipalType,
+    string PrincipalId,
+    bool AppliesToDocument,
+    bool GrantsRead,
+    bool MatchesPrincipal,
+    bool Counts);
+
+/// <summary>A read decision for a hypothetical reader, with the reasoning behind it.</summary>
+public sealed record AccessCheckResponse(
+    Guid DocumentId,
+    string DocumentName,
+    string DocumentState,
+    bool Retrievable,
+    string Subject,
+    IReadOnlyList<string> Groups,
+    IReadOnlyList<string> Roles,
+    bool Allowed,
+    string Reason,
+    IReadOnlyList<GrantCheckResponse> Grants);
 
 public static class DocumentEndpoints
 {
@@ -75,6 +107,15 @@ public static class DocumentEndpoints
                 return Results.ValidationProblem(new Dictionary<string, string[]> { ["file"] = [ex.Message] });
             }
         }).DisableAntiforgery();
+
+        // One document with its ingestion lifecycle, so a stuck document can be diagnosed without
+        // reading the worker's logs.
+        admin.MapGet("/{id:guid}", async (Guid id, ClaimsPrincipal user, DocumentAdminService documents,
+            CancellationToken ct) =>
+        {
+            var document = await documents.GetAsync(id, RequestScope.Tenant(user), ct);
+            return document is null ? Results.NotFound() : Results.Ok(ToResponse(document));
+        });
 
         admin.MapDelete("/{id:guid}", async (Guid id, ClaimsPrincipal user, DocumentAdminService documents,
             IAuditLog audit, HttpContext http, CancellationToken ct) =>
@@ -139,14 +180,81 @@ public static class DocumentEndpoints
             }
         });
 
+        // Explains why a reader can or cannot retrieve a document. Read-only diagnostics for a
+        // tenant administrator: it evaluates supplied identity claims and never widens access.
+        admin.MapGet("/{id:guid}/access", async (Guid id, string? subject, string? groups, string? roles,
+            ClaimsPrincipal user, DocumentAdminService documents, CancellationToken ct) =>
+        {
+            if (string.IsNullOrWhiteSpace(subject) || subject.Length > 256)
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["subject"] = ["A subject id of 256 characters or fewer is required."]
+                });
+
+            var groupList = Split(groups);
+            var roleList = Split(roles);
+            if (groupList is null || roleList is null)
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["groups"] = ["Send at most 50 groups and roles, each up to 256 characters."]
+                });
+
+            var tenant = RequestScope.Tenant(user);
+            var document = await documents.GetAsync(id, tenant, ct);
+            if (document is null) return Results.NotFound();
+
+            // Administrator bypass is deliberately not applied: the question is what a normal
+            // reader sees, which is what a support conversation is about.
+            var reader = new AccessScope(tenant, new HashSet<string> { subject.Trim() },
+                groupList.ToHashSet(StringComparer.Ordinal), roleList.ToHashSet(StringComparer.Ordinal),
+                IsAdministrator: false);
+            var decision = reader.Explain(document.Document, document.Grants);
+
+            return Results.Ok(new AccessCheckResponse(
+                document.Document.Id, document.Document.Name, document.Document.State.ToString(),
+                document.Document.IsRetrievable, subject.Trim(), groupList, roleList,
+                decision.Allowed, decision.Reason,
+                decision.Grants.Select(check => new GrantCheckResponse(
+                    check.Grant.PrincipalType.ToString().ToLowerInvariant(), check.Grant.PrincipalId,
+                    check.AppliesToDocument, check.GrantsRead, check.MatchesPrincipal, check.Counts)).ToArray()));
+        });
+
+        // Principals named by grants in the tenant, so an administrator can pick a subject instead of
+        // pasting an id from the token. Tenant-scoped and derived from grants, so it never exposes an
+        // identity the corpus does not already mention.
+        app.MapGroup("/api/admin").RequireAuthorization("Administrator")
+            .MapGet("/principals", async (string? q, int? take, ClaimsPrincipal user,
+                DocumentAdminService documents, CancellationToken ct) =>
+            {
+                if (q is { Length: > 128 })
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["q"] = ["A query of 128 characters or fewer is required."]
+                    });
+
+                var principals = await documents.ListPrincipalsAsync(RequestScope.Tenant(user), q, take, ct);
+                return Results.Ok(principals.Select(PrincipalSummaryResponse.From).ToArray());
+            });
+
         return app;
+    }
+
+    /// <summary>Splits a comma-separated principal list, or null when the input is unreasonable.</summary>
+    private static IReadOnlyList<string>? Split(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return [];
+        var items = value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+        if (items.Length > 50 || items.Any(item => item.Length > 256)) return null;
+        return items.Distinct(StringComparer.Ordinal).ToArray();
     }
 
     private static AdminDocumentResponse ToResponse(ManagedDocument managed) => new(
         managed.Document.Id, managed.Document.Name, managed.Document.Department,
         managed.Document.State.ToString(), managed.Document.ContentType, managed.Document.SizeBytes,
         managed.Document.CreatedAt, managed.Document.FailureReason,
-        managed.Grants.Select(ToResponse).ToArray());
+        managed.Grants.Select(ToResponse).ToArray(),
+        managed.Document.Attempts, managed.Document.ContentHash,
+        managed.Document.UpdatedAt, managed.Document.ProcessingStartedAt);
 
     private static DocumentGrantResponse ToResponse(DocumentGrant grant) =>
         new(grant.PrincipalType.ToString().ToLowerInvariant(), grant.PrincipalId);

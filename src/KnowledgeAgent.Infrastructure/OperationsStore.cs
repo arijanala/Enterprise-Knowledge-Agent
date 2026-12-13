@@ -54,17 +54,20 @@ public sealed class PostgresServiceHealthStore(KnowledgeDbContext db) : IService
 
 public sealed class PostgresIncidentTicketStore(KnowledgeDbContext db) : IIncidentTicketStore
 {
-    public async Task<IReadOnlyList<IncidentTicket>> ListOpenAsync(string tenantId, string? service, CancellationToken ct)
+    public async Task<IReadOnlyList<IncidentTicket>> ListAsync(
+        string tenantId, string? service, string? status, int take, CancellationToken ct)
     {
-        var query = db.IncidentTickets.AsNoTracking()
-            .Where(x => x.TenantId == tenantId && x.Status == "open");
+        var query = db.IncidentTickets.AsNoTracking().Where(x => x.TenantId == tenantId);
         if (!string.IsNullOrWhiteSpace(service))
             query = query.Where(x => x.Service == service);
+        if (!string.IsNullOrWhiteSpace(status))
+            query = query.Where(x => x.Status == status);
 
         return await query
             .OrderByDescending(x => x.CreatedAt)
+            .Take(Math.Clamp(take, 1, 200))
             .Select(x => new IncidentTicket(x.Id, x.TenantId, x.Reference, x.Service, x.Severity,
-                x.Summary, x.Status, x.CreatedBy, x.CreatedAt))
+                x.Summary, x.Status, x.CreatedBy, x.CreatedAt, x.ResolvedBy, x.ResolvedAt))
             .ToListAsync(ct);
     }
 
@@ -88,6 +91,25 @@ public sealed class PostgresIncidentTicketStore(KnowledgeDbContext db) : IIncide
         });
         await db.SaveChangesAsync(ct);
         return ticket;
+    }
+
+    public async Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct)
+    {
+        // Conditional update: a ticket another request already resolved no longer matches, so the
+        // second caller learns nothing changed instead of overwriting the closure.
+        var affected = await db.IncidentTickets
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == "open")
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, "resolved")
+                .SetProperty(x => x.ResolvedBy, (string?)resolvedBy)
+                .SetProperty(x => x.ResolvedAt, (DateTimeOffset?)now), ct);
+        if (affected == 0) return null;
+
+        var row = await db.IncidentTickets.AsNoTracking()
+            .SingleAsync(x => x.Id == id && x.TenantId == tenantId, ct);
+        return new IncidentTicket(row.Id, row.TenantId, row.Reference, row.Service, row.Severity,
+            row.Summary, row.Status, row.CreatedBy, row.CreatedAt, row.ResolvedBy, row.ResolvedAt);
     }
 
     private static string Reference(DateTimeOffset now) =>
