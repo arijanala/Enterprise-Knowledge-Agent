@@ -1,0 +1,74 @@
+# Disposable sample workload and least-privilege service account for the optional local
+# Kubernetes demo. Everything lives in the dedicated knowledge-agent-demo namespace.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: knowledge-agent-demo
+  labels:
+    app.kubernetes.io/part-of: knowledge-agent-k8s-demo
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: knowledge-agent-scaler
+  namespace: knowledge-agent-demo
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: knowledge-agent-scaler
+  namespace: knowledge-agent-demo
+rules:
+  # Read deployments in the demo namespace only.
+  - apiGroups: ["apps"]
+    resources: ["deployments"]
+    verbs: ["get", "list"]
+  # Update the scale subresource only; no delete, create or pod access.
+  - apiGroups: ["apps"]
+    resources: ["deployments/scale"]
+    verbs: ["get", "update", "patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: knowledge-agent-scaler
+  namespace: knowledge-agent-demo
+subjects:
+  - kind: ServiceAccount
+    name: knowledge-agent-scaler
+    namespace: knowledge-agent-demo
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: knowledge-agent-scaler
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: payments-api
+  namespace: knowledge-agent-demo
+  labels:
+    app.kubernetes.io/part-of: knowledge-agent-k8s-demo
+    app.kubernetes.io/name: payments-api
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: payments-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: payments-api
+    spec:
+      containers:
+        - name: pause
+          image: registry.k8s.io/pause:3.9
+          imagePullPolicy: IfNotPresent
+          resources:
+            requests:
+              cpu: 5m
+              memory: 8Mi
+            limits:
+              cpu: 50m
+              memory: 32Mi

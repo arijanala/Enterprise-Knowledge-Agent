@@ -3,6 +3,7 @@
 .vs/
 .idea/
 .env
+infrastructure/.env.k8s-demo
 *.user
 *.suo
 data/

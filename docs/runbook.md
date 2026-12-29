@@ -57,6 +57,71 @@ What to watch in the run timeline:
    local tracker). Reject leaves no ticket. A policy change that disables the tool or its rule
    before execution denies the call as `approval_policy_denied` and no ticket is created.
 
+## Optional local Kubernetes demo
+
+This demo is optional. With Kubernetes disabled (the default), the core demo and all tests work
+without `kind`, `kubectl` or a cluster. The optional demo uses the disposable `kind` cluster
+`knowledge-agent-k8s-demo` and the namespace `knowledge-agent-demo` only.
+
+Setup, inspect, verify and cleanup (from the repository root):
+
+```powershell
+./scripts/k8s-demo.ps1 up
+# Start the app with the optional overlay reported by up:
+docker compose --env-file infrastructure/.env.k8s-demo `
+  -f infrastructure/docker-compose.yml `
+  -f infrastructure/docker-compose.k8s-demo.yml `
+  --profile app up -d --build api worker ui
+./scripts/k8s-demo.ps1 status
+./scripts/k8s-demo.ps1 verify
+./scripts/k8s-demo.ps1 stop     # stop only the demo cluster container; data kept
+./scripts/k8s-demo.ps1 down     # delete only the demo cluster and generated credentials
+```
+
+`up` creates the cluster, namespace, least-privilege service account, role, binding and sample
+deployment `payments-api`, then writes `infrastructure/.env.k8s-demo` (gitignored) with an 8-hour
+token and the cluster CA. The overlay enables Kubernetes and a `scale_deployment` rule limited to
+`payments-api` in `knowledge-agent-demo`, with 1 to 4 replicas. Never commit the generated file.
+
+Demo goal (sign in as `alice`, approve as `admin` in another window):
+
+> Check the payments-api deployment with get_recent_deployments. If it has fewer than 3 replicas,
+> use scale_deployment to request 3 replicas for payments-api in the configured namespace, then
+> report what the API accepted.
+
+What to verify in the timeline and approval inbox:
+
+1. `get_recent_deployments` shows the deployment and its desired/ready replica counts from the demo
+   namespace. No other namespace is readable.
+2. `scale_deployment` parks the run in `WaitingForApproval`. The approval card shows the exact
+   stored arguments (`service=payments-api`, `replicas=3`), the impact, the matched policy rule and
+   the deployment observation. Nothing changes in the cluster yet.
+3. Approve as a different administrator. The stored call executes once. The observation says the
+   Kubernetes API accepted the scale request and reports the desired replica count (`3`). It does
+   not claim that 3 replicas are ready: `status` or
+   `kubectl -n knowledge-agent-demo get deployment payments-api` shows ready replicas, which can lag.
+4. A request above 4 replicas or for another deployment is denied by policy before any approval or
+   API call. Reject, expiry, policy change before execution and execute-once behavior are the same
+   as for every other privileged tool.
+
+Stop the app and return to the default offline configuration by recreating `api` and `worker`
+without the overlay (`./run.ps1`). `down` removes only the cluster `knowledge-agent-k8s-demo` and
+the generated credentials file; it does not touch Compose volumes or other clusters.
+
+Common issues:
+
+- `kind` or `kubectl` not found: install both and put them on `PATH`; a `kind` binary in
+  `data/tools/kind.exe` is also found by the helper.
+- Docker engine not running: start Docker Desktop with Linux containers.
+- Port `16443` already in use: stop the conflicting service; the demo cluster binds only loopback
+  port `16443` and never takes Compose ports.
+- Deployment not ready after `up`: first pull of the node image and `pause` image needs internet;
+  check `kubectl -n knowledge-agent-demo get pods`.
+- `verify` reports a certificate or token error: rerun `./scripts/k8s-demo.ps1 up` to refresh the
+  8-hour token and CA data, then recreate `api` and `worker` with the overlay.
+- API container cannot reach the cluster: confirm Docker Desktop resolves `host.docker.internal`
+  and that the overlay file is passed with `--env-file infrastructure/.env.k8s-demo`.
+
 ## Approval inbox (`/Approvals`)
 
 The queue of privileged tool calls waiting for a human. Each card carries:

@@ -85,7 +85,19 @@ by `Integrations:Kubernetes:MaxReplicas`. Its scale message distinguishes a requ
 accepted from a verified desired replica count; the reconciliation response is read with the
 shared byte cap, and an unreadable or oversized response is reported as unverified rather than as
 a failure. It is registered only when the adapter is enabled, and startup validation requires an
-approval rule to cover it in the current environment.
+approval rule to cover it in the current environment. The adapter uses a dedicated HTTP client
+with redirects and cookies disabled. A cluster CA can be pinned with
+`Integrations:Kubernetes:CertificateAuthorityData` (base64 PEM); when set, the API server
+certificate must chain to that CA and the hostname must still match.
+
+The optional local `kind` demo never uses a cluster-admin token. It creates a dedicated service
+account `knowledge-agent-scaler` bound by a namespaced Role that grants only `get/list` on
+deployments and `get/update/patch` on `deployments/scale` in `knowledge-agent-demo`; reads or
+scale calls in another namespace fail with 403 and are reported as a failed tool call. Its bearer
+token is short-lived (8 hours), generated locally into the gitignored `infrastructure/.env.k8s-demo`
+and never committed. The disposable deployment `payments-api` is the only demo target, and the
+demo approval rule limits it to 1–4 replicas. The cluster binds its API only on loopback port
+`16443`; cleanup commands operate only on the named cluster and generated credentials file.
 
 An approval decision is accepted only while its correlated run is still non-terminal (`Running`,
 `WaitingForApproval` or `Queued`); recovery or cancellation that reaches the run first makes the

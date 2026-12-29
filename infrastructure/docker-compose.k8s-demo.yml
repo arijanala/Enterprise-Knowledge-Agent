@@ -1,0 +1,38 @@
+# Optional overlay for the local kind-based Kubernetes demo.
+#
+# Use only with a generated infrastructure/.env.k8s-demo file created by
+#   ./scripts/k8s-demo.ps1 up
+# and only after the demo cluster is running:
+#   docker compose --env-file infrastructure/.env.k8s-demo \
+#     -f infrastructure/docker-compose.yml \
+#     -f infrastructure/docker-compose.k8s-demo.yml \
+#     --profile app up -d --build api worker ui
+#
+# This overlay keeps Kubernetes disabled in the base configuration and enables it only for this
+# demo run. It adds no volumes and does not touch the default stack's resources.
+x-k8s-demo-environment: &k8s-demo-environment
+  Integrations__Kubernetes__Enabled: "true"
+  Integrations__Kubernetes__BaseUrl: "${K8S_DEMO_API_URL:-https://host.docker.internal:16443}/"
+  Integrations__Kubernetes__Namespace: "${K8S_DEMO_NAMESPACE:-knowledge-agent-demo}"
+  Integrations__Kubernetes__Token: "${K8S_DEMO_TOKEN:?Run scripts/k8s-demo.ps1 up to generate the local demo token.}"
+  Integrations__Kubernetes__CertificateAuthorityData: "${K8S_DEMO_CA_DATA:?Run scripts/k8s-demo.ps1 up to generate the local demo CA data.}"
+  Integrations__Kubernetes__TimeoutSeconds: "5"
+  Integrations__Kubernetes__MaxReplicas: "4"
+  Integrations__Kubernetes__MaxDeployments: "20"
+  Agent__ApprovalEnvironment: "development"
+  Agent__ApprovalRules__0__Tool: "scale_deployment"
+  Agent__ApprovalRules__0__Environment: "development"
+  Agent__ApprovalRules__0__Action: "require_approval"
+  Agent__ApprovalRules__0__MaxReplicas: "4"
+  Agent__ApprovalRules__0__AllowedDeployments__0: "payments-api"
+
+services:
+  api:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment: *k8s-demo-environment
+
+  worker:
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    environment: *k8s-demo-environment

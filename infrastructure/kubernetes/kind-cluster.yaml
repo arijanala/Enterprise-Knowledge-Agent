@@ -1,0 +1,19 @@
+# Optional disposable kind cluster for the local Kubernetes demo.
+#
+# The cluster name is passed on the command line by scripts/k8s-demo.ps1
+# (knowledge-agent-k8s-demo). The API server binds to loopback on a dedicated port so it does not
+# take any port used by the default Compose stack. The host.docker.internal SAN lets the Compose
+# API and worker containers verify the API server certificate through the cluster CA.
+kind: Cluster
+apiVersion: kind.x-k8s.io/v1alpha4
+networking:
+  apiServerAddress: "127.0.0.1"
+  apiServerPort: 16443
+nodes:
+  - role: control-plane
+kubeadmConfigPatches:
+  - |
+    kind: ClusterConfiguration
+    apiServer:
+      certSANs:
+        - "host.docker.internal"

@@ -20,6 +20,9 @@ public sealed class KubernetesWorkloadClient(
     TimeProvider clock,
     ILogger<KubernetesWorkloadClient> logger) : IDeploymentReader, IDeploymentScaler
 {
+    /// <summary>Named HTTP client with redirects disabled and optional cluster CA trust.</summary>
+    public const string HttpClientName = "kubernetes";
+
     public bool Enabled => options.Value.Kubernetes.Enabled;
 
     public async Task<IReadOnlyList<DeploymentInfo>?> ListRecentAsync(
@@ -28,7 +31,7 @@ public sealed class KubernetesWorkloadClient(
         var settings = options.Value.Kubernetes;
         if (!Enabled) return null;
 
-        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
+        var client = clients.CreateClient(HttpClientName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
 
@@ -107,7 +110,7 @@ public sealed class KubernetesWorkloadClient(
                 $"Replicas must be between 1 and {settings.MaxReplicas}.");
         }
 
-        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
+        var client = clients.CreateClient(HttpClientName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
 

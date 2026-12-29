@@ -110,8 +110,9 @@ public static class ServiceCollectionExtensions
                             o.Kubernetes.Namespace.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '-') &&
                             o.Kubernetes.TimeoutSeconds is >= 1 and <= 30 &&
                             o.Kubernetes.MaxReplicas is >= 1 and <= 100 &&
-                            o.Kubernetes.MaxDeployments is >= 1 and <= 200),
-                "The Kubernetes integration is enabled without an absolute base URL, a valid namespace, timeout, replica bound or deployment limit.")
+                            o.Kubernetes.MaxDeployments is >= 1 and <= 200 &&
+                            KubernetesCertificateTrust.IsValid(o.Kubernetes.CertificateAuthorityData)),
+                "The Kubernetes integration is enabled without an absolute base URL, a valid namespace, timeout, replica bound, deployment limit or certificate authority.")
             .Validate(o => o.ExternalTools.Select(tool => tool.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() ==
                            o.ExternalTools.Length,
                 "External tool names must be unique.")
@@ -216,6 +217,22 @@ public static class ServiceCollectionExtensions
             {
                 AllowAutoRedirect = false,
                 UseCookies = false
+            });
+        // Kubernetes API calls never follow redirects. A local cluster's self-signed API certificate
+        // can be verified through an explicitly configured cluster CA instead of disabling checks.
+        services.AddHttpClient(KubernetesWorkloadClient.HttpClientName, client =>
+                client.Timeout = TimeSpan.FromSeconds(15))
+            .ConfigurePrimaryHttpMessageHandler(sp =>
+            {
+                var handler = new SocketsHttpHandler
+                {
+                    AllowAutoRedirect = false,
+                    UseCookies = false
+                };
+                var certificateAuthority = sp.GetRequiredService<IOptions<IntegrationOptions>>()
+                    .Value.Kubernetes.CertificateAuthorityData;
+                KubernetesCertificateTrust.Configure(handler, certificateAuthority);
+                return handler;
             });
         services.AddScoped<ITicketPublisher, JiraTicketPublisher>();
         services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();

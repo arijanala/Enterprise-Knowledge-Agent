@@ -560,14 +560,56 @@ and records failed calls; a failed live probe falls back to the service catalog 
   and `Integrations:Kubernetes:MaxReplicas` (10 by default), and the deployment name must be a
   valid Kubernetes name.
 
-Set `BaseUrl`, `Namespace`, optional bearer `Token`, `TimeoutSeconds`, `MaxReplicas` and
-`MaxDeployments`. Startup validation rejects an enabled adapter without an absolute URL, a valid
-namespace, timeout or bounds. When the API is unavailable, the tools return a failed result
-instead of inventing deployment state, and `agent_integration_calls_total{provider="kubernetes"}`
-carries the `list` or `scale` operation, `outcome` and `reason`. `get_recent_deployments` also warns
-when `MaxDeployments` truncates the result; `scale_deployment` warns when `MaxReplicas` rejects a
+Set `BaseUrl`, `Namespace`, optional bearer `Token`, optional `CertificateAuthorityData`,
+`TimeoutSeconds`, `MaxReplicas` and `MaxDeployments`. `CertificateAuthorityData` is base64 PEM
+(for example the cluster CA from kubeconfig): when set, the API server certificate must chain to
+that CA and the hostname must still match; when empty, the system trust store is used. Startup
+validation rejects an enabled adapter without an absolute URL, a valid namespace, timeout, bounds
+or valid certificate authority. The adapter uses its own named HTTP client with automatic
+redirects and cookies disabled. When the API is unavailable or returns an error status (for
+example 403 from a namespace-scoped service account), the tools return a failed result instead of
+inventing deployment state, and `agent_integration_calls_total{provider="kubernetes"}` carries the
+`list` or `scale` operation, `outcome` and `reason`. `get_recent_deployments` also warns when
+`MaxDeployments` truncates the result; `scale_deployment` warns when `MaxReplicas` rejects a
 request before a call. An accepted scale response whose replica count cannot be read is warned as
 `could not be verified` while the call remains successful.
+
+#### Optional local Kubernetes demo (kind)
+
+Kubernetes stays disabled in the base configuration (`Integrations:Kubernetes:Enabled=false`).
+The optional demo uses `infrastructure/kubernetes/kind-cluster.yaml` (cluster
+`knowledge-agent-k8s-demo`, loopback API port `16443`), `infrastructure/kubernetes/demo-workload.yaml`
+(namespace `knowledge-agent-demo`, deployment `payments-api`, service account
+`knowledge-agent-scaler` with a Role granting only `get/list` on deployments and
+`get/update/patch` on `deployments/scale` in that namespace) and
+`infrastructure/docker-compose.k8s-demo.yml`.
+
+```powershell
+./scripts/k8s-demo.ps1 up       # create/reuse only the demo cluster, apply the manifest, write infrastructure/.env.k8s-demo
+./scripts/k8s-demo.ps1 status   # desired/ready replicas and pods in the demo namespace
+./scripts/k8s-demo.ps1 verify   # kubectl auth can-i checks plus the opt-in live Kubernetes tests
+./scripts/k8s-demo.ps1 stop     # stop only the demo control-plane container; data kept
+./scripts/k8s-demo.ps1 down     # delete only the knowledge-agent-k8s-demo cluster and generated credentials
+```
+
+Start the app overlay with:
+
+```powershell
+docker compose --env-file infrastructure/.env.k8s-demo `
+  -f infrastructure/docker-compose.yml `
+  -f infrastructure/docker-compose.k8s-demo.yml `
+  --profile app up -d --build api worker ui
+```
+
+The overlay sets `Integrations__Kubernetes__*` on `api` and `worker`, pins the namespace, enables
+the cluster CA and token from the generated file, and adds a `scale_deployment` rule for
+`development` limited to `payments-api` and 1–4 replicas. The generated file is gitignored and
+never checked in; the token is short-lived (8 hours). With the overlay, startup logs show
+`Kubernetes=True` and `agent_integration_enabled{provider="kubernetes"}` is `1` on API and worker.
+Without the overlay the provider stays disabled and no Kubernetes tool is registered. The demo
+scales only the disposable `payments-api` deployment; cleanup is limited to the named cluster and
+namespace resources, and never touches Compose volumes. Resource requirements, the demo goal and
+common startup/connectivity issues are listed in [docs/runbook.md](runbook.md).
 
 ### Log reader and incident context
 

@@ -250,6 +250,12 @@ public sealed class KubernetesOptions
     public string Namespace { get; set; } = "default";
     /// <summary>Optional bearer token for the Kubernetes API.</summary>
     public string? Token { get; set; }
+    /// <summary>
+    /// Optional base64-encoded PEM certificate authority for the Kubernetes API, for example the
+    /// cluster CA from kubeconfig. When set, the API server certificate is trusted only through this
+    /// CA and the hostname must still match; when empty, the system trust store is used.
+    /// </summary>
+    public string? CertificateAuthorityData { get; set; }
     public int TimeoutSeconds { get; set; } = 5;
     /// <summary>Upper bound the approved scale action may request.</summary>
     public int MaxReplicas { get; set; } = 10;

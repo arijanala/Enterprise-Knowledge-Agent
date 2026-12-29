@@ -206,6 +206,66 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task KubernetesUnavailableClusterAndForbiddenNamespaceFailClosed()
+    {
+        var unavailable = new RecordingHandler(_ => throw new HttpRequestException("connection refused"));
+        var unavailableClient = new KubernetesWorkloadClient(new StubFactory(unavailable),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        Assert.Null(await unavailableClient.ListRecentAsync("tenant-a", "payments-api", default));
+        var unavailableScale = await unavailableClient.ScaleAsync("tenant-a", "payments-api", 2, default);
+        Assert.False(unavailableScale.Succeeded);
+        Assert.Contains("unavailable", unavailableScale.Message, StringComparison.OrdinalIgnoreCase);
+        var unavailableTool = await new GetRecentDeploymentsTool(unavailableClient).InvokeAsync(
+            new Dictionary<string, string>(), Context, default);
+        Assert.False(unavailableTool.Succeeded);
+        Assert.Contains("unavailable", unavailableTool.Observation, StringComparison.OrdinalIgnoreCase);
+        Assert.DoesNotContain("ready", unavailableTool.Observation, StringComparison.OrdinalIgnoreCase);
+
+        var forbidden = new RecordingHandler(_ => Json(HttpStatusCode.Forbidden, "{}"));
+        var forbiddenClient = new KubernetesWorkloadClient(new StubFactory(forbidden),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        Assert.Null(await forbiddenClient.ListRecentAsync("tenant-a", "payments-api", default));
+        var forbiddenScale = await forbiddenClient.ScaleAsync("tenant-a", "payments-api", 2, default);
+        Assert.False(forbiddenScale.Succeeded);
+        Assert.Contains("403", forbiddenScale.Message);
+        Assert.Equal(2, forbidden.Requests.Count);
+    }
+
+    [Fact]
+    public void KubernetesCertificateAuthorityConfigurationIsValidated()
+    {
+        var configuration = new ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Integrations:Kubernetes:Enabled"] = "true",
+                ["Integrations:Kubernetes:BaseUrl"] = "https://127.0.0.1:16443",
+                ["Integrations:Kubernetes:Namespace"] = "knowledge-agent-demo",
+                ["Integrations:Kubernetes:CertificateAuthorityData"] = "not-base64",
+                ["Agent:ApprovalEnvironment"] = "development",
+                ["Agent:ApprovalRules:0:Tool"] = "scale_deployment",
+                ["Agent:ApprovalRules:0:Environment"] = "development",
+                ["Agent:ApprovalRules:0:Action"] = "require_approval",
+                ["Agent:ApprovalRules:0:MaxReplicas"] = "4"
+            })
+            .Build();
+        var services = new ServiceCollection();
+        services.AddLogging();
+        services.AddKnowledgeInfrastructure(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        var error = Assert.Throws<OptionsValidationException>(() =>
+            provider.GetRequiredService<IOptions<IntegrationOptions>>().Value);
+        Assert.Contains("certificate authority", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.True(KubernetesCertificateTrust.IsValid(null));
+        Assert.True(KubernetesCertificateTrust.IsValid(""));
+        Assert.False(KubernetesCertificateTrust.IsValid("not-base64"));
+    }
+
+    [Fact]
     public async Task KubernetesSetsAuthorizationOnEachRequestInsteadOfSharedDefaultHeaders()
     {
         var handler = new RecordingHandler(request => request.Method == HttpMethod.Get

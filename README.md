@@ -79,6 +79,78 @@ Optional integrations (Jira, webhooks, Kubernetes, ticketing, telemetry, logs an
 probes) stay disabled by default, so this flow uses only the local services and the local ticket
 store.
 
+## Optional local Kubernetes demo
+
+The default demo never needs Kubernetes. `Integrations:Kubernetes:Enabled` is `false`, so the
+`get_recent_deployments` and `scale_deployment` tools are not registered and the core flow above
+works unchanged. The optional demo uses a disposable `kind` cluster on Docker, enabled only when
+you start the app with the demo overlay. No cloud cluster, paid account or external service is
+required.
+
+Requirements: Docker Desktop with Linux containers, `kind` and `kubectl` on `PATH`, about 2 GB of
+free memory/disk for the cluster node image, and internet access for the first image pull. The
+cluster is named `knowledge-agent-k8s-demo` and binds its API server on loopback port `16443`, so it
+does not take any port used by the Compose stack.
+
+```powershell
+# 1. Create the demo cluster, namespace knowledge-agent-demo, service account, role and
+#    disposable deployment payments-api (2 replicas), and write local credentials.
+./scripts/k8s-demo.ps1 up
+
+# 2. Start the app with the optional Kubernetes overlay.
+docker compose --env-file infrastructure/.env.k8s-demo `
+  -f infrastructure/docker-compose.yml `
+  -f infrastructure/docker-compose.k8s-demo.yml `
+  --profile app up -d --build api worker ui
+
+# 3. Check the service account permissions and run the live cluster checks.
+./scripts/k8s-demo.ps1 verify
+```
+
+`up` generates the gitignored `infrastructure/.env.k8s-demo` with an 8-hour service account token
+and the cluster CA. Never commit that file. The overlay enables Kubernetes and a
+`scale_deployment` approval rule only for this demo run: deployment must be `payments-api` in
+`knowledge-agent-demo` and replicas must be between 1 and 4. The dedicated service account
+`knowledge-agent-scaler` can only get/list deployments and get/update/patch the scale subresource
+in that namespace; it is not cluster-admin.
+
+Demo goal (sign in as `alice` / `alice` in the UI, then approve as `admin` / `admin` in another
+window):
+
+> Check the payments-api deployment with get_recent_deployments. If it has fewer than 3 replicas,
+> use scale_deployment to request 3 replicas for payments-api in the configured namespace, then
+> report what the API accepted.
+
+What you should see:
+
+1. `get_recent_deployments` reads `payments-api` from the demo namespace.
+2. `scale_deployment` pauses in `WaitingForApproval`. The approval card shows the exact stored
+   arguments (`service=payments-api`, `replicas=3`), the impact, the matched policy rule and the
+   deployment observation.
+3. A different administrator approves it. The run resumes and executes the call once. The
+   observation says the Kubernetes API accepted the scale request and reports the desired replica
+   count (`3`). This is a scale request accepted, not a claim that 3 ready replicas exist yet:
+   readiness can lag behind desired replicas, and the observation separates the two. Check
+   recovery with `./scripts/k8s-demo.ps1 status` or
+   `kubectl -n knowledge-agent-demo get deployment payments-api`.
+4. A request for more than 4 replicas, or for another deployment, is denied by the approval policy
+   before an approval request or cluster call exists. The disposable deployment is the only target.
+
+Inspect, stop and remove only the optional cluster:
+
+```powershell
+./scripts/k8s-demo.ps1 status   # deployment desired/ready replicas and pods in the demo namespace
+./scripts/k8s-demo.ps1 stop     # stops only the demo cluster container; its data is kept
+docker start knowledge-agent-k8s-demo-control-plane   # resume a stopped demo cluster
+./scripts/k8s-demo.ps1 down     # deletes only the knowledge-agent-k8s-demo cluster and generated credentials
+```
+
+`down` never removes the Compose stack, its volumes or other clusters. To return the app to the
+default offline configuration, recreate it without the overlay (for example `./run.ps1` after
+down). The token expires after 8 hours; rerun `./scripts/k8s-demo.ps1 up` and recreate `api` and
+`worker` with the overlay to refresh it. Troubleshooting and exact checks are in
+[docs/runbook.md](docs/runbook.md) and [docs/operations.md](docs/operations.md).
+
 ## Incident workflow demo
 
 Try a goal such as:
@@ -365,7 +437,8 @@ fixture (`tests/Shared/LocalOidcServer.cs`). See [docs/operations.md](docs/opera
 - Runbooks are embedded resources seeded through the real ingestion path into PostgreSQL and Qdrant.
 - The Kubernetes adapter reads a real Kubernetes API and runs the approved `scale_deployment` call
   only when `Integrations:Kubernetes:Enabled` is true. Disabled is the default, so the offline demo
-  registers neither Kubernetes tool.
+  registers neither Kubernetes tool. The optional local `kind` demo above enables it against the
+  disposable `knowledge-agent-demo` namespace only.
 - The log reader and live dependency status come from real HTTP endpoints only when
   `Integrations:Logs` or `Integrations:Health` is enabled. Disabled is the default, and
   `get_incident_context` reports those sections as not enabled.
