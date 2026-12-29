@@ -36,6 +36,11 @@ public sealed class GetServiceHealthTool(IServiceHealthStore services, IServiceH
         return ToolResult.Ok(builder.ToString().Trim());
     }
 
-    private static string Format(Domain.ServiceHealth health, string source) =>
-        $"{health.Name}: {health.Status} — {health.Summary} (updated {health.UpdatedAt:u}, {source})";
+    private static string Format(Domain.ServiceHealth health, string source)
+    {
+        var text = $"{health.Name}: {health.Status} — {health.Summary} (updated {health.UpdatedAt:u}, {source})";
+        if (health.Dependencies is { Count: > 0 })
+            text += $"; dependencies: {string.Join(", ", health.Dependencies.Select(d => $"{d.Name} {d.Status}"))}";
+        return text;
+    }
 }

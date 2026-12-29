@@ -56,6 +56,10 @@ The optional Kubernetes adapter is read-only for `get_recent_deployments`. Its o
 `scale_deployment`, requires approval, validates the deployment name, and bounds the replica count
 by `Integrations:Kubernetes:MaxReplicas`. It is registered only when the adapter is enabled.
 
+The optional log reader is read-only and feeds only `get_incident_context`, which never changes a
+system. The response is bounded by `Integrations:Logs:MaxLines`, each line is truncated before it
+reaches the model, and a failure reports logs as unavailable instead of inventing lines.
+
 ## Approval semantics
 
 A privileged call is bound to `(run_id, tool_name, SHA-256 of canonical arguments)`. That binding is
@@ -140,7 +144,7 @@ development.
 
 - Privileged actions are simulated by default; the approval gate protects a stub, not real
   infrastructure. The Kubernetes scale action is real only when the Kubernetes adapter is enabled.
-  Ticket, health and HTTP integrations are real calls only when configured.
+  Ticket, health, log and HTTP integrations are real calls only when configured.
 - Queued runs execute on a background worker. A crash is detected by the lease-based sweep, but the
   run fails as `run_interrupted` rather than resuming mid-plan; an approved call is never executed
   twice.

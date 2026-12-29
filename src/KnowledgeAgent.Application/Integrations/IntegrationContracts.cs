@@ -29,6 +29,16 @@ public interface IServiceHealthProbe
     Task<ServiceHealth?> ProbeAsync(string tenantId, string service, CancellationToken ct);
 }
 
+/// <summary>
+/// Read-only recent log lines for one service. Returns null when the integration is disabled or
+/// unavailable, so callers can report that logs were not read instead of inventing them.
+/// </summary>
+public interface ILogReader
+{
+    bool Enabled { get; }
+    Task<IReadOnlyList<string>?> ReadRecentAsync(string tenantId, string service, CancellationToken ct);
+}
+
 /// <summary>Read-only summary of one Kubernetes deployment, used as operational context.</summary>
 public sealed record DeploymentInfo(
     string Name,

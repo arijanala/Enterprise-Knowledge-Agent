@@ -199,6 +199,124 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task LogReaderReadsBoundedLinesAndFailsClosed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, """{"lines":["a","b","c","d"]}"""));
+        var reader = new HttpLogReader(new StubFactory(handler),
+            Options.Create(Settings(logs: new LogsOptions
+            {
+                Enabled = true,
+                BaseUrl = "https://logs.example.com/",
+                TimeoutSeconds = 5,
+                MaxLines = 3
+            })), NullLogger<HttpLogReader>.Instance);
+
+        var lines = await reader.ReadRecentAsync("tenant-a", "payments-api", default);
+
+        Assert.NotNull(lines);
+        Assert.Equal(["a", "b", "c"], lines);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal("https://logs.example.com/payments-api", request.Uri.ToString());
+        Assert.Null(request.Authorization);
+
+        var disabled = new HttpLogReader(new StubFactory(handler),
+            Options.Create(Settings()), NullLogger<HttpLogReader>.Instance);
+        Assert.False(disabled.Enabled);
+        Assert.Null(await disabled.ReadRecentAsync("tenant-a", "payments-api", default));
+        Assert.Single(handler.Requests);
+
+        var failing = new HttpLogReader(
+            new StubFactory(new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))),
+            Options.Create(Settings(logs: new LogsOptions { Enabled = true, BaseUrl = "https://logs.example.com/" })),
+            NullLogger<HttpLogReader>.Instance);
+        Assert.Null(await failing.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var malformed = new HttpLogReader(
+            new StubFactory(new RecordingHandler(_ => Json(HttpStatusCode.OK, """{"other":[]}"""))),
+            Options.Create(Settings(logs: new LogsOptions { Enabled = true, BaseUrl = "https://logs.example.com/" })),
+            NullLogger<HttpLogReader>.Instance);
+        Assert.Null(await malformed.ReadRecentAsync("tenant-a", "payments-api", default));
+    }
+
+    [Fact]
+    public async Task HealthProbeReadsOptionalDependenciesIntoServiceHealth()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            """{"status":"degraded","summary":"503 rate elevated","dependencies":[{"name":"db","status":"healthy"},{"name":"cache","status":"degraded","summary":"high miss rate"}]}"""));
+        var probe = new HttpServiceHealthProbe(new StubFactory(handler),
+            Options.Create(Settings(health: new HealthProbeOptions
+            {
+                Enabled = true,
+                BaseUrl = "https://health.example.com/",
+                TimeoutSeconds = 5
+            })),
+            TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
+
+        var health = await probe.ProbeAsync("tenant-a", "payments-api", default);
+
+        Assert.NotNull(health);
+        Assert.NotNull(health!.Dependencies);
+        Assert.Equal(2, health.Dependencies!.Count);
+        Assert.Equal(new ServiceDependency("db", "healthy"), health.Dependencies[0]);
+        Assert.Equal("high miss rate", health.Dependencies[1].Summary);
+
+        var tool = new GetServiceHealthTool(new StubServiceStore(null), probe);
+        var result = await tool.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.True(result.Succeeded);
+        Assert.Contains("dependencies: db healthy, cache degraded", result.Observation);
+    }
+
+    [Fact]
+    public async Task IncidentContextToolCombinesHealthTicketsDeploymentsAndLogs()
+    {
+        var now = DateTimeOffset.Parse("2026-12-28T09:30:00Z");
+        var health = new ServiceHealth("tenant-a", "payments-api", "degraded", "Elevated 503 rate.",
+            now, now.AddMinutes(-5),
+            [new ServiceDependency("db", "healthy"), new ServiceDependency("cache", "degraded", "high miss rate")]);
+        var ticket = new IncidentTicket(Guid.NewGuid(), "tenant-a", "INC-0001", "payments-api", "SEV-2",
+            "503s on checkout", "open", "alice", now);
+        var tool = new GetIncidentContextTool(
+            new StubServiceStore(health),
+            new StubProbe(enabled: false),
+            new StubTicketStore([ticket]),
+            new StubDeployments(true, [new DeploymentInfo("payments-api", "payments:1.4.2", 3, 2, "Progressing", now)]),
+            new StubLogs(true, ["2026-12-28T09:20:00Z ERROR 503 checkout", "2026-12-28T09:19:00Z WARN retry"]));
+
+        var result = await tool.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+
+        Assert.True(result.Succeeded);
+        Assert.False(tool.Descriptor.RequiresApproval);
+        Assert.Contains("Health: payments-api: degraded", result.Observation);
+        Assert.Contains("Dependencies: db healthy, cache degraded (high miss rate)", result.Observation);
+        Assert.Contains("INC-0001 [SEV-2] open: 503s on checkout", result.Observation);
+        Assert.Contains("payments-api: Progressing (2/3 ready), image payments:1.4.2", result.Observation);
+        Assert.Contains("ERROR 503 checkout", result.Observation);
+
+        var offline = new GetIncidentContextTool(
+            new StubServiceStore(health), new StubProbe(false), new StubTicketStore(),
+            new StubDeployments(false), new StubLogs(false));
+        var offlineResult = await offline.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.True(offlineResult.Succeeded);
+        Assert.Contains("Kubernetes lookup is not enabled", offlineResult.Observation);
+        Assert.Contains("log collection is not enabled", offlineResult.Observation);
+
+        var unavailable = new GetIncidentContextTool(
+            new StubServiceStore(health), new StubProbe(false), new StubTicketStore(),
+            new StubDeployments(true), new StubLogs(true));
+        var unavailableResult = await unavailable.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.Contains("Recent deployments: unavailable.", unavailableResult.Observation);
+        Assert.Contains("Recent logs: unavailable.", unavailableResult.Observation);
+
+        var missing = await tool.InvokeAsync(new Dictionary<string, string>(), Context, default);
+        Assert.False(missing.Succeeded);
+    }
+
+    [Fact]
     public async Task TicketToolMirrorsTheLocalTicketIntoTheTracker()
     {
         var published = new RecordingPublisher();
@@ -231,10 +349,13 @@ public sealed class IntegrationTests
         "503s for a subset of merchants", "Open", "alice", DateTimeOffset.UtcNow);
 
     private static IntegrationOptions Settings(
-        JiraOptions? jira = null, TicketWebhookOptions? webhook = null, KubernetesOptions? kubernetes = null) => new()
+        JiraOptions? jira = null, TicketWebhookOptions? webhook = null, KubernetesOptions? kubernetes = null,
+        LogsOptions? logs = null, HealthProbeOptions? health = null) => new()
     {
         Jira = jira ?? new JiraOptions(),
         TicketWebhook = webhook ?? new TicketWebhookOptions(),
+        Health = health ?? new HealthProbeOptions(),
+        Logs = logs ?? new LogsOptions(),
         Kubernetes = kubernetes ?? new KubernetesOptions()
     };
 
@@ -315,11 +436,11 @@ public sealed class IntegrationTests
         }
     }
 
-    private sealed class StubTicketStore : IIncidentTicketStore
+    private sealed class StubTicketStore(IReadOnlyList<IncidentTicket>? tickets = null) : IIncidentTicketStore
     {
         public Task<IReadOnlyList<IncidentTicket>> ListAsync(
             string tenantId, string? service, string? status, int take, CancellationToken ct) =>
-            Task.FromResult<IReadOnlyList<IncidentTicket>>([]);
+            Task.FromResult<IReadOnlyList<IncidentTicket>>(tickets ?? []);
 
         public Task<IncidentTicket> CreateAsync(
             string tenantId, string service, string severity, string summary, string createdBy,
@@ -330,5 +451,45 @@ public sealed class IntegrationTests
         public Task<IncidentTicket?> ResolveAsync(
             Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct) =>
             Task.FromResult<IncidentTicket?>(null);
+    }
+
+    private sealed class StubServiceStore(ServiceHealth? health) : IServiceHealthStore
+    {
+        public Task<IReadOnlyList<ServiceHealth>> ListAsync(string tenantId, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<ServiceHealth>>(health is null ? [] : [health]);
+
+        public Task<ServiceHealth?> GetAsync(string tenantId, string name, CancellationToken ct) =>
+            Task.FromResult(health is not null &&
+                            string.Equals(health.Name, name, StringComparison.OrdinalIgnoreCase)
+                ? health
+                : null);
+
+        public Task UpsertAsync(ServiceHealth health, CancellationToken ct) => Task.CompletedTask;
+
+        public Task RecordRestartAsync(string tenantId, string name, DateTimeOffset at, CancellationToken ct) =>
+            Task.CompletedTask;
+    }
+
+    private sealed class StubProbe(bool enabled, ServiceHealth? live = null) : IServiceHealthProbe
+    {
+        public bool Enabled => enabled;
+        public Task<ServiceHealth?> ProbeAsync(string tenantId, string service, CancellationToken ct) =>
+            Task.FromResult(live);
+    }
+
+    private sealed class StubDeployments(bool enabled, IReadOnlyList<DeploymentInfo>? items = null) : IDeploymentReader
+    {
+        public bool Enabled => enabled;
+        public Task<IReadOnlyList<DeploymentInfo>?> ListRecentAsync(
+            string tenantId, string? service, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<DeploymentInfo>?>(enabled ? items : null);
+    }
+
+    private sealed class StubLogs(bool enabled, IReadOnlyList<string>? lines = null) : ILogReader
+    {
+        public bool Enabled => enabled;
+        public Task<IReadOnlyList<string>?> ReadRecentAsync(
+            string tenantId, string service, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<string>?>(enabled ? lines : null);
     }
 }

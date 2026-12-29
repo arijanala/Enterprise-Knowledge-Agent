@@ -91,7 +91,11 @@ public sealed record ServiceHealth(
     string Status,
     string Summary,
     DateTimeOffset UpdatedAt,
-    DateTimeOffset? LastRestartAt = null);
+    DateTimeOffset? LastRestartAt = null,
+    /// <summary>Optional dependency status reported by a live health source; never stored.</summary>
+    IReadOnlyList<ServiceDependency>? Dependencies = null);
+
+public sealed record ServiceDependency(string Name, string Status, string? Summary = null);
 
 public sealed record IncidentTicket(
     Guid Id,

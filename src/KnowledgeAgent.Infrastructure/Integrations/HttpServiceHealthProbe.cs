@@ -9,8 +9,9 @@ namespace KnowledgeAgent.Infrastructure.Integrations;
 
 /// <summary>
 /// Reads live status from an external health endpoint: <c>{BaseUrl}/{service}</c> returning
-/// <c>{"status":"...","summary":"..."}</c>. Any failure returns null so the caller can fall back to
-/// the catalog instead of reporting an invented status.
+/// <c>{"status":"...","summary":"...","dependencies":[{"name":"db","status":"healthy"}]}</c>.
+/// Dependencies are optional. Any failure returns null so the caller can fall back to the catalog
+/// instead of reporting an invented status.
 /// </summary>
 public sealed class HttpServiceHealthProbe(
     IHttpClientFactory clients,
@@ -44,7 +45,7 @@ public sealed class HttpServiceHealthProbe(
                 ? value.GetString() ?? ""
                 : "";
             return new ServiceHealth(tenantId, service, status.GetString() ?? "unknown",
-                summary, clock.GetUtcNow());
+                summary, clock.GetUtcNow(), Dependencies: ReadDependencies(root));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
         {
@@ -52,4 +53,33 @@ public sealed class HttpServiceHealthProbe(
             return null;
         }
     }
+
+    private static IReadOnlyList<ServiceDependency>? ReadDependencies(JsonElement root)
+    {
+        if (!root.TryGetProperty("dependencies", out var dependencies) ||
+            dependencies.ValueKind != JsonValueKind.Array)
+            return null;
+
+        var list = new List<ServiceDependency>();
+        foreach (var item in dependencies.EnumerateArray())
+        {
+            if (list.Count >= 10) break;
+            if (item.ValueKind != JsonValueKind.Object ||
+                !item.TryGetProperty("name", out var name) || name.ValueKind != JsonValueKind.String ||
+                !item.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
+                continue;
+            var summary = item.TryGetProperty("summary", out var summaryElement) &&
+                          summaryElement.ValueKind == JsonValueKind.String
+                ? summaryElement.GetString()
+                : null;
+            list.Add(new ServiceDependency(
+                Truncate(name.GetString() ?? "unknown", 80),
+                Truncate(status.GetString() ?? "unknown", 40),
+                string.IsNullOrWhiteSpace(summary) ? null : Truncate(summary, 160)));
+        }
+        return list.Count == 0 ? null : list;
+    }
+
+    private static string Truncate(string value, int max) =>
+        value.Length <= max ? value : value[..max] + "…";
 }

@@ -129,6 +129,8 @@ public sealed class IntegrationOptions
     public JiraOptions Jira { get; set; } = new();
     public TicketWebhookOptions TicketWebhook { get; set; } = new();
     public HealthProbeOptions Health { get; set; } = new();
+    /// <summary>Read-only recent log lines used to enrich incident context.</summary>
+    public LogsOptions Logs { get; set; } = new();
     /// <summary>Read-only Kubernetes deployment lookup plus one approved scale action.</summary>
     public KubernetesOptions Kubernetes { get; set; } = new();
     /// <summary>Generic read-only HTTP tools registered from configuration.</summary>
@@ -158,6 +160,16 @@ public sealed class HealthProbeOptions
     /// <summary>Base URL; the service name is appended as one escaped path segment.</summary>
     public string BaseUrl { get; set; } = "";
     public int TimeoutSeconds { get; set; } = 5;
+}
+
+public sealed class LogsOptions
+{
+    public bool Enabled { get; set; }
+    /// <summary>Base URL; the service name is appended as one escaped path segment.</summary>
+    public string BaseUrl { get; set; } = "";
+    public int TimeoutSeconds { get; set; } = 5;
+    /// <summary>Most recent log lines read for one service.</summary>
+    public int MaxLines { get; set; } = 30;
 }
 
 public sealed class KubernetesOptions

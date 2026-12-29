@@ -19,8 +19,8 @@ public static class SubAgentCatalog
             "Searches the runbook corpus and reports the passages that answer the question, with document names.",
             ["search_runbooks"]),
         new(OperationsAnalyst,
-            "Checks service health, recent deployments and open incidents, then summarises the operational state.",
-            ["get_service_health", "get_recent_deployments", "get_open_incidents"])
+            "Gathers incident context: health, dependencies, open incidents, recent deployments and logs.",
+            ["get_incident_context", "get_service_health", "get_recent_deployments", "get_open_incidents"])
     ];
 
     public static SubAgentDescriptor? Find(string? name) =>

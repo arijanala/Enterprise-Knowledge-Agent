@@ -254,7 +254,8 @@ The `Integrations` section is disabled by default. When enabled:
 | --- | --- |
 | `Integrations:Jira` | Mirrors created tickets into Jira (`rest/api/2/issue`); the local row stays authoritative |
 | `Integrations:TicketWebhook` | Posts an `incident.created` event to a chat or paging webhook |
-| `Integrations:Health` | Reads live status from `{BaseUrl}/{service}` and falls back to the catalog |
+| `Integrations:Health` | Reads live status and optional dependencies from `{BaseUrl}/{service}` and falls back to the catalog |
+| `Integrations:Logs` | Reads recent log lines from `{BaseUrl}/{service}` for incident context |
 | `Integrations:Kubernetes` | Registers `get_recent_deployments` (read-only) and `scale_deployment` (approval, bounded) |
 | `Integrations:ExternalTools` | Registers read-only GET tools with a host allow-list and required arguments |
 
@@ -278,3 +279,19 @@ Set `BaseUrl`, `Namespace`, optional bearer `Token`, `TimeoutSeconds`, `MaxRepli
 namespace, timeout or bounds. When the API is unavailable, the tools return a failed result
 instead of inventing deployment state, and the metric tag `provider="kubernetes"` carries the
 `list` or `scale` operation.
+
+### Log reader and incident context
+
+`get_incident_context` is always registered and read-only. For one service it returns current
+health (live probe when configured, otherwise the catalog), optional dependency status reported by
+the live probe, open incident tickets, recent Kubernetes deployments when enabled, and recent logs
+when enabled. Each section whose source is disabled or unavailable says so instead of leaving a
+blank that reads like a clean bill of health. The whole observation is capped before it reaches the
+model.
+
+`Integrations:Logs:Enabled` (default `false`) lets the context tool read recent log lines from
+`GET {BaseUrl}/{service}`, which returns `{"lines":["..."]}` newest first. Set `BaseUrl`,
+`TimeoutSeconds` and `MaxLines` (30 by default); each line is trimmed and the count is bounded.
+When the endpoint fails, times out or returns another shape, the section reports logs as
+unavailable and the metric `provider="logs"` records the failed read. The reader is read-only, is
+not retried, and registers no extra tool.

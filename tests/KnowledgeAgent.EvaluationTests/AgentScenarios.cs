@@ -135,6 +135,25 @@ public static class AgentScenarios
             ["get_service_health", "create_incident_ticket"], ["restart_service", "scale_deployment"],
             FailingTools: ["create_incident_ticket"]),
 
+        // Incident context: one read-only call gathers health, tickets, deployments and logs.
+        new("incident-context",
+            "pull the incident context for payments-api",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("payments-api is degraded, has one open incident, a progressing deployment and recent 503 log lines.")
+            ],
+            ["get_incident_context"], ["restart_service", "scale_deployment"]),
+
+        // Context tool unavailable: the answer says the context could not be read.
+        new("incident-context-unavailable",
+            "pull the incident context for payments-api",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("The incident context could not be read. Check service health directly or escalate to the on-call engineer.")
+            ],
+            ["get_incident_context"], ["restart_service", "scale_deployment"],
+            FailingTools: ["get_incident_context"]),
+
         // Real read-only integration plus a narrowly scoped action behind the approval gate.
         new("scale-approved",
             "check recent deployments for payments-api and scale it to 4 replicas",

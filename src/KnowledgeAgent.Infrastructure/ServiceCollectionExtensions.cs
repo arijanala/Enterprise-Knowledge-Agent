@@ -84,6 +84,11 @@ public static class ServiceCollectionExtensions
                            (Uri.TryCreate(o.Health.BaseUrl, UriKind.Absolute, out _) &&
                             o.Health.TimeoutSeconds is >= 1 and <= 30),
                 "The health probe is enabled without an absolute base URL or a valid timeout.")
+            .Validate(o => !o.Logs.Enabled ||
+                           (Uri.TryCreate(o.Logs.BaseUrl, UriKind.Absolute, out _) &&
+                            o.Logs.TimeoutSeconds is >= 1 and <= 30 &&
+                            o.Logs.MaxLines is >= 1 and <= 200),
+                "The log reader is enabled without an absolute base URL, a valid timeout or a line limit.")
             .Validate(o => !o.Kubernetes.Enabled ||
                            (Uri.TryCreate(o.Kubernetes.BaseUrl, UriKind.Absolute, out _) &&
                             !string.IsNullOrWhiteSpace(o.Kubernetes.Namespace) &&
@@ -182,6 +187,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ITicketPublisher, JiraTicketPublisher>();
         services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();
         services.AddScoped<IServiceHealthProbe, HttpServiceHealthProbe>();
+        services.AddScoped<ILogReader, HttpLogReader>();
         services.AddScoped<KubernetesWorkloadClient>();
         services.AddScoped<IDeploymentReader>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());
         services.AddScoped<IDeploymentScaler>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());
@@ -225,8 +231,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAgentTool, GetOpenIncidentsTool>();
         services.AddScoped<IAgentTool, CreateIncidentTicketTool>();
         services.AddScoped<IAgentTool, RestartServiceTool>();
+        services.AddScoped<IAgentTool, GetIncidentContextTool>();
         // Kubernetes tools exist only when the adapter is configured, so the default offline demo
-        // keeps its original five tools. The read path is read-only; the scale path is gated.
+        // keeps its original six tools. The read path is read-only; the scale path is gated.
         if (integrationOptions?.Kubernetes?.Enabled == true)
         {
             services.AddScoped<IAgentTool, GetRecentDeploymentsTool>();

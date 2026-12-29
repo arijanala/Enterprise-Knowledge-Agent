@@ -72,6 +72,9 @@ public static class AgentEvaluationHarness
             parameters: [new ToolParameter("query", "string", "What to look for, in plain language.")]),
         new("get_service_health", "payments-api is degraded: 4.1% of requests return 503.",
             parameters: [new ToolParameter("service", "string", "Service name.")]),
+        new("get_incident_context",
+            "Health: payments-api degraded. Open incidents: INC-0001. Recent deployments: payments-api Progressing (2/3 ready). Recent logs: 3 lines.",
+            parameters: [new ToolParameter("service", "string", "Service name.")]),
         new("create_incident_ticket", "Opened INC-0001 for payments-api (severity high).",
             parameters:
             [

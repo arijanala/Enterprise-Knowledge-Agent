@@ -113,6 +113,7 @@ reloading the trajectory.
 | `search_runbooks` | no | Qdrant + PostgreSQL ACL recheck |
 | `get_service_health` | no | `service_health` |
 | `get_open_incidents` | no | `incident_tickets` |
+| `get_incident_context` | no | health catalog or live probe (with dependencies), `incident_tickets`, optional Kubernetes and log readers |
 | `get_recent_deployments` | no | Kubernetes API (read-only, when configured) |
 | `create_incident_ticket` | no | `incident_tickets` |
 | `restart_service` | **yes** | `service_health` (simulated restart) |
@@ -181,8 +182,8 @@ version, so a trajectory or evaluation run can be tied to the instructions that 
 
 ## Outbound integrations
 
-`Integrations` can enable a Jira publisher, a ticket webhook, a live service-health probe and
-read-only HTTP tools declared in configuration. Local rows stay authoritative: a tracker outage
+`Integrations` can enable a Jira publisher, a ticket webhook, a live service-health probe, a
+read-only log reader and read-only HTTP tools declared in configuration. Local rows stay authoritative: a tracker outage
 costs a reference, not the ticket. HTTP tools escape their parameters, enforce a host allow-list and
 truncate the response before it reaches the model. Everything is disabled by default.
 
