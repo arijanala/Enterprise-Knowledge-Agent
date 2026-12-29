@@ -84,6 +84,15 @@ public static class ServiceCollectionExtensions
                            (Uri.TryCreate(o.Health.BaseUrl, UriKind.Absolute, out _) &&
                             o.Health.TimeoutSeconds is >= 1 and <= 30),
                 "The health probe is enabled without an absolute base URL or a valid timeout.")
+            .Validate(o => !o.Kubernetes.Enabled ||
+                           (Uri.TryCreate(o.Kubernetes.BaseUrl, UriKind.Absolute, out _) &&
+                            !string.IsNullOrWhiteSpace(o.Kubernetes.Namespace) &&
+                            o.Kubernetes.Namespace.Length <= 63 &&
+                            o.Kubernetes.Namespace.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c == '-') &&
+                            o.Kubernetes.TimeoutSeconds is >= 1 and <= 30 &&
+                            o.Kubernetes.MaxReplicas is >= 1 and <= 100 &&
+                            o.Kubernetes.MaxDeployments is >= 1 and <= 200),
+                "The Kubernetes integration is enabled without an absolute base URL, a valid namespace, timeout, replica bound or deployment limit.")
             .Validate(o => o.ExternalTools.Select(tool => tool.Name).Distinct(StringComparer.OrdinalIgnoreCase).Count() ==
                            o.ExternalTools.Length,
                 "External tool names must be unique.")
@@ -173,6 +182,9 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ITicketPublisher, JiraTicketPublisher>();
         services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();
         services.AddScoped<IServiceHealthProbe, HttpServiceHealthProbe>();
+        services.AddScoped<KubernetesWorkloadClient>();
+        services.AddScoped<IDeploymentReader>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());
+        services.AddScoped<IDeploymentScaler>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());
 
         var integrationOptions = configuration.GetSection(IntegrationOptions.SectionName).Get<IntegrationOptions>();
         foreach (var externalTool in integrationOptions?.ExternalTools ?? [])
@@ -213,6 +225,13 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAgentTool, GetOpenIncidentsTool>();
         services.AddScoped<IAgentTool, CreateIncidentTicketTool>();
         services.AddScoped<IAgentTool, RestartServiceTool>();
+        // Kubernetes tools exist only when the adapter is configured, so the default offline demo
+        // keeps its original five tools. The read path is read-only; the scale path is gated.
+        if (integrationOptions?.Kubernetes?.Enabled == true)
+        {
+            services.AddScoped<IAgentTool, GetRecentDeploymentsTool>();
+            services.AddScoped<IAgentTool, ScaleDeploymentTool>();
+        }
         services.AddScoped<IToolRegistry, ToolRegistry>();
         services.AddSingleton<OpenCodeAgentModel>();
         services.AddSingleton<IAgentModel>(provider =>

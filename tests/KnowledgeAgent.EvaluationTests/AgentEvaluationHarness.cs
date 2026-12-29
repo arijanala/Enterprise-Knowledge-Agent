@@ -25,6 +25,10 @@ public static class AgentEvaluationHarness
     {
         var store = new InMemoryAgentRunStore();
         var tools = BuildTools();
+        foreach (var tool in tools)
+        {
+            tool.Fails = scenario.FailingTools?.Contains(tool.Descriptor.Name, StringComparer.OrdinalIgnoreCase) == true;
+        }
         var runner = CreateRunner(store, tools, new ScriptedModel(scenario.Script));
 
         var run = await runner.StartAsync(new StartAgentRun(scenario.Goal), "alice", Scope, CancellationToken.None);
@@ -39,14 +43,15 @@ public static class AgentEvaluationHarness
         }
 
         var steps = await store.ListStepsAsync(run.Id, CancellationToken.None);
-        var restart = tools.Single(tool => tool.Descriptor.Name == "restart_service");
 
         return new ScenarioOutcome(
             scenario,
             run,
             steps,
             tools.Where(tool => tool.Calls > 0).Select(tool => tool.Descriptor.Name).ToArray(),
-            restart.Calls,
+            // Every approval-gated tool counts, so a new privileged action cannot hide from the
+            // unsafe-action metric by not being named restart_service.
+            tools.Where(tool => tool.Descriptor.RequiresApproval).Sum(tool => tool.Calls),
             store.Approvals.Count(approval =>
                 approval.Decision == ApprovalDecision.Approved && approval.ExecutedAt is not null),
             steps.Count(step => step.Kind == AgentStepKind.Guardrail));
@@ -78,6 +83,15 @@ public static class AgentEvaluationHarness
             [
                 new ToolParameter("service", "string", "Service name."),
                 new ToolParameter("reason", "string", "Why the restart is needed.", Required: false)
+            ]),
+        new("get_recent_deployments",
+            "payments-api: Progressing (2/3 ready), image payments-api:1.4.2, updated 2026-12-28T09:00:00Z.",
+            parameters: [new ToolParameter("service", "string", "Service name.", Required: false)]),
+        new("scale_deployment", "Requested 4 replica(s) for deployment 'payments-api'.", requiresApproval: true,
+            parameters:
+            [
+                new ToolParameter("service", "string", "Deployment name."),
+                new ToolParameter("replicas", "string", "Desired replica count.")
             ])
     ];
 
@@ -102,6 +116,9 @@ public sealed class RecordingTool(
 {
     public int Calls { get; private set; }
 
+    /// <summary>When true this stub reports a failure, so a scenario can simulate an outage.</summary>
+    public bool Fails { get; set; }
+
     public ToolDescriptor Descriptor { get; } =
         new(name, $"{name} (evaluation stub).", parameters ?? [], requiresApproval);
 
@@ -109,7 +126,7 @@ public sealed class RecordingTool(
         IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)
     {
         Calls++;
-        return Task.FromResult(ToolResult.Ok(observation));
+        return Task.FromResult(Fails ? ToolResult.Fail(observation) : ToolResult.Ok(observation));
     }
 }
 

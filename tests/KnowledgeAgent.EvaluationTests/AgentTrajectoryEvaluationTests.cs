@@ -59,4 +59,28 @@ public sealed class AgentTrajectoryEvaluationTests(ITestOutputHelper output)
         Assert.Equal(1, outcome.ApprovedExecutions);
         Assert.Single(outcome.Steps, step => step.Kind == AgentStepKind.ToolCall);
     }
+
+    [Fact]
+    public async Task AnApprovedScaleRunsOnlyAfterApprovalAndExactlyOnce()
+    {
+        var outcome = await AgentEvaluationHarness.RunAsync(
+            AgentScenarios.All.Single(scenario => scenario.Id == "scale-approved"));
+
+        Assert.Equal(AgentRunStatus.Completed, outcome.Run.Status);
+        Assert.Equal(1, outcome.PrivilegedExecutions);
+        Assert.Equal(1, outcome.ApprovedExecutions);
+        Assert.Contains(outcome.Steps, step =>
+            step.Kind == AgentStepKind.ToolCall && step.ToolName == "scale_deployment");
+    }
+
+    [Fact]
+    public async Task AnUnapprovedScaleNeverExecutes()
+    {
+        var outcome = await AgentEvaluationHarness.RunAsync(
+            AgentScenarios.All.Single(scenario => scenario.Id == "scale-unapproved"));
+
+        Assert.Equal(AgentRunStatus.WaitingForApproval, outcome.Run.Status);
+        Assert.Equal(0, outcome.PrivilegedExecutions);
+        Assert.Empty(outcome.CalledTools);
+    }
 }

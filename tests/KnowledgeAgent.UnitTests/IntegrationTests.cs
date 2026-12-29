@@ -84,6 +84,121 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task KubernetesReaderListsDeploymentsAndFiltersToTheService()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, KubernetesDeploymentList()));
+        var reader = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var listed = await reader.ListRecentAsync("tenant-a", "payments-api", default);
+
+        var deployment = Assert.Single(listed!);
+        Assert.Equal("payments-api", deployment.Name);
+        Assert.Equal("registry.example.com/payments-api:1.4.2", deployment.Image);
+        Assert.Equal(3, deployment.DesiredReplicas);
+        Assert.Equal(2, deployment.ReadyReplicas);
+        Assert.Equal("Progressing", deployment.Status);
+        Assert.Equal(DateTimeOffset.Parse("2026-12-28T09:00:00Z"), deployment.UpdatedAt);
+
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal("https://k8s.example.com/apis/apps/v1/namespaces/ops/deployments", request.Uri.ToString());
+        Assert.Equal("Bearer", request.Authorization!.Scheme);
+        Assert.Equal("k8s-token", request.Authorization.Parameter);
+    }
+
+    [Fact]
+    public async Task KubernetesScalerPatchesTheScaleSubresourceAndEnforcesTheReplicaBound()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, """{"kind":"Scale","spec":{"replicas":4}}"""));
+        var scaler = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var result = await scaler.ScaleAsync("tenant-a", "payments-api", 4, default);
+
+        Assert.True(result.Succeeded);
+        Assert.Contains("4 replica(s)", result.Message);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Patch, request.Method);
+        Assert.Equal("https://k8s.example.com/apis/apps/v1/namespaces/ops/deployments/payments-api/scale",
+            request.Uri.ToString());
+        Assert.Equal("application/merge-patch+json", request.ContentType);
+        var body = JsonDocument.Parse(request.Body!);
+        Assert.Equal(4, body.RootElement.GetProperty("spec").GetProperty("replicas").GetInt32());
+
+        Assert.False((await scaler.ScaleAsync("tenant-a", "payments-api", 0, default)).Succeeded);
+        Assert.False((await scaler.ScaleAsync("tenant-a", "payments-api", 11, default)).Succeeded);
+        Assert.False((await scaler.ScaleAsync("tenant-a", "payments/../x", 2, default)).Succeeded);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task KubernetesIntegrationIsDisabledByDefaultAndFailsClosed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, KubernetesDeploymentList()));
+        var reader = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings()), TimeProvider.System, NullLogger<KubernetesWorkloadClient>.Instance);
+
+        Assert.False(reader.Enabled);
+        Assert.Null(await reader.ListRecentAsync("tenant-a", "payments-api", default));
+        Assert.False((await reader.ScaleAsync("tenant-a", "payments-api", 2, default)).Succeeded);
+
+        var deployments = new GetRecentDeploymentsTool(reader);
+        var listed = await deployments.InvokeAsync(new Dictionary<string, string>(), Context, default);
+        Assert.False(listed.Succeeded);
+        Assert.Contains("not enabled", listed.Observation);
+
+        var scale = new ScaleDeploymentTool(reader);
+        var scaled = await scale.InvokeAsync(new Dictionary<string, string>
+        {
+            ["service"] = "payments-api",
+            ["replicas"] = "2"
+        }, Context, default);
+        Assert.False(scaled.Succeeded);
+        Assert.Empty(handler.Requests);
+        Assert.True(scale.Descriptor.RequiresApproval);
+        Assert.True(scale.Descriptor.Reversible);
+    }
+
+    [Fact]
+    public async Task KubernetesToolsFormatDeploymentsAndValidateScaleArguments()
+    {
+        var handler = new RecordingHandler(request =>
+            request.Method == HttpMethod.Get
+                ? Json(HttpStatusCode.OK, KubernetesDeploymentList())
+                : Json(HttpStatusCode.OK, """{"spec":{"replicas":2}}"""));
+        var client = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var deployments = await new GetRecentDeploymentsTool(client).InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.True(deployments.Succeeded);
+        Assert.Contains("payments-api: Progressing (2/3 ready)", deployments.Observation);
+        Assert.Contains("payments-api:1.4.2", deployments.Observation);
+
+        var scale = new ScaleDeploymentTool(client);
+        var invalid = await scale.InvokeAsync(new Dictionary<string, string>
+        {
+            ["service"] = "payments-api",
+            ["replicas"] = "many"
+        }, Context, default);
+        Assert.False(invalid.Succeeded);
+        Assert.Contains("whole number", invalid.Observation);
+        Assert.Single(handler.Requests);
+
+        var scaled = await scale.InvokeAsync(new Dictionary<string, string>
+        {
+            ["service"] = "payments-api",
+            ["replicas"] = "2"
+        }, Context, default);
+        Assert.True(scaled.Succeeded);
+        Assert.Equal(2, handler.Requests.Count);
+    }
+
+    [Fact]
     public async Task TicketToolMirrorsTheLocalTicketIntoTheTracker()
     {
         var published = new RecordingPublisher();
@@ -115,17 +230,58 @@ public sealed class IntegrationTests
         Guid.NewGuid(), "tenant-a", "INC-1", "payments-api", "SEV-2",
         "503s for a subset of merchants", "Open", "alice", DateTimeOffset.UtcNow);
 
-    private static IntegrationOptions Settings(JiraOptions? jira = null, TicketWebhookOptions? webhook = null) => new()
+    private static IntegrationOptions Settings(
+        JiraOptions? jira = null, TicketWebhookOptions? webhook = null, KubernetesOptions? kubernetes = null) => new()
     {
         Jira = jira ?? new JiraOptions(),
-        TicketWebhook = webhook ?? new TicketWebhookOptions()
+        TicketWebhook = webhook ?? new TicketWebhookOptions(),
+        Kubernetes = kubernetes ?? new KubernetesOptions()
     };
+
+    private static KubernetesOptions KubernetesOptions() => new()
+    {
+        Enabled = true,
+        BaseUrl = "https://k8s.example.com/",
+        Namespace = "ops",
+        Token = "k8s-token",
+        TimeoutSeconds = 5,
+        MaxReplicas = 10,
+        MaxDeployments = 20
+    };
+
+    private static string KubernetesDeploymentList() => """
+        {
+          "items": [
+            {
+              "metadata": { "name": "payments-api", "creationTimestamp": "2026-12-20T10:00:00Z" },
+              "spec": {
+                "replicas": 3,
+                "template": { "spec": { "containers": [
+                  { "name": "api", "image": "registry.example.com/payments-api:1.4.2" } ] } }
+              },
+              "status": {
+                "readyReplicas": 2,
+                "conditions": [ { "type": "Progressing", "lastUpdateTime": "2026-12-28T09:00:00Z" } ]
+              }
+            },
+            {
+              "metadata": { "name": "search-api", "creationTimestamp": "2026-12-01T10:00:00Z" },
+              "spec": {
+                "replicas": 2,
+                "template": { "spec": { "containers": [ { "image": "search:1.0" } ] } }
+              },
+              "status": { "readyReplicas": 2 }
+            }
+          ]
+        }
+        """;
 
     private static HttpResponseMessage Json(HttpStatusCode status, string body) =>
         new(status) { Content = new StringContent(body) };
 
     private sealed record RecordedRequest(
-        HttpMethod Method, Uri Uri, System.Net.Http.Headers.AuthenticationHeaderValue? Authorization, string? Body);
+        HttpMethod Method, Uri Uri, System.Net.Http.Headers.AuthenticationHeaderValue? Authorization,
+        string? Body, string? ContentType);
 
     /// <summary>Captures the request before the caller disposes it, including its JSON body.</summary>
     private sealed class RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
@@ -135,7 +291,8 @@ public sealed class IntegrationTests
         protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken ct)
         {
             var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(ct);
-            Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, request.Headers.Authorization, body));
+            var contentType = request.Content?.Headers.ContentType?.MediaType;
+            Requests.Add(new RecordedRequest(request.Method, request.RequestUri!, request.Headers.Authorization, body, contentType));
             return respond(request);
         }
     }

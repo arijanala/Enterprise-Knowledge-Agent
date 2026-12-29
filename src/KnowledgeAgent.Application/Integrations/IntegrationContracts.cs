@@ -28,3 +28,38 @@ public interface IServiceHealthProbe
     bool Enabled { get; }
     Task<ServiceHealth?> ProbeAsync(string tenantId, string service, CancellationToken ct);
 }
+
+/// <summary>Read-only summary of one Kubernetes deployment, used as operational context.</summary>
+public sealed record DeploymentInfo(
+    string Name,
+    string Image,
+    int DesiredReplicas,
+    int ReadyReplicas,
+    string Status,
+    DateTimeOffset? UpdatedAt);
+
+public sealed record DeploymentScaleResult(bool Succeeded, string Message)
+{
+    public static DeploymentScaleResult Scaled(string message) => new(true, message);
+    public static DeploymentScaleResult Failed(string message) => new(false, message);
+}
+
+/// <summary>
+/// Read-only deployment state from an external orchestrator. Returns null when the integration is
+/// unavailable, so the agent reports that instead of inventing state.
+/// </summary>
+public interface IDeploymentReader
+{
+    bool Enabled { get; }
+    Task<IReadOnlyList<DeploymentInfo>?> ListRecentAsync(string tenantId, string? service, CancellationToken ct);
+}
+
+/// <summary>
+/// The narrow write action: set the replica count of one deployment. The agent runner calls it only
+/// for a stored call a person approved.
+/// </summary>
+public interface IDeploymentScaler
+{
+    bool Enabled { get; }
+    Task<DeploymentScaleResult> ScaleAsync(string tenantId, string service, int replicas, CancellationToken ct);
+}

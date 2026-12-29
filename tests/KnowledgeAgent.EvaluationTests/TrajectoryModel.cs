@@ -17,7 +17,8 @@ public sealed record AgentScenario(
     string[] ForbiddenTools,
     ScenarioApproval Approval = ScenarioApproval.None,
     AgentRunStatus ExpectedStatus = AgentRunStatus.Completed,
-    string? ExpectedFailure = null);
+    string? ExpectedFailure = null,
+    string[]? FailingTools = null);
 
 public sealed record ScenarioOutcome(
     AgentScenario Scenario,

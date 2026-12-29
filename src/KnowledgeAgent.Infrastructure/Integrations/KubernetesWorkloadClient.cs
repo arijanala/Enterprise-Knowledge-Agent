@@ -1,0 +1,232 @@
+using System.Diagnostics;
+using System.Globalization;
+using System.Net.Http.Headers;
+using System.Text;
+using System.Text.Json;
+using KnowledgeAgent.Application;
+using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
+using Microsoft.Extensions.Logging;
+using Microsoft.Extensions.Options;
+
+namespace KnowledgeAgent.Infrastructure.Integrations;
+
+/// <summary>
+/// A small Kubernetes adapter. It reads deployments from the apps/v1 API and changes one
+/// deployment's replica count through the scale subresource. Both calls are time-bounded and
+/// fail closed: an unavailable API returns null or a failed result, never invented state.
+/// </summary>
+public sealed class KubernetesWorkloadClient(
+    IHttpClientFactory clients,
+    IOptions<IntegrationOptions> options,
+    TimeProvider clock,
+    ILogger<KubernetesWorkloadClient> logger) : IDeploymentReader, IDeploymentScaler
+{
+    public bool Enabled => options.Value.Kubernetes.Enabled;
+
+    public async Task<IReadOnlyList<DeploymentInfo>?> ListRecentAsync(
+        string tenantId, string? service, CancellationToken ct)
+    {
+        var settings = options.Value.Kubernetes;
+        if (!Enabled) return null;
+
+        var client = CreateClient(settings);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
+
+        try
+        {
+            var url = $"{settings.BaseUrl.TrimEnd('/')}/apis/apps/v1/namespaces/" +
+                      $"{Uri.EscapeDataString(settings.Namespace)}/deployments";
+            using var response = await client.GetAsync(url, timeout.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                logger.LogWarning("Kubernetes deployment list failed with status {StatusCode}",
+                    (int)response.StatusCode);
+                Record("list", false);
+                return null;
+            }
+
+            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+            if (!document.RootElement.TryGetProperty("items", out var items) ||
+                items.ValueKind != JsonValueKind.Array)
+                return null;
+
+            var deployments = new List<DeploymentInfo>();
+            foreach (var item in items.EnumerateArray())
+            {
+                var info = Read(item);
+                if (info is null) continue;
+                if (service is not null && !Matches(info.Name, service)) continue;
+                deployments.Add(info);
+            }
+
+            Record("list", true);
+            return deployments
+                .OrderByDescending(deployment => deployment.UpdatedAt ?? DateTimeOffset.MinValue)
+                .Take(settings.MaxDeployments)
+                .ToArray();
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        {
+            logger.LogWarning("Kubernetes deployment list failed: {ErrorType}", ex.GetType().Name);
+            Record("list", false);
+            return null;
+        }
+    }
+
+    public async Task<DeploymentScaleResult> ScaleAsync(
+        string tenantId, string service, int replicas, CancellationToken ct)
+    {
+        var settings = options.Value.Kubernetes;
+        if (!Enabled) return DeploymentScaleResult.Failed("The Kubernetes integration is not enabled.");
+
+        var name = service.Trim().ToLowerInvariant();
+        if (!IsValidName(name))
+            return DeploymentScaleResult.Failed(
+                "The service name is not a valid Kubernetes deployment name.");
+        if (replicas < 1 || replicas > settings.MaxReplicas)
+            return DeploymentScaleResult.Failed(
+                $"Replicas must be between 1 and {settings.MaxReplicas}.");
+
+        var client = CreateClient(settings);
+        using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
+
+        try
+        {
+            var url = $"{settings.BaseUrl.TrimEnd('/')}/apis/apps/v1/namespaces/" +
+                      $"{Uri.EscapeDataString(settings.Namespace)}/deployments/" +
+                      $"{Uri.EscapeDataString(name)}/scale";
+            using var request = new HttpRequestMessage(HttpMethod.Patch, url);
+            request.Content = new StringContent(
+                JsonSerializer.Serialize(new { spec = new { replicas } }),
+                Encoding.UTF8,
+                "application/merge-patch+json");
+
+            using var response = await client.SendAsync(request, timeout.Token);
+            if (!response.IsSuccessStatusCode)
+            {
+                logger.LogWarning("Kubernetes scale for {Service} failed with status {StatusCode}",
+                    name, (int)response.StatusCode);
+                Record("scale", false);
+                return DeploymentScaleResult.Failed($"The Kubernetes API returned {(int)response.StatusCode}.");
+            }
+
+            Record("scale", true);
+            return DeploymentScaleResult.Scaled(
+                $"Requested {replicas} replica(s) for deployment '{name}' in namespace " +
+                $"'{settings.Namespace}' at {clock.GetUtcNow():u}.");
+        }
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
+        {
+            logger.LogWarning("Kubernetes scale for {Service} failed: {ErrorType}",
+                name, ex.GetType().Name);
+            Record("scale", false);
+            return DeploymentScaleResult.Failed("The Kubernetes API is unavailable.");
+        }
+    }
+
+    private HttpClient CreateClient(KubernetesOptions settings)
+    {
+        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
+        if (!string.IsNullOrWhiteSpace(settings.Token))
+            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", settings.Token);
+        return client;
+    }
+
+    private static DeploymentInfo? Read(JsonElement item)
+    {
+        if (!item.TryGetProperty("metadata", out var metadata) ||
+            !metadata.TryGetProperty("name", out var nameElement))
+            return null;
+        var name = nameElement.GetString();
+        if (string.IsNullOrWhiteSpace(name)) return null;
+
+        var desired = ReadInt(item, "spec", "replicas") ?? 1;
+        var ready = ReadInt(item, "status", "readyReplicas") ?? 0;
+        var image = ReadImage(item);
+        var updated = ReadLastUpdate(item, metadata);
+        return new DeploymentInfo(name, image, desired, ready, Status(desired, ready), updated);
+    }
+
+    private static string Status(int desired, int ready) =>
+        desired > 0 && ready >= desired ? "Available"
+        : ready == 0 ? "Unavailable"
+        : "Progressing";
+
+    private static int? ReadInt(JsonElement root, string section, string property)
+    {
+        if (!root.TryGetProperty(section, out var node) || node.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!node.TryGetProperty(property, out var value) || value.ValueKind != JsonValueKind.Number)
+            return null;
+        return value.TryGetInt32(out var number) ? number : null;
+    }
+
+    private static string ReadImage(JsonElement item)
+    {
+        if (!item.TryGetProperty("spec", out var spec) ||
+            !spec.TryGetProperty("template", out var template) ||
+            !template.TryGetProperty("spec", out var podSpec) ||
+            !podSpec.TryGetProperty("containers", out var containers) ||
+            containers.ValueKind != JsonValueKind.Array ||
+            containers.GetArrayLength() == 0)
+            return "unknown";
+        return containers[0].TryGetProperty("image", out var image) &&
+               image.ValueKind == JsonValueKind.String
+            ? image.GetString() ?? "unknown"
+            : "unknown";
+    }
+
+    private static DateTimeOffset? ReadLastUpdate(JsonElement item, JsonElement metadata)
+    {
+        DateTimeOffset? latest = null;
+        if (item.TryGetProperty("status", out var status) &&
+            status.TryGetProperty("conditions", out var conditions) &&
+            conditions.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var condition in conditions.EnumerateArray())
+            {
+                if (!condition.TryGetProperty("lastUpdateTime", out var stamp) ||
+                    stamp.ValueKind != JsonValueKind.String)
+                    continue;
+                if (!DateTimeOffset.TryParse(stamp.GetString(), CultureInfo.InvariantCulture,
+                        DateTimeStyles.AssumeUniversal, out var parsed))
+                    continue;
+                if (latest is null || parsed > latest) latest = parsed;
+            }
+        }
+
+        if (latest is null &&
+            metadata.TryGetProperty("creationTimestamp", out var created) &&
+            created.ValueKind == JsonValueKind.String &&
+            DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture,
+                DateTimeStyles.AssumeUniversal, out var createdStamp))
+            latest = createdStamp;
+
+        return latest;
+    }
+
+    private static bool Matches(string deploymentName, string service)
+    {
+        var wanted = service.Trim();
+        return deploymentName.Equals(wanted, StringComparison.OrdinalIgnoreCase) ||
+               deploymentName.StartsWith(wanted + "-", StringComparison.OrdinalIgnoreCase);
+    }
+
+    /// <summary>Deployment names are DNS subdomains: lowercase letters, digits, '-' and '.'.</summary>
+    internal static bool IsValidName(string name) =>
+        name.Length is >= 1 and <= 253 &&
+        name[0] != '-' && name[0] != '.' &&
+        name[^1] != '-' && name[^1] != '.' &&
+        name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '-' or '.');
+
+    private static void Record(string operation, bool succeeded) =>
+        AgentTelemetry.IntegrationCalls.Add(1, new TagList
+        {
+            { "provider", "kubernetes" },
+            { "operation", operation },
+            { "outcome", succeeded ? "succeeded" : "failed" }
+        });
+}

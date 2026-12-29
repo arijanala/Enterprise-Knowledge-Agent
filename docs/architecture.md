@@ -112,9 +112,11 @@ reloading the trajectory.
 | --- | --- | --- |
 | `search_runbooks` | no | Qdrant + PostgreSQL ACL recheck |
 | `get_service_health` | no | `service_health` |
-| `list_open_incidents` | no | `incident_tickets` |
+| `get_open_incidents` | no | `incident_tickets` |
+| `get_recent_deployments` | no | Kubernetes API (read-only, when configured) |
 | `create_incident_ticket` | no | `incident_tickets` |
 | `restart_service` | **yes** | `service_health` (simulated restart) |
+| `scale_deployment` | **yes** | Kubernetes scale subresource (bounded, reversible, when configured) |
 
 Every tool receives a `ToolInvocationContext` built from the validated token: tenant, subject,
 `AccessScope`, run id. Tools never accept a tenant or user id from the model.

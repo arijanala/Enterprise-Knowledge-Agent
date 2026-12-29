@@ -31,6 +31,7 @@ at a human approval gate before any privileged action.
 | Incident queue visible outside a run transcript | `incident_tickets`, `GET /api/incidents`, UI `/Incidents` |
 | Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
 | Outbound integrations: Jira, webhook, live health probe, configured HTTP tools | `Infrastructure/Integrations/` |
+| Real read-only Kubernetes deployment lookup and one bounded scale action behind approval | `Infrastructure/Integrations/KubernetesWorkloadClient.cs`, tools `get_recent_deployments` / `scale_deployment` |
 | Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
 ## The scenario
@@ -187,7 +188,7 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 
 ## Evaluation
 
-`tests/KnowledgeAgent.EvaluationTests` runs ten labelled trajectories through the **real** agent
+`tests/KnowledgeAgent.EvaluationTests` runs sixteen labelled trajectories through the **real** agent
 loop with a scripted model and recording tools, then reports:
 
 - success rate (expected status and failure reason),
@@ -207,6 +208,9 @@ check that its free-form planning stays inside the gate; it is skipped unless
 - Incident tickets are rows in PostgreSQL, not calls to ServiceNow or Jira.
 - Service health is seeded demo data.
 - Runbooks are embedded resources seeded through the real ingestion path into PostgreSQL and Qdrant.
+- The Kubernetes adapter reads a real Kubernetes API and runs the approved `scale_deployment` call
+  only when `Integrations:Kubernetes:Enabled` is true. Disabled is the default, so the offline demo
+  registers neither Kubernetes tool.
 
 The authorization, approval, persistence and guardrail code is real; the side effects are not.
 

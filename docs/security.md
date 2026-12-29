@@ -52,6 +52,10 @@ Configured external HTTP tools escape their parameters, require every declared a
 only the template host unless `AllowedHosts` says otherwise, and truncate the response before it
 reaches the model.
 
+The optional Kubernetes adapter is read-only for `get_recent_deployments`. Its one write action,
+`scale_deployment`, requires approval, validates the deployment name, and bounds the replica count
+by `Integrations:Kubernetes:MaxReplicas`. It is registered only when the adapter is enabled.
+
 ## Approval semantics
 
 A privileged call is bound to `(run_id, tool_name, SHA-256 of canonical arguments)`. That binding is
@@ -135,7 +139,8 @@ development.
 ## Known limits
 
 - Privileged actions are simulated by default; the approval gate protects a stub, not real
-  infrastructure. Ticket, health and HTTP integrations are real calls only when configured.
+  infrastructure. The Kubernetes scale action is real only when the Kubernetes adapter is enabled.
+  Ticket, health and HTTP integrations are real calls only when configured.
 - Queued runs execute on a background worker. A crash is detected by the lease-based sweep, but the
   run fails as `run_interrupted` rather than resuming mid-plan; an approved call is never executed
   twice.

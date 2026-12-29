@@ -255,7 +255,26 @@ The `Integrations` section is disabled by default. When enabled:
 | `Integrations:Jira` | Mirrors created tickets into Jira (`rest/api/2/issue`); the local row stays authoritative |
 | `Integrations:TicketWebhook` | Posts an `incident.created` event to a chat or paging webhook |
 | `Integrations:Health` | Reads live status from `{BaseUrl}/{service}` and falls back to the catalog |
+| `Integrations:Kubernetes` | Registers `get_recent_deployments` (read-only) and `scale_deployment` (approval, bounded) |
 | `Integrations:ExternalTools` | Registers read-only GET tools with a host allow-list and required arguments |
 
 Outbound calls are not retried by the resilience pipeline (a retried POST would duplicate a ticket);
 failures are recorded in `agent_integration_calls_total{outcome="failed"}` and do not fail the run.
+
+### Kubernetes adapter
+
+`Integrations:Kubernetes:Enabled` (default `false`) registers two tools:
+
+- `get_recent_deployments` reads `GET {BaseUrl}/apis/apps/v1/namespaces/{Namespace}/deployments`
+  and returns replica readiness, image and last update for the requested service. It is read-only
+  and needs no approval.
+- `scale_deployment` is privileged and reversible. After a person approves the stored call, it
+  sends `PATCH .../deployments/{service}/scale` with `spec.replicas`. Replicas must be between 1
+  and `Integrations:Kubernetes:MaxReplicas` (10 by default), and the deployment name must be a
+  valid Kubernetes name.
+
+Set `BaseUrl`, `Namespace`, optional bearer `Token`, `TimeoutSeconds`, `MaxReplicas` and
+`MaxDeployments`. Startup validation rejects an enabled adapter without an absolute URL, a valid
+namespace, timeout or bounds. When the API is unavailable, the tools return a failed result
+instead of inventing deployment state, and the metric tag `provider="kubernetes"` carries the
+`list` or `scale` operation.

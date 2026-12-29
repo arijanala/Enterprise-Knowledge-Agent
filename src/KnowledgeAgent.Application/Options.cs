@@ -129,6 +129,8 @@ public sealed class IntegrationOptions
     public JiraOptions Jira { get; set; } = new();
     public TicketWebhookOptions TicketWebhook { get; set; } = new();
     public HealthProbeOptions Health { get; set; } = new();
+    /// <summary>Read-only Kubernetes deployment lookup plus one approved scale action.</summary>
+    public KubernetesOptions Kubernetes { get; set; } = new();
     /// <summary>Generic read-only HTTP tools registered from configuration.</summary>
     public ExternalToolOptions[] ExternalTools { get; set; } = [];
 }
@@ -156,6 +158,22 @@ public sealed class HealthProbeOptions
     /// <summary>Base URL; the service name is appended as one escaped path segment.</summary>
     public string BaseUrl { get; set; } = "";
     public int TimeoutSeconds { get; set; } = 5;
+}
+
+public sealed class KubernetesOptions
+{
+    public bool Enabled { get; set; }
+    /// <summary>Kubernetes API base URL, for example <c>https://kubernetes.default.svc</c>.</summary>
+    public string BaseUrl { get; set; } = "";
+    /// <summary>Namespace the adapter reads deployments from and may scale.</summary>
+    public string Namespace { get; set; } = "default";
+    /// <summary>Optional bearer token for the Kubernetes API.</summary>
+    public string? Token { get; set; }
+    public int TimeoutSeconds { get; set; } = 5;
+    /// <summary>Upper bound the approved scale action may request.</summary>
+    public int MaxReplicas { get; set; } = 10;
+    /// <summary>Most deployments returned by the read-only lookup.</summary>
+    public int MaxDeployments { get; set; } = 20;
 }
 
 public sealed class ExternalToolOptions
