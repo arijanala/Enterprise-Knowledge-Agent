@@ -3,7 +3,7 @@ namespace KnowledgeAgent.Domain;
 public enum PrincipalType { User, Group, Role }
 public enum PermissionLevel { Read }
 public enum DocumentState { Pending, Processing, Ready, Failed, Deleting }
-public enum OutboxMessageType { DocumentAclUpdated, DocumentDeleted }
+public enum OutboxMessageType { DocumentAclUpdated, DocumentDeleted, DocumentVectorsCleanup }
 
 /// <summary>
 /// A document is owned by exactly one tenant. State controls whether the document can be

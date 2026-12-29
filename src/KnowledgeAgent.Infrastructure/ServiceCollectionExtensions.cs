@@ -40,6 +40,8 @@ public static class ServiceCollectionExtensions
         services.AddOptions<PdfOptions>().Bind(configuration.GetSection(PdfOptions.SectionName))
             .Validate(o => o.OcrMaxDimension is >= 600 and <= 5000 &&
                            o.OcrTimeoutSeconds is >= 1 and <= 600 &&
+                           o.OcrMaxPages is >= 1 and <= 500 &&
+                           o.OcrPageTimeoutSeconds is >= 1 and <= 600 &&
                            IsValidOcrLanguage(o.OcrLanguage) &&
                            !string.IsNullOrWhiteSpace(o.PdfToPpmPath) &&
                            !string.IsNullOrWhiteSpace(o.TesseractPath),
@@ -118,8 +120,11 @@ public static class ServiceCollectionExtensions
                     tool.Name.Length <= 64 &&
                     tool.Name.All(c => char.IsLetterOrDigit(c) || c is '_' or '-') &&
                     !string.IsNullOrWhiteSpace(tool.Description) &&
-                    Uri.TryCreate(tool.UrlTemplate.Replace("{", "").Replace("}", ""), UriKind.Absolute, out _)),
-                "An external tool needs a simple name, a description and an absolute URL template.")
+                    Uri.TryCreate(tool.UrlTemplate.Replace("{", "").Replace("}", ""), UriKind.Absolute, out _) &&
+                    tool.AllowedHosts.Length > 0 &&
+                    tool.AllowedHosts.All(host => !string.IsNullOrWhiteSpace(host) &&
+                                                  !host.Contains('/') && !host.Contains(':'))),
+                "An external tool needs a simple name, a description, an absolute URL template and at least one allowed host.")
             .ValidateOnStart();
         services.AddOptions<RetentionOptions>().Bind(configuration.GetSection(RetentionOptions.SectionName))
             .Validate(o => o.AuditDays is >= 0 and <= 3650 &&
@@ -193,9 +198,16 @@ public static class ServiceCollectionExtensions
             options.CircuitBreaker.BreakDuration = TimeSpan.FromSeconds(15);
         });
         // Outbound integrations run without the retrying handler on purpose: a retried POST would
-        // duplicate a ticket. Failures are reported to the caller instead.
+        // duplicate a ticket. Failures are reported to the caller instead. Automatic redirects are
+        // disabled for every adapter, so a 3xx cannot bounce a request to loopback, a private
+        // address or cloud metadata; the adapter treats the 3xx as a failed call.
         services.AddHttpClient(JiraTicketPublisher.HttpClientName, client =>
-            client.Timeout = TimeSpan.FromSeconds(15));
+                client.Timeout = TimeSpan.FromSeconds(15))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false
+            });
         // Configured external tools never follow redirects, so a 3xx cannot bypass the host
         // allow-list and reach loopback, private or cloud metadata addresses.
         services.AddHttpClient(ConfigurableHttpTool.HttpClientName, client =>

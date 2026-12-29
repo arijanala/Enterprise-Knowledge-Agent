@@ -62,6 +62,107 @@ public sealed class IngestionPipelineTests
     }
 
     [Fact]
+    public async Task OversizedStoredDocumentFailsBeforeStorageIsOpened()
+    {
+        var repository = new InMemoryDocumentRepository(TimeProvider.System);
+        var storage = new InMemoryStorage();
+        var vector = new RecordingVectorStore();
+        var options = Options.Create(IngestionOptions());
+        options.Value.MaxFileBytes = 10;
+        var handler = new DocumentIngestionHandler(
+            repository, storage, new DocumentTextExtractor(), new TextChunker(options), new FakeEmbeddingClient(), vector, options,
+            NullLogger<DocumentIngestionHandler>.Instance);
+        var document = new DocumentRecord(
+            Guid.NewGuid(), "tenant-a", "policy.md", "HR", "tenant-a/x/policy.md", DocumentState.Processing,
+            DateTimeOffset.UtcNow, "text/markdown", 11, "hash");
+        storage.Files[document.StorageKey] = Encoding.UTF8.GetBytes("oversized");
+        await repository.SaveAsync(document, default);
+
+        var error = await Assert.ThrowsAsync<DocumentValidationException>(() => handler.IngestAsync(document, default));
+
+        Assert.Contains("limit", error.Message, StringComparison.OrdinalIgnoreCase);
+        Assert.Equal(0, storage.OpenCalls);
+        var failed = await repository.GetAsync(document.Id, "tenant-a", default);
+        Assert.Equal(DocumentState.Failed, failed!.State);
+        Assert.Contains("DocumentValidationException", failed.FailureReason);
+        Assert.Empty(vector.Upserts);
+    }
+
+    [Fact]
+    public async Task FailedUpsertQueuesCleanupAndARetryReachesReadyWithoutLosingVectorsToCleanup()
+    {
+        var repository = new InMemoryDocumentRepository(TimeProvider.System);
+        var storage = new InMemoryStorage();
+        var vector = new RecordingVectorStore { UpsertFailure = new InvalidOperationException("qdrant unavailable") };
+        var options = Options.Create(IngestionOptions());
+        var handler = new DocumentIngestionHandler(
+            repository, storage, new DocumentTextExtractor(), new TextChunker(options), new FakeEmbeddingClient(), vector, options,
+            NullLogger<DocumentIngestionHandler>.Instance);
+        var bytes = Encoding.UTF8.GetBytes("retry policy content");
+        using var content = new MemoryStream(bytes);
+        var uploader = new DocumentUploadService(repository, storage, TimeProvider.System, options, NullLogger<DocumentUploadService>.Instance);
+        var uploaded = await uploader.UploadAsync("tenant-a", "policy.md", "HR", "text/markdown", content, bytes.Length, default);
+
+        var firstAttempt = (await repository.ClaimPendingAsync(10, default)).Single();
+        await Assert.ThrowsAsync<InvalidOperationException>(() => handler.IngestAsync(firstAttempt, default));
+        var failed = await repository.GetAsync(uploaded.Document.Id, "tenant-a", default);
+        Assert.Equal(DocumentState.Failed, failed!.State);
+        Assert.Equal(("tenant-a", uploaded.Document.Id), Assert.Single(repository.VectorCleanups));
+
+        // The worker requeues the failed row and a later attempt succeeds.
+        vector.UpsertFailure = null;
+        await repository.RequeueFailedAsync(DateTimeOffset.UtcNow.AddMinutes(1), 5, default);
+        var retry = (await repository.ClaimPendingAsync(10, default)).Single();
+        await handler.IngestAsync(retry, default);
+        var ready = await repository.GetAsync(uploaded.Document.Id, "tenant-a", default);
+        Assert.Equal(DocumentState.Ready, ready!.State);
+
+        // The durable cleanup from the failed attempt must not delete the Ready document's vectors.
+        var dispatcher = new OutboxDispatcher(vector, vector, repository, NullLogger<OutboxDispatcher>.Instance);
+        var cleanup = new OutboxMessage(Guid.NewGuid(), OutboxMessageType.DocumentVectorsCleanup,
+            System.Text.Json.JsonSerializer.Serialize(new DocumentVectorCleanupPayload("tenant-a", uploaded.Document.Id), OutboxJson.Options),
+            0, DateTimeOffset.UtcNow);
+        await dispatcher.DispatchAsync(cleanup, default);
+        Assert.Empty(vector.Deletes);
+    }
+
+    [Fact]
+    public async Task TransitionFailureAfterUpsertQueuesCleanupForAFailedDocument()
+    {
+        var repository = new InMemoryDocumentRepository(TimeProvider.System);
+        var storage = new InMemoryStorage();
+        var vector = new RecordingVectorStore();
+        var options = Options.Create(IngestionOptions());
+        var handler = new DocumentIngestionHandler(
+            repository, storage, new DocumentTextExtractor(), new TextChunker(options), new FakeEmbeddingClient(), vector, options,
+            NullLogger<DocumentIngestionHandler>.Instance);
+        var bytes = Encoding.UTF8.GetBytes("transition failure content");
+        var document = new DocumentRecord(Guid.NewGuid(), "tenant-a", "policy.md", "HR", "tenant-a/x/policy.md",
+            DocumentState.Processing, DateTimeOffset.UtcNow, "text/markdown", bytes.Length, "hash", Attempts: 1);
+        storage.Files[document.StorageKey] = bytes;
+        await repository.SaveAsync(document, default);
+
+        // Simulate the document becoming Failed after Qdrant accepted the vectors but before the
+        // PostgreSQL transition to Ready committed.
+        vector.AfterUpsertAsync = async record =>
+        {
+            await repository.TryTransitionStateAsync(record.Id, record.TenantId,
+                DocumentState.Processing, record.Attempts, DocumentState.Failed, "simulated crash", default);
+        };
+
+        await Assert.ThrowsAsync<InvalidOperationException>(() => handler.IngestAsync(document, default));
+
+        var stored = await repository.GetAsync(document.Id, "tenant-a", default);
+        Assert.Equal(DocumentState.Failed, stored!.State);
+        Assert.Equal(("tenant-a", document.Id), Assert.Single(repository.VectorCleanups));
+        var dispatcher = new OutboxDispatcher(vector, vector, repository, NullLogger<OutboxDispatcher>.Instance);
+        await dispatcher.DispatchAsync(new OutboxMessage(Guid.NewGuid(), OutboxMessageType.DocumentVectorsCleanup,
+            System.Text.Json.JsonSerializer.Serialize(new DocumentVectorCleanupPayload("tenant-a", document.Id), OutboxJson.Options),
+            0, DateTimeOffset.UtcNow), default);
+        Assert.Equal(("tenant-a", document.Id), Assert.Single(vector.Deletes));
+    }
+
+    [Fact]
     public async Task DuplicateUploadReturnsExistingDocument()
     {
         var repository = new InMemoryDocumentRepository(TimeProvider.System);

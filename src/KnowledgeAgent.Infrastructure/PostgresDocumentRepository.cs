@@ -244,6 +244,19 @@ public sealed class PostgresDocumentRepository(KnowledgeDbContext db, TimeProvid
         await tx.CommitAsync(ct);
     }
 
+    public async Task EnqueueVectorCleanupAsync(string tenantId, Guid documentId, CancellationToken ct)
+    {
+        db.Outbox.Add(new OutboxRow
+        {
+            Id = Guid.NewGuid(),
+            Type = OutboxMessageType.DocumentVectorsCleanup,
+            Payload = JsonSerializer.Serialize(new DocumentVectorCleanupPayload(tenantId, documentId), OutboxJson.Options),
+            CreatedAt = clock.GetUtcNow(),
+            NextAttemptAt = clock.GetUtcNow()
+        });
+        await db.SaveChangesAsync(ct);
+    }
+
     public async Task<IReadOnlyList<PrincipalSummary>> ListPrincipalsAsync(string tenantId, CancellationToken ct)
     {
         var query = from g in db.Grants.AsNoTracking()

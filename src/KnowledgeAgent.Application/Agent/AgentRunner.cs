@@ -156,7 +156,7 @@ public sealed class AgentRunner(
             var modelStartedAt = clock.GetUtcNow();
             try
             {
-                response = await model.CompleteAsync(request, ct);
+                response = await WithHeartbeatAsync(run, scope, () => model.CompleteAsync(request, ct), ct);
                 modelActivity?.SetTag("agent.model.name", response.Model);
                 AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
             }
@@ -362,8 +362,8 @@ public sealed class AgentRunner(
                     {
                         // Cancelled or recovered while the request was being stored: do not leave an
                         // actionable approval behind on a run that is no longer waiting.
-                        await runs.TryDecideApprovalAsync(pending.Id, scope.TenantId,
-                            ApprovalDecision.Rejected, "system", waitingAt, "Run is no longer running.", null, ct);
+                        await runs.TryRejectPendingApprovalAsync(pending.Id, scope.TenantId,
+                            waitingAt, "Run is no longer running.", ct);
                         return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
                     }
                     logger.LogInformation("Agent run {RunId} waiting for approval of {Tool}", run.Id, tool.Descriptor.Name);
@@ -653,8 +653,8 @@ public sealed class AgentRunner(
         var toolStartedAt = clock.GetUtcNow();
         try
         {
-            result = await tool.InvokeAsync(arguments,
-                new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+            result = await WithHeartbeatAsync(run, scope, () => tool.InvokeAsync(arguments,
+                new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
         }
         catch (OperationCanceledException)
         {
@@ -761,8 +761,8 @@ public sealed class AgentRunner(
             ToolResult result;
             try
             {
-                result = await item.Tool.InvokeAsync(item.Arguments,
-                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+                result = await WithHeartbeatAsync(run, scope, () => item.Tool.InvokeAsync(item.Arguments,
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
             }
             catch (OperationCanceledException)
             {
@@ -841,8 +841,8 @@ public sealed class AgentRunner(
             AgentModelResponse response;
             try
             {
-                response = await model.CompleteAsync(new AgentModelRequest(
-                    system, AgentPromptBuilder.BuildSubAgentUserPrompt(task, transcript)), ct);
+                response = await WithHeartbeatAsync(run, scope, () => model.CompleteAsync(new AgentModelRequest(
+                    system, AgentPromptBuilder.BuildSubAgentUserPrompt(task, transcript)), ct), ct);
                 AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
             }
             catch (Exception ex) when (ex is not OperationCanceledException)
@@ -904,8 +904,8 @@ public sealed class AgentRunner(
             ToolResult result;
             try
             {
-                result = await tool.InvokeAsync(arguments,
-                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct);
+                result = await WithHeartbeatAsync(run, scope, () => tool.InvokeAsync(arguments,
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
             }
             catch (OperationCanceledException)
             {
@@ -978,6 +978,50 @@ public sealed class AgentRunner(
     /// </summary>
     private Task<bool> HeartbeatAsync(AgentRun run, AccessScope scope, CancellationToken ct) =>
         runs.TouchRunningAsync(run.Id, scope.TenantId, clock.GetUtcNow(), ct);
+
+    /// <summary>
+    /// Keeps the run lease fresh while a model or tool call takes longer than the lease window. A
+    /// healthy operation is not failed by the recovery sweep only because it is still running.
+    /// </summary>
+    private async Task<T> WithHeartbeatAsync<T>(
+        AgentRun run, AccessScope scope, Func<Task<T>> operation, CancellationToken ct)
+    {
+        var lease = TimeSpan.FromSeconds(Math.Max(1, options.Value.RunLeaseSeconds));
+        var interval = TimeSpan.FromMilliseconds(Math.Max(50, lease.TotalMilliseconds / 3));
+        using var beatCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
+        var beat = HeartbeatLoopAsync(run, scope, interval, beatCts.Token);
+        try
+        {
+            return await operation();
+        }
+        finally
+        {
+            beatCts.Cancel();
+            try { await beat; }
+            catch (OperationCanceledException) { }
+        }
+    }
+
+    private async Task HeartbeatLoopAsync(AgentRun run, AccessScope scope, TimeSpan interval, CancellationToken ct)
+    {
+        try
+        {
+            while (!ct.IsCancellationRequested)
+            {
+                await Task.Delay(interval, ct);
+                try { await HeartbeatAsync(run, scope, ct); }
+                catch (Exception ex) when (ex is not OperationCanceledException)
+                {
+                    // A failed lease refresh must not fault the running operation; the next loop
+                    // or the post-operation heartbeat decides whether the run may continue.
+                    logger.LogDebug("Heartbeat failed for run {RunId}: {ErrorType}", run.Id, ex.GetType().Name);
+                }
+            }
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+        }
+    }
 
     private async Task<AgentRun> FailAsync(AgentRun run, string reason, int decisions, CancellationToken ct)
     {

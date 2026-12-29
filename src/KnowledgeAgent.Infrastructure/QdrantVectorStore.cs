@@ -390,17 +390,38 @@ public sealed class QdrantVectorStore(
 
         // Upsert in bounded batches before deleting stale trailing chunks so transient upsert
         // errors never leave an existing document unindexed or hit the 10s HTTP attempt timeout.
-        for (var offset = 0; offset < points.Length; offset += UpsertBatchSize)
+        // PostgreSQL and Qdrant are not atomically committed: if any batch fails, remove the
+        // points written by this attempt so a failed document does not keep partial vectors.
+        try
         {
-            var batch = points.Skip(offset).Take(UpsertBatchSize).ToArray();
-            var isFinalBatch = offset + UpsertBatchSize >= points.Length;
-            var wait = isFinalBatch ? "true" : "false";
-            using var response = await http.PutAsJsonAsync($"collections/{Collection}/points?wait={wait}", new { points = batch }, ct);
-            response.EnsureSuccessStatusCode();
-        }
+            for (var offset = 0; offset < points.Length; offset += UpsertBatchSize)
+            {
+                var batch = points.Skip(offset).Take(UpsertBatchSize).ToArray();
+                var isFinalBatch = offset + UpsertBatchSize >= points.Length;
+                var wait = isFinalBatch ? "true" : "false";
+                using var response = await http.PutAsJsonAsync($"collections/{Collection}/points?wait={wait}", new { points = batch }, ct);
+                response.EnsureSuccessStatusCode();
+            }
 
-        await DeleteTrailingPointsAsync(document.TenantId, document.Id, chunks.Count, ct);
-        logger.LogInformation("Indexed {ChunkCount} chunks for document {DocumentId}", points.Length, document.Id);
+            await DeleteTrailingPointsAsync(document.TenantId, document.Id, chunks.Count, ct);
+            logger.LogInformation("Indexed {ChunkCount} chunks for document {DocumentId}", points.Length, document.Id);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Replacing chunks for document {DocumentId} failed: {ErrorType}; cleaning up its vector points",
+                document.Id, ex.GetType().Name);
+            try
+            {
+                using var cleanup = new CancellationTokenSource(TimeSpan.FromSeconds(10));
+                await DeletePointsAsync(document.TenantId, document.Id, cleanup.Token);
+            }
+            catch (Exception cleanupEx)
+            {
+                logger.LogWarning("Vector cleanup after failed replace for document {DocumentId} failed: {ErrorType}",
+                    document.Id, cleanupEx.GetType().Name);
+            }
+            throw;
+        }
     }
 
     public async Task DeleteDocumentAsync(string tenantId, Guid documentId, CancellationToken ct)

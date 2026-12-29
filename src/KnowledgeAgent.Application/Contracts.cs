@@ -41,6 +41,7 @@ public sealed record UploadedDocument(DocumentRecord Document, bool Created);
 
 public sealed record DocumentAclPayload(string TenantId, Guid DocumentId, IReadOnlyList<DocumentGrant> Grants);
 public sealed record DocumentDeletedPayload(string TenantId, Guid DocumentId);
+public sealed record DocumentVectorCleanupPayload(string TenantId, Guid DocumentId);
 
 public interface IDocumentRepository
 {
@@ -77,6 +78,12 @@ public interface IDocumentRepository
         DocumentState state, string? failureReason, CancellationToken ct);
     Task ReplaceGrantsAsync(Guid id, string tenantId, IReadOnlyList<DocumentGrant> grants, CancellationToken ct);
     Task DeleteAsync(Guid id, string tenantId, CancellationToken ct);
+
+    /// <summary>
+    /// Queues a durable cleanup of vector points for a document whose ingestion failed after the
+    /// index was touched. The default is a no-op for repositories without an outbox.
+    /// </summary>
+    Task EnqueueVectorCleanupAsync(string tenantId, Guid documentId, CancellationToken ct) => Task.CompletedTask;
     Task<IReadOnlyList<PrincipalSummary>> ListPrincipalsAsync(string tenantId, CancellationToken ct);
 }
 

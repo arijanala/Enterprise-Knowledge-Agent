@@ -133,12 +133,24 @@ public interface IAgentRunStore
     Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);
 
     /// <summary>
-    /// Records a decision only while the approval is still pending. Returns false when another
-    /// administrator decided it first, so the caller can answer 409 instead of resuming twice.
+    /// Records a decision only while the approval is still pending and its run is still non-terminal.
+    /// Returns false when another administrator decided it first, or when the run was cancelled,
+    /// failed or completed, so the caller can answer 409 instead of resuming twice. A pending
+    /// approval can never become executable after its run is terminal.
     /// </summary>
     Task<bool> TryDecideApprovalAsync(
         Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
         DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct);
+
+    /// <summary>
+    /// Voids a pending approval as rejected without checking the run status. Used only by the
+    /// runner to clean up an approval it could not attach to a waiting run after a cancel or
+    /// recovery race. An already decided approval is never overwritten.
+    /// </summary>
+    Task<bool> TryRejectPendingApprovalAsync(
+        Guid approvalId, string tenantId, DateTimeOffset decidedAt, string comment, CancellationToken ct) =>
+        TryDecideApprovalAsync(approvalId, tenantId, ApprovalDecision.Rejected, "system", decidedAt,
+            comment, null, ct);
 
     /// <summary>
     /// Moves a run that is waiting for approval back onto the queue so the worker resumes it off the

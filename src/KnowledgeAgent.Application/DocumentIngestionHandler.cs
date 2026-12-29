@@ -26,8 +26,14 @@ public sealed class DocumentIngestionHandler(
         activity?.SetTag("document.id", document.Id);
         activity?.SetTag("document.size_bytes", document.SizeBytes);
 
+        var vectorWriteAttempted = false;
         try
         {
+            // The upload path enforces the limit, but the stored row is authoritative here too:
+            // reject an oversized row before opening or reading storage.
+            if (document.SizeBytes > options.Value.MaxFileBytes)
+                throw new DocumentValidationException($"Document exceeds the {options.Value.MaxFileBytes} byte limit.");
+
             if (!extractor.Supports(document.Name))
                 throw new DocumentValidationException($"No text extractor supports '{Path.GetExtension(document.Name)}'.");
 
@@ -67,11 +73,15 @@ public sealed class DocumentIngestionHandler(
             }
 
             var grants = await documents.GetGrantsAsync([document.Id], ct);
+            vectorWriteAttempted = true;
             await vectorIndex.ReplaceDocumentChunksAsync(document, grants, vectors, ct);
             var transitioned = await documents.TryTransitionStateAsync(document.Id, document.TenantId,
                 DocumentState.Processing, document.Attempts, DocumentState.Ready, null, ct);
             if (!transitioned)
             {
+                // Vectors may have been written for a row that did not become Ready. Delete them
+                // inline when the row is gone or deleting, and always leave a durable cleanup intent
+                // so a partial write or a later failure cannot stay in the index.
                 var current = await documents.GetAsync(document.Id, document.TenantId, ct);
                 if (current is null || current.State == DocumentState.Deleting)
                     await vectorIndex.DeleteDocumentAsync(document.TenantId, document.Id, ct);
@@ -100,10 +110,28 @@ public sealed class DocumentIngestionHandler(
                 logger.LogError(stateEx, "Failed to persist failure state for document {DocumentId}", document.Id);
             }
 
+            // A failure after Qdrant was touched can leave partial vectors behind. The cleanup is
+            // queued durably and only deletes vectors while the document is still not Ready.
+            if (vectorWriteAttempted)
+                await EnqueueVectorCleanupAsync(document, logger);
+
             RagTelemetry.IngestionDocuments.Add(1, new KeyValuePair<string, object?>("outcome", "failed"));
             activity?.SetStatus(ActivityStatusCode.Error, ex.GetType().Name);
             logger.LogError(ex, "Document {DocumentId} ingestion failed", document.Id);
             throw;
+        }
+    }
+
+    private async Task EnqueueVectorCleanupAsync(DocumentRecord document, ILogger logger)
+    {
+        try
+        {
+            await documents.EnqueueVectorCleanupAsync(document.TenantId, document.Id, CancellationToken.None);
+        }
+        catch (Exception ex)
+        {
+            logger.LogWarning("Could not queue vector cleanup for document {DocumentId}: {ErrorType}",
+                document.Id, ex.GetType().Name);
         }
     }
 }

@@ -148,15 +148,33 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct)
     {
         // Conditional update: the pending check in the endpoint happens before this write, so two
-        // administrators can both pass it. Only the update that still finds a pending row wins.
+        // administrators can both pass it, and a cancel/recovery can terminate the run meanwhile.
+        // Only the update that still finds a pending row on a non-terminal run wins.
         var affected = await db.AgentApprovals
-            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending)
+            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending &&
+                        db.AgentRuns.Any(r => r.Id == x.RunId &&
+                            (r.Status == AgentRunStatus.Running ||
+                             r.Status == AgentRunStatus.WaitingForApproval ||
+                             r.Status == AgentRunStatus.Queued)))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Decision, decision)
                 .SetProperty(x => x.DecidedBy, decidedBy)
                 .SetProperty(x => x.DecidedAt, (DateTimeOffset?)decidedAt)
                 .SetProperty(x => x.Comment, comment)
                 .SetProperty(x => x.PolicyFingerprint, policyFingerprint), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryRejectPendingApprovalAsync(
+        Guid approvalId, string tenantId, DateTimeOffset decidedAt, string comment, CancellationToken ct)
+    {
+        var affected = await db.AgentApprovals
+            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Decision, ApprovalDecision.Rejected)
+                .SetProperty(x => x.DecidedBy, "system")
+                .SetProperty(x => x.DecidedAt, (DateTimeOffset?)decidedAt)
+                .SetProperty(x => x.Comment, comment), ct);
         return affected > 0;
     }
 

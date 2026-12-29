@@ -14,8 +14,12 @@ public sealed class AgentApprovalConcurrencyTests
     public async Task ConcurrentDecisionsProduceExactlyOneWinner()
     {
         var store = new InMemoryAgentRunStore();
-        var approval = new ApprovalRequest(Guid.NewGuid(), Guid.NewGuid(), "tenant-a", "restart_service",
-            "hash", """{"service":"payments-api"}""", "alice", ApprovalDecision.Pending, DateTimeOffset.UtcNow);
+        var now = DateTimeOffset.UtcNow;
+        var runId = Guid.NewGuid();
+        await store.SaveRunAsync(new AgentRun(runId, "tenant-a", "alice", "restart payments-api",
+            AgentRunStatus.WaitingForApproval, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+        var approval = new ApprovalRequest(Guid.NewGuid(), runId, "tenant-a", "restart_service",
+            "hash", """{"service":"payments-api"}""", "alice", ApprovalDecision.Pending, now);
         await store.SaveApprovalAsync(approval, default);
 
         var attempts = Enumerable.Range(0, 8).Select(index =>

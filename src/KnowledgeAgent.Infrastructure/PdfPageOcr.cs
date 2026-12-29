@@ -22,10 +22,21 @@ internal static partial class PdfPageOcr
         ILogger? logger,
         byte[] pdfBytes,
         IReadOnlyList<int> pageNumbers,
-        CancellationToken ct)
+        CancellationToken ct,
+        Func<string, IReadOnlyList<string>, CancellationToken, Task<string>>? runTool = null)
     {
         var recognized = new Dictionary<int, string>();
         if (pageNumbers.Count == 0) return recognized;
+
+        var pageLimit = Math.Clamp(settings.OcrMaxPages, 1, 500);
+        var pagesToProcess = pageNumbers.Take(pageLimit).ToArray();
+        if (pageNumbers.Count > pageLimit)
+            logger?.LogWarning(
+                "OCR page limit of {MaxPages} reached for the document; skipping {SkippedPages} page(s).",
+                pageLimit, pageNumbers.Count - pageLimit);
+
+        runTool ??= RunAsync;
+        var pageTimeoutSeconds = Math.Clamp(settings.OcrPageTimeoutSeconds, 1, 600);
 
         using var budget = CancellationTokenSource.CreateLinkedTokenSource(ct);
         budget.CancelAfter(TimeSpan.FromSeconds(Math.Clamp(settings.OcrTimeoutSeconds, 1, 600)));
@@ -46,12 +57,14 @@ internal static partial class PdfPageOcr
             var pdfPath = Path.Combine(directory.Path, "source.pdf");
             await File.WriteAllBytesAsync(pdfPath, pdfBytes, budget.Token);
 
-            foreach (var pageNumber in pageNumbers)
+            foreach (var pageNumber in pagesToProcess)
             {
+                using var pageBudget = CancellationTokenSource.CreateLinkedTokenSource(budget.Token);
+                pageBudget.CancelAfter(TimeSpan.FromSeconds(pageTimeoutSeconds));
                 try
                 {
                     var imagePrefix = Path.Combine(directory.Path, "page-" + pageNumber.ToString(CultureInfo.InvariantCulture));
-                    await RunAsync(settings.PdfToPpmPath,
+                    await runTool(settings.PdfToPpmPath,
                         [
                             "-f", pageNumber.ToString(CultureInfo.InvariantCulture),
                             "-l", pageNumber.ToString(CultureInfo.InvariantCulture),
@@ -59,7 +72,7 @@ internal static partial class PdfPageOcr
                             "-scale-to", settings.OcrMaxDimension.ToString(CultureInfo.InvariantCulture),
                             "-png", pdfPath, imagePrefix
                         ],
-                        budget.Token);
+                        pageBudget.Token);
 
                     var imagePath = imagePrefix + ".png";
                     if (!File.Exists(imagePath))
@@ -68,8 +81,8 @@ internal static partial class PdfPageOcr
                         continue;
                     }
 
-                    var output = await RunAsync(settings.TesseractPath,
-                        [imagePath, "stdout", "-l", settings.OcrLanguage, "--psm", "3"], budget.Token);
+                    var output = await runTool(settings.TesseractPath,
+                        [imagePath, "stdout", "-l", settings.OcrLanguage, "--psm", "3"], pageBudget.Token);
                     var text = Clean(output);
                     if (text.Length > 0) recognized[pageNumber] = text;
                 }
@@ -81,6 +94,12 @@ internal static partial class PdfPageOcr
                 catch (OperationCanceledException) when (ct.IsCancellationRequested)
                 {
                     throw;
+                }
+                catch (OperationCanceledException) when (!budget.IsCancellationRequested)
+                {
+                    logger?.LogWarning(
+                        "OCR exceeded the per-page timeout of {TimeoutSeconds} seconds on page {PageNumber}; skipping the page.",
+                        pageTimeoutSeconds, pageNumber);
                 }
                 catch (OperationCanceledException)
                 {

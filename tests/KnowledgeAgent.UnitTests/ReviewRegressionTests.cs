@@ -108,6 +108,36 @@ public sealed class ReviewRegressionTests
     }
 
     [Fact]
+    public async Task QdrantReplaceDocumentChunksDeletesPartialVectorsWhenABatchFails()
+    {
+        var handler = new FailingUpsertQdrantHandler(failBatch: 2);
+        var store = new QdrantVectorStore(
+            new HttpClient(handler) { BaseAddress = new Uri("http://qdrant.test/") },
+            new StubEmbeddingClient(4),
+            Options.Create(new QdrantOptions { VectorSize = 4, CollectionName = "test-chunks" }),
+            Options.Create(new RetrievalOptions { Hybrid = true }),
+            NullLogger<QdrantVectorStore>.Instance,
+            new QdrantCollectionState { Ensured = true });
+        var doc = new DocumentRecord(Guid.NewGuid(), "tenant-a", "large.txt", "Eng", "k", DocumentState.Processing, DateTimeOffset.UtcNow);
+        var chunks = Enumerable.Range(0, 150)
+            .Select(i => new DocumentChunk(i, $"Chunk {i}", new float[4]))
+            .ToArray();
+
+        await Assert.ThrowsAsync<HttpRequestException>(() => store.ReplaceDocumentChunksAsync(doc, [], chunks, default));
+
+        Assert.Equal(3, handler.Requests.Count);
+        Assert.Contains("points?wait=false", handler.Requests[0].Uri, StringComparison.Ordinal);
+        Assert.Contains("points?wait=true", handler.Requests[1].Uri, StringComparison.Ordinal);
+        var cleanup = handler.Requests[2];
+        Assert.Contains("points/delete?wait=true", cleanup.Uri, StringComparison.Ordinal);
+        using var json = JsonDocument.Parse(cleanup.Body!);
+        var must = json.RootElement.GetProperty("filter").GetProperty("must");
+        Assert.Contains(must.EnumerateArray(), item =>
+            item.GetProperty("key").GetString() == "document_id" &&
+            item.GetProperty("match").GetProperty("value").GetString() == doc.Id.ToString());
+    }
+
+    [Fact]
     public void QdrantFuseRanksDistinguishesIdenticalTextByChunkIndex()
     {
         var docId = Guid.NewGuid();
@@ -423,6 +453,31 @@ public sealed class ReviewRegressionTests
         // No new session key: the refreshed ticket replaced the existing one.
         Assert.Equal(0, authService.SignInCalls);
         Assert.NotNull(await store.RetrieveAsync("session-1"));
+    }
+
+    private sealed class FailingUpsertQdrantHandler(int failBatch) : HttpMessageHandler
+    {
+        public List<(string Method, string Uri, string? Body)> Requests { get; } = [];
+        private int _upsertCalls;
+
+        protected override async Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+        {
+            var body = request.Content is null ? null : await request.Content.ReadAsStringAsync(cancellationToken);
+            var uri = request.RequestUri?.PathAndQuery ?? "";
+            Requests.Add((request.Method.Method, uri, body));
+
+            if (request.Method == HttpMethod.Put && uri.Contains("points?", StringComparison.Ordinal))
+            {
+                _upsertCalls++;
+                if (_upsertCalls == failBatch)
+                    return new HttpResponseMessage(HttpStatusCode.InternalServerError);
+            }
+
+            return new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{\"status\":\"ok\"}", Encoding.UTF8, "application/json")
+            };
+        }
     }
 
     private sealed class MergedChunkQdrantHandler : HttpMessageHandler

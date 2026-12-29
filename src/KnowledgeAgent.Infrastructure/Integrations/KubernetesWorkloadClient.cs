@@ -30,7 +30,7 @@ public sealed class KubernetesWorkloadClient(
         var settings = options.Value.Kubernetes;
         if (!Enabled) return null;
 
-        var client = CreateClient(settings);
+        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
 
@@ -38,7 +38,9 @@ public sealed class KubernetesWorkloadClient(
         {
             var url = $"{settings.BaseUrl.TrimEnd('/')}/apis/apps/v1/namespaces/" +
                       $"{Uri.EscapeDataString(settings.Namespace)}/deployments";
-            using var response = await client.GetAsync(url, timeout.Token);
+            using var request = new HttpRequestMessage(HttpMethod.Get, url);
+            AddAuthorization(request, settings.Token);
+            using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
                 logger.LogWarning("Kubernetes deployment list failed with status {StatusCode}",
@@ -91,7 +93,7 @@ public sealed class KubernetesWorkloadClient(
             return DeploymentScaleResult.Failed(
                 $"Replicas must be between 1 and {settings.MaxReplicas}.");
 
-        var client = CreateClient(settings);
+        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
         timeout.CancelAfter(TimeSpan.FromSeconds(settings.TimeoutSeconds));
 
@@ -101,6 +103,7 @@ public sealed class KubernetesWorkloadClient(
                       $"{Uri.EscapeDataString(settings.Namespace)}/deployments/" +
                       $"{Uri.EscapeDataString(name)}/scale";
             using var request = new HttpRequestMessage(HttpMethod.Patch, url);
+            AddAuthorization(request, settings.Token);
             request.Content = new StringContent(
                 JsonSerializer.Serialize(new { spec = new { replicas } }),
                 Encoding.UTF8,
@@ -116,9 +119,14 @@ public sealed class KubernetesWorkloadClient(
             }
 
             Record("scale", true);
-            return DeploymentScaleResult.Scaled(
-                $"Requested {replicas} replica(s) for deployment '{name}' in namespace " +
-                $"'{settings.Namespace}' at {clock.GetUtcNow():u}.");
+            var observed = await TryReadObservedReplicasAsync(response, name, timeout.Token);
+            var acceptedAt = clock.GetUtcNow();
+            var message = observed is { } observedReplicas
+                ? $"The Kubernetes API accepted the scale request for {replicas} replica(s) for deployment '{name}' " +
+                  $"in namespace '{settings.Namespace}' and reports {observedReplicas} desired replica(s) at {acceptedAt:u}."
+                : $"The Kubernetes API accepted the scale request for {replicas} replica(s) for deployment '{name}' " +
+                  $"in namespace '{settings.Namespace}' at {acceptedAt:u}; the returned desired replica count was not verified.";
+            return DeploymentScaleResult.Scaled(message);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
@@ -129,12 +137,35 @@ public sealed class KubernetesWorkloadClient(
         }
     }
 
-    private HttpClient CreateClient(KubernetesOptions settings)
+    private static void AddAuthorization(HttpRequestMessage request, string? token)
     {
-        var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
-        if (!string.IsNullOrWhiteSpace(settings.Token))
-            client.DefaultRequestHeaders.Authorization = new AuthenticationHeaderValue("Bearer", settings.Token);
-        return client;
+        // Set the header on each request instead of a shared HttpClient, so a token never leaks
+        // into a pooled client or another handler's request.
+        if (!string.IsNullOrWhiteSpace(token))
+            request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", token);
+    }
+
+    /// <summary>
+    /// Reads the scale response with the shared byte cap. The request was already accepted, so a
+    /// missing, oversized or malformed body only means the returned replica count is unverified.
+    /// </summary>
+    private async Task<int?> TryReadObservedReplicasAsync(
+        HttpResponseMessage response, string name, CancellationToken ct)
+    {
+        try
+        {
+            var body = await BoundedResponse.ReadStringAsync(response, IntegrationLimits.MaxResponseBytes, ct);
+            if (string.IsNullOrWhiteSpace(body)) return null;
+            using var document = JsonDocument.Parse(body);
+            return ReadInt(document.RootElement, "spec", "replicas")
+                   ?? ReadInt(document.RootElement, "status", "replicas");
+        }
+        catch (Exception ex) when (ex is JsonException or ResponseTooLargeException or HttpRequestException or TaskCanceledException)
+        {
+            logger.LogDebug("Kubernetes scale for {Service} returned an unreadable response: {ErrorType}",
+                name, ex.GetType().Name);
+            return null;
+        }
     }
 
     private static DeploymentInfo? Read(JsonElement item)

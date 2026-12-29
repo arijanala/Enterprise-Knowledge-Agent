@@ -44,7 +44,17 @@ public sealed class TeiCrossEncoderReranker(
                 return fallback.Rerank(question, candidates, limit);
             }
 
-            var scored = await response.Content.ReadFromJsonAsync<List<TeiScore>>(ct);
+            var body = await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, ct);
+            List<TeiScore>? scored;
+            try
+            {
+                scored = JsonSerializer.Deserialize<List<TeiScore>>(body, TeiJson);
+            }
+            catch (JsonException)
+            {
+                scored = null;
+            }
             if (scored is null || scored.Count == 0)
                 return fallback.Rerank(question, candidates, limit);
 
@@ -57,12 +67,14 @@ public sealed class TeiCrossEncoderReranker(
 
             return ranked.Length == 0 ? fallback.Rerank(question, candidates, limit) : ranked;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogDebug("Cross-encoder unavailable: {ErrorType}; using BM25 fallback", ex.GetType().Name);
             return fallback.Rerank(question, candidates, limit);
         }
     }
+
+    private static readonly JsonSerializerOptions TeiJson = new(JsonSerializerDefaults.Web);
 
     private sealed class TeiScore
     {

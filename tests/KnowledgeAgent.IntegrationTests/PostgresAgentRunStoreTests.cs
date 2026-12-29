@@ -172,6 +172,138 @@ public sealed class PostgresAgentRunStoreTests
         }
     }
 
+    [Fact]
+    public async Task LongRunningToolKeepsHeartbeatingAndSurvivesAConcurrentRecoverySweep()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        Guid? runId = null;
+        var tool = new RaceTool("search_runbooks", async (context, ct) =>
+        {
+            runId = context.RunId;
+            await Task.Delay(TimeSpan.FromMilliseconds(3500), ct);
+            return ToolResult.Ok("slow observation");
+        }, new ToolParameter("query", "string", "query"));
+        var model = new ScriptedModel(
+            ToolJson("search_runbooks", new() { ["query"] = "payments" }),
+            AnswerJson("done"));
+        var runner = new AgentRunner(store, new ToolRegistry([tool]), model,
+            Options.Create(new AgentOptions
+            {
+                MaxSteps = 4, TimeoutSeconds = 30, MaxObservationChars = 2000,
+                MaxGoalChars = 500, RunLeaseSeconds = 2
+            }),
+            TimeProvider.System, NullLogger<AgentRunner>.Instance);
+        using var sweepStop = new CancellationTokenSource();
+        var sweeps = 0;
+        var recovered = 0;
+        var sweepTask = Task.Run(async () =>
+        {
+            try
+            {
+                while (!sweepStop.IsCancellationRequested)
+                {
+                    await Task.Delay(300, sweepStop.Token);
+                    var failures = await new FreshStore(connection).FailStaleRunningAsync(
+                        DateTimeOffset.UtcNow.AddSeconds(-2), "run_interrupted", DateTimeOffset.UtcNow, sweepStop.Token);
+                    Interlocked.Add(ref recovered, failures.Count);
+                    Interlocked.Increment(ref sweeps);
+                }
+            }
+            catch (OperationCanceledException) when (sweepStop.IsCancellationRequested)
+            {
+            }
+        });
+        try
+        {
+            var run = await runner.StartAsync(new StartAgentRun("investigate payments"), "alice", Scope, default);
+
+            Assert.Equal(AgentRunStatus.Completed, run.Status);
+            Assert.Equal("done", run.Answer);
+            Assert.Equal(1, tool.Calls);
+            Assert.Equal(0, Volatile.Read(ref recovered));
+            Assert.True(Volatile.Read(ref sweeps) > 0, "recovery should sweep while the tool is still running");
+            var stored = await store.GetRunAsync(run.Id, "tenant-a", default);
+            Assert.Equal(AgentRunStatus.Completed, stored!.Status);
+        }
+        finally
+        {
+            sweepStop.Cancel();
+            await sweepTask;
+            if (runId is { } id) await CleanupAsync(connection, id);
+        }
+    }
+
+    [Fact]
+    public async Task RecoveryRaceKeepsALiveApprovalDecisionAndTerminalRunsCannotBeDecided()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        var tenant = $"tenant-pg-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var decidedRunId = Guid.NewGuid();
+        var decidedApprovalId = Guid.NewGuid();
+        var staleRunId = Guid.NewGuid();
+        var staleApprovalId = Guid.NewGuid();
+        var terminalRunId = Guid.NewGuid();
+        var terminalApprovalId = Guid.NewGuid();
+        try
+        {
+            await store.SaveRunAsync(new AgentRun(decidedRunId, tenant, "alice", "restart payments-api",
+                AgentRunStatus.WaitingForApproval, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(decidedApprovalId, decidedRunId, tenant,
+                "restart_service", "hash", "{}", "alice", ApprovalDecision.Pending, now), default);
+
+            // A live decision lands first; a later sweep must not overwrite it as expired or rejected.
+            Assert.True(await store.TryDecideApprovalAsync(decidedApprovalId, tenant, ApprovalDecision.Approved,
+                "admin", now.AddSeconds(1), "checked", "fp", default));
+            var expired = await store.ExpireStaleApprovalsAsync(now.AddMinutes(1), now.AddSeconds(2), 500, default);
+            Assert.DoesNotContain(expired, approval => approval.Id == decidedApprovalId);
+            var kept = await store.GetApprovalAsync(decidedApprovalId, tenant, default);
+            Assert.Equal(ApprovalDecision.Approved, kept!.Decision);
+            Assert.Equal("admin", kept.DecidedBy);
+            Assert.Equal(AgentRunStatus.WaitingForApproval,
+                (await store.GetRunAsync(decidedRunId, tenant, default))!.Status);
+
+            // Recovery that fails a stale running run does not overwrite an approval already decided.
+            await store.SaveRunAsync(new AgentRun(staleRunId, tenant, "alice", "restart payments-api",
+                AgentRunStatus.Running, StepsUsed: 1, MaxSteps: 8, CreatedAt: now.AddMinutes(-10),
+                UpdatedAt: now.AddMinutes(-10)), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(staleApprovalId, staleRunId, tenant,
+                "restart_service", "hash", "{}", "alice", ApprovalDecision.Pending, now.AddMinutes(-10)), default);
+            Assert.True(await store.TryDecideApprovalAsync(staleApprovalId, tenant, ApprovalDecision.Approved,
+                "admin", now, null, "fp", default));
+            var recovered = await store.FailStaleRunningAsync(now.AddSeconds(-1), "run_interrupted", now, default);
+            Assert.Contains(recovered, run => run.Id == staleRunId);
+            Assert.Equal(ApprovalDecision.Approved,
+                (await store.GetApprovalAsync(staleApprovalId, tenant, default))!.Decision);
+
+            // A pending approval on a run that already reached a terminal state cannot be decided.
+            await store.SaveRunAsync(new AgentRun(terminalRunId, tenant, "alice", "restart payments-api",
+                AgentRunStatus.WaitingForApproval, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(terminalApprovalId, terminalRunId, tenant,
+                "restart_service", "hash", "{}", "alice", ApprovalDecision.Pending, now), default);
+            await using (var db = new KnowledgeDbContext(Db(connection)))
+            {
+                await db.AgentRuns.Where(run => run.Id == terminalRunId)
+                    .ExecuteUpdateAsync(setters => setters.SetProperty(run => run.Status, AgentRunStatus.Failed));
+            }
+
+            Assert.False(await store.TryDecideApprovalAsync(terminalApprovalId, tenant, ApprovalDecision.Approved,
+                "admin", now, null, "fp", default));
+            Assert.Equal(ApprovalDecision.Pending,
+                (await store.GetApprovalAsync(terminalApprovalId, tenant, default))!.Decision);
+        }
+        finally
+        {
+            await CleanupAsync(connection, decidedRunId, staleRunId, terminalRunId);
+        }
+    }
+
     private static AgentRunner CreateRunner(
         IAgentRunStore store, IAgentTool[] tools, IAgentModel model) =>
         new(store, new ToolRegistry(tools), model,
@@ -289,6 +421,9 @@ public sealed class PostgresAgentRunStoreTests
         public Task<bool> TryDecideApprovalAsync(Guid approvalId, string tenantId, ApprovalDecision decision,
             string decidedBy, DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct) =>
             Use(store => store.TryDecideApprovalAsync(approvalId, tenantId, decision, decidedBy, decidedAt, comment, policyFingerprint, ct));
+        public Task<bool> TryRejectPendingApprovalAsync(Guid approvalId, string tenantId, DateTimeOffset decidedAt,
+            string comment, CancellationToken ct) =>
+            Use(store => store.TryRejectPendingApprovalAsync(approvalId, tenantId, decidedAt, comment, ct));
         public Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct) =>
             Use(store => store.TryRequeueForResumeAsync(id, tenantId, now, ct));
         public Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct) =>

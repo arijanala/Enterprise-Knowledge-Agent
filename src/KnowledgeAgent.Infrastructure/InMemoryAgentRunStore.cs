@@ -179,7 +179,9 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         lock (_gate)
         {
             var index = _approvals.FindIndex(entry =>
-                entry.Id == approvalId && entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending);
+                entry.Id == approvalId && entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending &&
+                _runs.TryGetValue(entry.RunId, out var run) &&
+                run.Status is AgentRunStatus.Running or AgentRunStatus.WaitingForApproval or AgentRunStatus.Queued);
             if (index < 0) return Task.FromResult(false);
             _approvals[index] = _approvals[index] with
             {
@@ -188,6 +190,25 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
                 DecidedAt = decidedAt,
                 Comment = comment,
                 PolicyFingerprint = policyFingerprint
+            };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryRejectPendingApprovalAsync(
+        Guid approvalId, string tenantId, DateTimeOffset decidedAt, string comment, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var index = _approvals.FindIndex(entry =>
+                entry.Id == approvalId && entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending);
+            if (index < 0) return Task.FromResult(false);
+            _approvals[index] = _approvals[index] with
+            {
+                Decision = ApprovalDecision.Rejected,
+                DecidedBy = "system",
+                DecidedAt = decidedAt,
+                Comment = comment
             };
             return Task.FromResult(true);
         }

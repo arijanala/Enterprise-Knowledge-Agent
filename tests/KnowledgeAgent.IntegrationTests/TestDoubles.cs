@@ -8,6 +8,7 @@ namespace KnowledgeAgent.IntegrationTests;
 public sealed class InMemoryStorage : IDocumentStorage
 {
     public Dictionary<string, byte[]> Files { get; } = new(StringComparer.Ordinal);
+    public int OpenCalls { get; private set; }
 
     public async Task<string> SaveAsync(string tenantId, Guid documentId, string fileName, Stream content, CancellationToken ct)
     {
@@ -18,10 +19,13 @@ public sealed class InMemoryStorage : IDocumentStorage
         return key;
     }
 
-    public Task<Stream> OpenReadAsync(string storageKey, CancellationToken ct) =>
-        Files.TryGetValue(storageKey, out var bytes)
+    public Task<Stream> OpenReadAsync(string storageKey, CancellationToken ct)
+    {
+        OpenCalls++;
+        return Files.TryGetValue(storageKey, out var bytes)
             ? Task.FromResult<Stream>(new MemoryStream(bytes, writable: false))
             : throw new ResourceNotFoundException("Document content is not available.");
+    }
 
     public Task DeleteAsync(string storageKey, CancellationToken ct)
     {
@@ -54,6 +58,8 @@ public sealed class RecordingVectorStore : IVectorIndexWriter, IVectorAclWriter
     private readonly List<(string TenantId, Guid DocumentId)> _deletes = new();
 
     public int EnsureCalls { get; private set; }
+    public Exception? UpsertFailure { get; set; }
+    public Func<DocumentRecord, Task>? AfterUpsertAsync { get; set; }
     public IReadOnlyList<(DocumentRecord Document, IReadOnlyList<DocumentGrant> Grants, IReadOnlyList<DocumentChunk> Chunks)> Upserts => _upserts;
     public IReadOnlyList<(string TenantId, Guid DocumentId, IReadOnlyList<DocumentGrant> Grants)> AclUpdates => _aclUpdates;
     public IReadOnlyList<(string TenantId, Guid DocumentId)> Deletes => _deletes;
@@ -64,10 +70,11 @@ public sealed class RecordingVectorStore : IVectorIndexWriter, IVectorAclWriter
         return Task.CompletedTask;
     }
 
-    public Task ReplaceDocumentChunksAsync(DocumentRecord document, IReadOnlyList<DocumentGrant> grants, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct)
+    public async Task ReplaceDocumentChunksAsync(DocumentRecord document, IReadOnlyList<DocumentGrant> grants, IReadOnlyList<DocumentChunk> chunks, CancellationToken ct)
     {
         lock (_gate) _upserts.Add((document, grants, chunks));
-        return Task.CompletedTask;
+        if (UpsertFailure is not null) throw UpsertFailure;
+        if (AfterUpsertAsync is not null) await AfterUpsertAsync(document);
     }
 
     public Task ReplaceDocumentAclAsync(string tenantId, Guid documentId, IReadOnlyList<DocumentGrant> grants, CancellationToken ct)

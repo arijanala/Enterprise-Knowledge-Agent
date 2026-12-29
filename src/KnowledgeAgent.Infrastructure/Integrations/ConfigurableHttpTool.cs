@@ -11,10 +11,10 @@ namespace KnowledgeAgent.Infrastructure.Integrations;
 /// A read-only GET tool declared in configuration. This is the integration seam for an external API
 /// (status page, CMDB, inventory) without adding a tool implementation per system.
 ///
-/// Safety: values are URI-escaped before substitution, the final host must be on the configured
-/// allow-list, redirects are never followed (the dedicated client disables auto-redirect and a 3xx
-/// response fails closed), response bytes are capped before parsing, and the text is truncated
-/// before it reaches the model.
+/// Safety: values are URI-escaped before substitution, the final host must be named in the
+/// configured non-empty allow-list, redirects are never followed (the dedicated client disables
+/// auto-redirect and a 3xx response fails closed), response bytes are capped before parsing, and
+/// the text is truncated before it reaches the model.
 /// </summary>
 public sealed class ConfigurableHttpTool : IAgentTool
 {
@@ -55,10 +55,10 @@ public sealed class ConfigurableHttpTool : IAgentTool
             target.Scheme is not ("http" or "https"))
             return ToolResult.Fail("The configured URL template could not be resolved.");
 
-        var allowed = _options.AllowedHosts.Length == 0
-            ? [new Uri(_options.UrlTemplate.Replace("{", "").Replace("}", "")).Host]
-            : _options.AllowedHosts;
-        if (!allowed.Contains(target.Host, StringComparer.OrdinalIgnoreCase))
+        // The allow-list must be explicit; an empty list never falls back to the template host.
+        if (_options.AllowedHosts.Length == 0)
+            return ToolResult.Fail("The tool has no allowed hosts configured.");
+        if (!_options.AllowedHosts.Contains(target.Host, StringComparer.OrdinalIgnoreCase))
             return ToolResult.Fail("The resolved host is not on this tool's allow-list.");
 
         var client = _clients.CreateClient(HttpClientName);

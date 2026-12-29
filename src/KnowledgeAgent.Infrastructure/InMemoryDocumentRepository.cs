@@ -10,6 +10,12 @@ public sealed class InMemoryDocumentRepository(TimeProvider clock) : IDocumentRe
     private readonly ConcurrentDictionary<Guid, DocumentRecord> _documents = new();
     private readonly ConcurrentDictionary<Guid, DocumentGrant[]> _grants = new();
     private readonly object _gate = new();
+    private readonly List<(string TenantId, Guid DocumentId)> _vectorCleanups = [];
+
+    public IReadOnlyList<(string TenantId, Guid DocumentId)> VectorCleanups
+    {
+        get { lock (_gate) return _vectorCleanups.ToArray(); }
+    }
 
     public Task<IReadOnlyList<DocumentRecord>> ListReadableAsync(AccessScope scope, CancellationToken ct)
     {
@@ -132,6 +138,12 @@ public sealed class InMemoryDocumentRepository(TimeProvider clock) : IDocumentRe
             throw new KeyNotFoundException();
         _documents.TryRemove(id, out _);
         _grants.TryRemove(id, out _);
+        return Task.CompletedTask;
+    }
+
+    public Task EnqueueVectorCleanupAsync(string tenantId, Guid documentId, CancellationToken ct)
+    {
+        lock (_gate) _vectorCleanups.Add((tenantId, documentId));
         return Task.CompletedTask;
     }
 

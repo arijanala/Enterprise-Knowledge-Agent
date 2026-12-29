@@ -28,6 +28,10 @@ public sealed class PdfOptions
     public int OcrMaxDimension { get; set; } = 2400;
     /// <summary>Total OCR budget per document, including time waiting for the OCR slot.</summary>
     public int OcrTimeoutSeconds { get; set; } = 180;
+    /// <summary>Maximum number of pages OCR may process for one document.</summary>
+    public int OcrMaxPages { get; set; } = 20;
+    /// <summary>Per-page OCR timeout for the rasterizer and the text recognizer.</summary>
+    public int OcrPageTimeoutSeconds { get; set; } = 30;
     public string OcrLanguage { get; set; } = "eng";
     public string PdfToPpmPath { get; set; } = "pdftoppm";
     public string TesseractPath { get; set; } = "tesseract";
@@ -261,7 +265,7 @@ public sealed class ExternalToolOptions
     public string UrlTemplate { get; set; } = "";
     public string[] Parameters { get; set; } = [];
     public bool RequiresApproval { get; set; } = true;
-    /// <summary>Hosts the template may call. Empty admits only the template's own host.</summary>
+    /// <summary>Hosts the template may call. Must name at least one host explicitly.</summary>
     public string[] AllowedHosts { get; set; } = [];
 }
 

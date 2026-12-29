@@ -117,6 +117,87 @@ public sealed class ApprovalPolicyApiTests
         Assert.Equal("SEV-2", ticket.Severity);
     }
 
+    [Fact]
+    public async Task ExpiredApprovalCannotBeApprovedThroughTheApi()
+    {
+        using var factory = new TestWebApplicationFactory();
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"restart","action":"tool","tool":"restart_service","arguments":{"service":"payments-api"}}""");
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var started = await alice.PostAsJsonAsync("/api/agent/runs", new { goal = "restart payments-api" });
+        var waiting = await started.Content.ReadFromJsonAsync<RunDto>(Json);
+        Assert.Equal("WaitingForApproval", waiting!.Status);
+
+        // Age the stored request beyond the 72-hour decision window.
+        var approval = Assert.Single(factory.AgentRuns.Approvals);
+        await factory.AgentRuns.SaveApprovalAsync(approval with { CreatedAt = DateTimeOffset.UtcNow.AddHours(-73) }, default);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var decided = await admin.PostAsJsonAsync(
+            $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
+
+        Assert.Equal(HttpStatusCode.Conflict, decided.StatusCode);
+        Assert.Contains("expired", await decided.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        var stored = Assert.Single(factory.AgentRuns.Approvals);
+        Assert.Equal("Pending", stored.Decision.ToString());
+        var run = await factory.AgentRuns.GetRunAsync(waiting.Id, "tenant-a", default);
+        Assert.Equal("WaitingForApproval", run!.Status.ToString());
+    }
+
+    [Fact]
+    public async Task ApprovalRequestedUnderADifferentPolicyCannotBeApprovedThroughTheApi()
+    {
+        using var factory = new TestWebApplicationFactory();
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"restart","action":"tool","tool":"restart_service","arguments":{"service":"payments-api"}}""");
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var started = await alice.PostAsJsonAsync("/api/agent/runs", new { goal = "restart payments-api" });
+        var waiting = await started.Content.ReadFromJsonAsync<RunDto>(Json);
+        Assert.Equal("WaitingForApproval", waiting!.Status);
+
+        // Simulate a deployment that changed the approval policy after the request was stored.
+        var approval = Assert.Single(factory.AgentRuns.Approvals);
+        await factory.AgentRuns.SaveApprovalAsync(approval with { PolicyFingerprint = "old-policy-fingerprint" }, default);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var decided = await admin.PostAsJsonAsync(
+            $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
+
+        Assert.Equal(HttpStatusCode.Conflict, decided.StatusCode);
+        Assert.Contains("policy changed", await decided.Content.ReadAsStringAsync(), StringComparison.OrdinalIgnoreCase);
+        Assert.Equal("Pending", Assert.Single(factory.AgentRuns.Approvals).Decision.ToString());
+        Assert.Contains(factory.Audit.Entries, entry =>
+            entry.Action == "agent.approval.policy" && entry.Detail != null && entry.Detail.Contains("reason=policy_changed"));
+        Assert.Equal("WaitingForApproval",
+            (await factory.AgentRuns.GetRunAsync(waiting.Id, "tenant-a", default))!.Status.ToString());
+    }
+
+    [Fact]
+    public async Task ApprovalCannotBeDecidedAfterTheRunIsCancelledThroughTheApi()
+    {
+        using var factory = new TestWebApplicationFactory();
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"restart","action":"tool","tool":"restart_service","arguments":{"service":"payments-api"}}""");
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+        var started = await alice.PostAsJsonAsync("/api/agent/runs", new { goal = "restart payments-api" });
+        var waiting = await started.Content.ReadFromJsonAsync<RunDto>(Json);
+        Assert.Equal("WaitingForApproval", waiting!.Status);
+        var approval = Assert.Single(factory.AgentRuns.Approvals);
+
+        var cancelled = await alice.PostAsync($"/api/agent/runs/{waiting.Id}/cancel", null);
+        Assert.Equal(HttpStatusCode.OK, cancelled.StatusCode);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var decided = await admin.PostAsJsonAsync(
+            $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
+
+        Assert.Equal(HttpStatusCode.Conflict, decided.StatusCode);
+        var stored = Assert.Single(factory.AgentRuns.Approvals);
+        Assert.Equal("Rejected", stored.Decision.ToString());
+        Assert.Equal("Cancelled",
+            (await factory.AgentRuns.GetRunAsync(waiting.Id, "tenant-a", default))!.Status.ToString());
+    }
+
     private sealed record IncidentListDto(List<IncidentDto> Tickets);
 
     private sealed record IncidentDto(Guid Id, string Service, string Severity);

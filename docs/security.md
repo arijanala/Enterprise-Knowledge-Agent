@@ -58,16 +58,38 @@ Grants are read-only and tenant-scoped; an administrator reads across them withi
 design. Replacing grants writes the Qdrant ACL intent to the outbox in the same transaction, and
 deletion refuses a document that is mid-ingestion.
 
-Configured external HTTP tools escape their parameters, require every declared argument, accept
-only the template host unless `AllowedHosts` says otherwise, never follow redirects (automatic
+Configured external HTTP tools escape their parameters, require every declared argument, require a
+non-empty `AllowedHosts` allow-list (startup validation rejects an empty list and the runtime fails
+closed; the template host is never trusted implicitly), never follow redirects (automatic
 redirects are disabled and a 3xx response fails closed, so a redirect cannot reach loopback,
 private or cloud metadata addresses), read response bodies with a shared 1 MiB byte cap before
 parsing, and truncate the response before it reaches the model.
 
+The other outbound integration adapters (Jira, webhook, ticketing, telemetry, health, logs and
+Kubernetes) share the `integrations` HTTP client, which also disables automatic redirects and
+cookies; a 3xx response is treated as a failed integration call. The TEI reranker reads its
+response through the same bounded reader and falls back to BM25 on an oversized or malformed
+response.
+
+Ingestion re-checks the stored `SizeBytes` against `Ingestion:MaxFileBytes` before opening or
+reading the file. PDF OCR is bounded by `Pdf:OcrMaxPages` (default 20) and
+`Pdf:OcrPageTimeoutSeconds` (default 30); pages above the cap are not rendered and a slow page is
+recorded and skipped. PostgreSQL and Qdrant are not committed atomically: a failed batch triggers a
+best-effort point deletion, and a durable `DocumentVectorsCleanup` outbox message removes vectors
+whose document is missing or not `Ready` (ready documents are skipped).
+
 The optional Kubernetes adapter is read-only for `get_recent_deployments`. Its one write action,
 `scale_deployment`, requires approval, validates the deployment name, and bounds the replica count
-by `Integrations:Kubernetes:MaxReplicas`. It is registered only when the adapter is enabled, and
-startup validation requires an approval rule to cover it in the current environment.
+by `Integrations:Kubernetes:MaxReplicas`. Its scale message distinguishes a request the API
+accepted from a verified desired replica count; the reconciliation response is read with the
+shared byte cap, and an unreadable or oversized response is reported as unverified rather than as
+a failure. It is registered only when the adapter is enabled, and startup validation requires an
+approval rule to cover it in the current environment.
+
+An approval decision is accepted only while its correlated run is still non-terminal (`Running`,
+`WaitingForApproval` or `Queued`); recovery or cancellation that reaches the run first makes the
+approval non-decidable, and a decision already recorded is not overwritten as rejected when the
+run is later recovered. Long model and tool calls refresh the run lease while they execute.
 
 ### Approval policy rules
 

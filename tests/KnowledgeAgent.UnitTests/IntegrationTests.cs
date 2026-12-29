@@ -4,8 +4,11 @@ using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Domain;
+using KnowledgeAgent.Infrastructure;
 using KnowledgeAgent.Infrastructure.Integrations;
 using KnowledgeAgent.Infrastructure.Tools;
+using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -81,6 +84,43 @@ public sealed class IntegrationTests
         var deniedResult = await denied.InvokeAsync(new Dictionary<string, string> { ["service"] = "x" }, Context, default);
         Assert.False(deniedResult.Succeeded);
         Assert.Contains("allow-list", deniedResult.Observation);
+
+        var noHosts = new ExternalToolOptions
+        {
+            Name = "status_lookup",
+            Description = "Reads an external status page.",
+            UrlTemplate = "https://status.example.com/api/{service}",
+            Parameters = ["service"],
+            AllowedHosts = []
+        };
+        var unconfigured = new ConfigurableHttpTool(noHosts,
+            new StubFactory(handler), NullLogger<ConfigurableHttpTool>.Instance);
+        var unconfiguredResult = await unconfigured.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.False(unconfiguredResult.Succeeded);
+        Assert.Contains("allowed", unconfiguredResult.Observation, StringComparison.OrdinalIgnoreCase);
+        Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public void ExternalToolConfigurationRequiresANonEmptyAllowList()
+    {
+        var configuration = new Microsoft.Extensions.Configuration.ConfigurationBuilder()
+            .AddInMemoryCollection(new Dictionary<string, string?>
+            {
+                ["Integrations:ExternalTools:0:Name"] = "status_lookup",
+                ["Integrations:ExternalTools:0:Description"] = "Reads an external status page.",
+                ["Integrations:ExternalTools:0:UrlTemplate"] = "https://status.example.com/api/{service}",
+                ["Integrations:ExternalTools:0:Parameters:0"] = "service"
+            })
+            .Build();
+        var services = new ServiceCollection();
+        services.AddKnowledgeInfrastructure(configuration);
+        using var provider = services.BuildServiceProvider();
+
+        var error = Assert.Throws<OptionsValidationException>(() =>
+            provider.GetRequiredService<IOptions<IntegrationOptions>>().Value);
+        Assert.Contains("allowed host", error.Message, StringComparison.OrdinalIgnoreCase);
     }
 
     [Fact]
@@ -119,7 +159,8 @@ public sealed class IntegrationTests
         var result = await scaler.ScaleAsync("tenant-a", "payments-api", 4, default);
 
         Assert.True(result.Succeeded);
-        Assert.Contains("4 replica(s)", result.Message);
+        Assert.Contains("accepted the scale request", result.Message);
+        Assert.Contains("reports 4 desired replica(s)", result.Message);
         var request = Assert.Single(handler.Requests);
         Assert.Equal(HttpMethod.Patch, request.Method);
         Assert.Equal("https://k8s.example.com/apis/apps/v1/namespaces/ops/deployments/payments-api/scale",
@@ -132,6 +173,59 @@ public sealed class IntegrationTests
         Assert.False((await scaler.ScaleAsync("tenant-a", "payments-api", 11, default)).Succeeded);
         Assert.False((await scaler.ScaleAsync("tenant-a", "payments/../x", 2, default)).Succeeded);
         Assert.Single(handler.Requests);
+    }
+
+    [Fact]
+    public async Task KubernetesScaleReportsAcceptedRequestAndTheReturnedCountSeparately()
+    {
+        var mismatched = new RecordingHandler(_ => Json(HttpStatusCode.OK, """{"kind":"Scale","spec":{"replicas":2}}"""));
+        var scaler = new KubernetesWorkloadClient(new StubFactory(mismatched),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var result = await scaler.ScaleAsync("tenant-a", "payments-api", 4, default);
+
+        Assert.True(result.Succeeded);
+        Assert.Contains("accepted the scale request for 4 replica(s)", result.Message);
+        Assert.Contains("reports 2 desired replica(s)", result.Message);
+
+        var oversized = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(new string('a', IntegrationLimits.MaxResponseBytes + 1))
+        });
+        var unverified = new KubernetesWorkloadClient(new StubFactory(oversized),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var unverifiedResult = await unverified.ScaleAsync("tenant-a", "payments-api", 3, default);
+
+        Assert.True(unverifiedResult.Succeeded);
+        Assert.Contains("accepted the scale request", unverifiedResult.Message);
+        Assert.Contains("not verified", unverifiedResult.Message);
+        Assert.DoesNotContain("reports", unverifiedResult.Message);
+    }
+
+    [Fact]
+    public async Task KubernetesSetsAuthorizationOnEachRequestInsteadOfSharedDefaultHeaders()
+    {
+        var handler = new RecordingHandler(request => request.Method == HttpMethod.Get
+            ? Json(HttpStatusCode.OK, KubernetesDeploymentList())
+            : Json(HttpStatusCode.OK, """{"spec":{"replicas":2}}"""));
+        var factory = new SharedHttpClientFactory(handler);
+        var client = new KubernetesWorkloadClient(factory,
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        await client.ListRecentAsync("tenant-a", "payments-api", default);
+        await client.ScaleAsync("tenant-a", "payments-api", 2, default);
+
+        Assert.Equal(2, handler.Requests.Count);
+        Assert.All(handler.Requests, request =>
+        {
+            Assert.Equal("Bearer", request.Authorization!.Scheme);
+            Assert.Equal("k8s-token", request.Authorization.Parameter);
+        });
+        Assert.Null(factory.Client.DefaultRequestHeaders.Authorization);
     }
 
     [Fact]
@@ -795,6 +889,12 @@ public sealed class IntegrationTests
     private sealed class StubFactory(HttpMessageHandler handler) : IHttpClientFactory
     {
         public HttpClient CreateClient(string name) => new(handler, disposeHandler: false);
+    }
+
+    private sealed class SharedHttpClientFactory(HttpMessageHandler handler) : IHttpClientFactory
+    {
+        public HttpClient Client { get; } = new(handler, disposeHandler: false);
+        public HttpClient CreateClient(string name) => Client;
     }
 
     private sealed class RecordingPublisher : ITicketPublisher

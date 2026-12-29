@@ -189,6 +189,24 @@ purged. Document storage is untouched by this worker. An approval that expires i
 waiting run is failed, which gives the run a `CompletedAt`; `Retention:RunDays` then applies to it.
 Without expiry a waiting run would never be collected.
 
+### Open operational decisions
+
+These policies are intentionally left for operators or product owners; the defaults above are
+unchanged:
+
+- **Legal hold and retention exceptions.** Purges select by age only. Exempting specific audit
+events, documents or finished runs requires a durable hold flag and a matching purge filter;
+  there is no legal-hold feature today.
+- **Outbox dead-lettering.** Outbox messages are retried with backoff and attempts are counted, but
+  there is no automatic dead-letter queue or alert threshold. Operators should monitor outbox age
+  and attempt counts.
+- **Production `AllowedHosts`.** The shipped configuration keeps host filtering open for local
+  development; restrict `AllowedHosts` in production configuration or at the ingress/reverse
+  proxy. Configurable external tools are separate: they now require a non-empty
+  `Integrations:ExternalTools:*:AllowedHosts` list.
+- **CSP hardening.** The UI policy still allows `style-src 'unsafe-inline'`; `object-src` and CSP
+  reporting are not configured. Tighten these only after confirming rendered pages still work.
+
 ## Resilience
 
 Embedding and Qdrant HTTP clients use `Microsoft.Extensions.Http.Resilience` handlers with bounded
@@ -209,8 +227,9 @@ Set `Agent:QueueRuns=false` for inline execution (tests and small single-replica
 
 A host that dies mid-run would otherwise leave the row `Running` forever. The API hosts
 `AgentRunRecoveryWorker`, which sweeps every `Agent:RecoveryIntervalSeconds` and fails runs whose
-last save is older than `Agent:RunLeaseSeconds` as `run_interrupted`. The runner saves a heartbeat
-before each model call, so a live run is never mistaken for an abandoned one. Each recovered run
+last save is older than `Agent:RunLeaseSeconds` as `run_interrupted`. The runner refreshes the run
+lease periodically during long model and tool calls as well as before each call, so a live run is
+never mistaken for an abandoned one. Each recovered run
 gets one `agent.run.recovered` audit event (actor `system`, identifiers only) and is counted in
 `agent_runs_recovered_total`.
 
@@ -346,10 +365,12 @@ The `Integrations` section is disabled by default. When enabled:
 | `Integrations:Ticketing` | Reads open tickets from `{BaseUrl}/tickets` and creates tickets there after approval; replaces the local ticket store when enabled |
 | `Integrations:Telemetry` | Reads bounded read-only metrics, alerts or events from `{BaseUrl}/signals` for incident context |
 | `Integrations:Kubernetes` | Registers `get_recent_deployments` (read-only) and `scale_deployment` (approval, bounded) |
-| `Integrations:ExternalTools` | Registers read-only GET tools with a host allow-list and required arguments |
+| `Integrations:ExternalTools` | Registers read-only GET tools; each tool requires a non-empty `AllowedHosts` list and declared arguments |
 
 Outbound calls are not retried by the resilience pipeline (a retried POST would duplicate a ticket);
 failures are recorded in `agent_integration_calls_total{outcome="failed"}` and do not fail the run.
+The shared client disables automatic redirects (and cookies), so a 3xx response fails the call
+instead of following it to another host. Response bodies are read with the shared 1 MiB cap.
 
 ### Kubernetes adapter
 
