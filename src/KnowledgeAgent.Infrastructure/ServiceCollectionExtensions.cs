@@ -91,6 +91,16 @@ public static class ServiceCollectionExtensions
                             o.Logs.TimeoutSeconds is >= 1 and <= 30 &&
                             o.Logs.MaxLines is >= 1 and <= 200),
                 "The log reader is enabled without an absolute base URL, a valid timeout or a line limit.")
+            .Validate(o => !o.Ticketing.Enabled ||
+                           (Uri.TryCreate(o.Ticketing.BaseUrl, UriKind.Absolute, out _) &&
+                            o.Ticketing.TimeoutSeconds is >= 1 and <= 30 &&
+                            o.Ticketing.MaxTickets is >= 1 and <= 50),
+                "The ticketing integration is enabled without an absolute base URL, a valid timeout or a ticket limit.")
+            .Validate(o => !o.Telemetry.Enabled ||
+                           (Uri.TryCreate(o.Telemetry.BaseUrl, UriKind.Absolute, out _) &&
+                            o.Telemetry.TimeoutSeconds is >= 1 and <= 30 &&
+                            o.Telemetry.MaxSignals is >= 1 and <= 50),
+                "The telemetry integration is enabled without an absolute base URL, a valid timeout or a signal limit.")
             .Validate(o => !o.Kubernetes.Enabled ||
                            (Uri.TryCreate(o.Kubernetes.BaseUrl, UriKind.Absolute, out _) &&
                             !string.IsNullOrWhiteSpace(o.Kubernetes.Namespace) &&
@@ -190,6 +200,10 @@ public static class ServiceCollectionExtensions
         services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();
         services.AddScoped<IServiceHealthProbe, HttpServiceHealthProbe>();
         services.AddScoped<ILogReader, HttpLogReader>();
+        services.AddScoped<HttpTicketClient>();
+        services.AddScoped<ITicketReader>(sp => sp.GetRequiredService<HttpTicketClient>());
+        services.AddScoped<ITicketCreator>(sp => sp.GetRequiredService<HttpTicketClient>());
+        services.AddScoped<ITelemetryReader, HttpTelemetryReader>();
         services.AddScoped<KubernetesWorkloadClient>();
         services.AddScoped<IDeploymentReader>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());
         services.AddScoped<IDeploymentScaler>(sp => sp.GetRequiredService<KubernetesWorkloadClient>());

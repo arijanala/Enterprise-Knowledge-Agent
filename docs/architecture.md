@@ -55,6 +55,21 @@ Worker ──> PostgreSQL (ingestion queue, outbox, retention)
 `ResumeAsync` re-enters the loop after an approval decision. It applies the decision to the stored
 call before asking the model anything, so the model never gets to reinterpret an approved action.
 
+### Incident workflow
+
+1. `get_incident_context` builds one read-only snapshot: health and dependencies, open tickets,
+   telemetry signals, recent deployments and recent logs. Each section names its source and says
+   when it is disabled or unavailable.
+2. When `Integrations:Ticketing` is enabled, tickets come from the external adapter; a failed read
+   is reported as unavailable and the local ticket store is not used as a fallback. When
+   `Integrations:Telemetry` is enabled, signals come from the read-only telemetry endpoint; a failed
+   read is reported as unavailable. Missing data is never filled with invented values.
+3. If signals conflict, both observations remain in the context so the answer can explain the
+   uncertainty rather than treating one source as authoritative.
+4. Ticket creation (`create_incident_ticket`) is a privileged write. The runner applies the current
+   approval policy, stores the exact call and pauses; after approval it executes once, against the
+   external ticketing adapter when enabled or the local tracker otherwise.
+
 ### Decision protocol
 
 ```json
@@ -117,9 +132,10 @@ reloading the trajectory.
 | `search_runbooks` | no | Qdrant + PostgreSQL ACL recheck |
 | `get_service_health` | no | `service_health` |
 | `get_open_incidents` | no | `incident_tickets` |
-| `get_incident_context` | no | health catalog or live probe (with dependencies), `incident_tickets`, optional Kubernetes and log readers |
+| `get_incident_context` | no | health catalog or live probe (with dependencies), external ticketing or local tickets, optional telemetry, Kubernetes and log readers |
+| `get_open_incidents` | no | external ticketing reader when enabled, otherwise `incident_tickets` |
 | `get_recent_deployments` | no | Kubernetes API (read-only, when configured) |
-| `create_incident_ticket` | no | `incident_tickets` |
+| `create_incident_ticket` | **yes** | external ticketing creator when enabled, otherwise `incident_tickets` |
 | `restart_service` | **yes** | `service_health` (simulated restart) |
 | `scale_deployment` | **yes** | Kubernetes scale subresource (bounded, reversible, when configured) |
 
@@ -176,7 +192,8 @@ latency, guardrail steps by reason, approvals requested and decided, and approva
 Traces cover one `agent.run` span with child `agent.model` and `agent.tool` spans, carrying only the
 run id, outcome, step count, prompt version, model name and tool name. Gauges expose the
 cross-tenant pending approval count, running run count and age of the oldest running run.
-`agent.delegations` and `agent.integration.calls` cover specialists and outbound integrations.
+`agent.delegations` and `agent.integration.calls` cover specialists and outbound integrations; the
+integration metric carries `provider="ticketing"` (`list`/`create`) and `provider="telemetry"` (`read`).
 
 ## Prompts
 

@@ -6,19 +6,24 @@ using KnowledgeAgent.Domain;
 namespace KnowledgeAgent.Infrastructure.Tools;
 
 /// <summary>
-/// One read-only snapshot for an incident: health with dependencies, open tickets, recent
-/// deployments and recent logs. A section whose integration is disabled or unavailable says so, so
-/// missing data is never read as a clean bill of health.
+/// One read-only snapshot for an incident: health with dependencies, open tickets, telemetry
+/// signals, recent deployments and recent logs. A section whose integration is disabled or
+/// unavailable says so, so missing data is never read as a clean bill of health. When external
+/// ticketing is enabled the local ticket store is not used as a fallback.
 /// </summary>
 public sealed class GetIncidentContextTool(
     IServiceHealthStore services,
     IServiceHealthProbe probe,
     IIncidentTicketStore tickets,
+    ITicketReader ticketing,
+    ITelemetryReader telemetry,
     IDeploymentReader deployments,
     ILogReader logs) : IAgentTool
 {
     private const int MaxObservationChars = 3600;
     private const int MaxIncidentLines = 5;
+    private const int MaxTelemetryLines = 8;
+    private const int MaxTelemetryLineChars = 260;
     private const int MaxDeploymentLines = 5;
     private const int MaxLogLines = 12;
     private const int MaxLogLineChars = 240;
@@ -26,7 +31,7 @@ public sealed class GetIncidentContextTool(
     public ToolDescriptor Descriptor { get; } = new(
         "get_incident_context",
         "Build one incident context for a service: current health and dependencies, open incident " +
-        "tickets, recent deployments and recent logs when configured.",
+        "tickets, telemetry signals, recent deployments and recent logs when configured.",
         [new ToolParameter("service", "string", "Service name such as payments-api.")],
         RequiresApproval: false);
 
@@ -49,18 +54,39 @@ public sealed class GetIncidentContextTool(
         else
             builder.AppendLine("Health: unknown service; no status is stored for it.");
 
-        var open = await tickets.ListAsync(context.TenantId, service, "open", MaxIncidentLines + 1, ct);
-        if (open.Count == 0)
-            builder.AppendLine("Open incidents: none.");
+        if (!ticketing.Enabled)
+        {
+            var open = await tickets.ListAsync(context.TenantId, service, "open", MaxIncidentLines + 1, ct);
+            if (open.Count == 0)
+                builder.AppendLine("Open incidents: none.");
+            else
+            {
+                builder.AppendLine($"Open incidents (source: local catalog, newest {Math.Min(open.Count, MaxIncidentLines)}):");
+                foreach (var ticket in open.Take(MaxIncidentLines))
+                    builder.AppendLine(
+                        $"  {ticket.Reference} [{ticket.Severity}] {ticket.Status}: {ticket.Summary} " +
+                        $"(opened {ticket.CreatedAt:u})");
+                if (open.Count > MaxIncidentLines)
+                    builder.AppendLine("  (more open incidents exist)");
+            }
+        }
         else
         {
-            builder.AppendLine($"Open incidents (newest {Math.Min(open.Count, MaxIncidentLines)}):");
-            foreach (var ticket in open.Take(MaxIncidentLines))
-                builder.AppendLine(
-                    $"  {ticket.Reference} [{ticket.Severity}] {ticket.Status}: {ticket.Summary} " +
-                    $"(opened {ticket.CreatedAt:u})");
-            if (open.Count > MaxIncidentLines)
-                builder.AppendLine("  (more open incidents exist)");
+            var open = await ticketing.ListOpenAsync(context.TenantId, service, ct);
+            if (open is null)
+                builder.AppendLine("Open incidents: ticketing is unavailable; no ticket data was read.");
+            else if (open.Count == 0)
+                builder.AppendLine("Open incidents (source: ticketing): none.");
+            else
+            {
+                builder.AppendLine($"Open incidents (source: ticketing, newest {Math.Min(open.Count, MaxIncidentLines)}):");
+                foreach (var ticket in open.Take(MaxIncidentLines))
+                    builder.AppendLine(
+                        $"  {ticket.Reference} [{ticket.Severity}] {ticket.Status}: {ticket.Summary}" +
+                        (ticket.CreatedAt is null ? "" : $" (opened {ticket.CreatedAt:u})"));
+                if (open.Count > MaxIncidentLines)
+                    builder.AppendLine("  (more open incidents exist)");
+            }
         }
 
         if (!deployments.Enabled)
@@ -81,6 +107,31 @@ public sealed class GetIncidentContextTool(
                         $"({deployment.ReadyReplicas}/{deployment.DesiredReplicas} ready), " +
                         $"image {deployment.Image}" +
                         (deployment.UpdatedAt is null ? "" : $", updated {deployment.UpdatedAt:u}"));
+            }
+        }
+
+        if (!telemetry.Enabled)
+            builder.AppendLine("Telemetry: telemetry collection is not enabled.");
+        else
+        {
+            var signals = await telemetry.ReadRecentAsync(context.TenantId, service, ct);
+            if (signals is null)
+                builder.AppendLine("Telemetry: unavailable; no telemetry signals were read.");
+            else if (signals.Count == 0)
+                builder.AppendLine("Telemetry (source: telemetry): none reported.");
+            else
+            {
+                builder.AppendLine("Telemetry (source: telemetry):");
+                foreach (var signal in signals.Take(MaxTelemetryLines))
+                {
+                    var text = $"  [{signal.Kind}] {signal.Name}: {signal.Status}";
+                    if (!string.IsNullOrWhiteSpace(signal.Value)) text += $" {signal.Value}";
+                    if (!string.IsNullOrWhiteSpace(signal.Summary)) text += $" — {signal.Summary}";
+                    if (signal.ObservedAt is not null) text += $" (observed {signal.ObservedAt:u})";
+                    builder.AppendLine(Truncate(text, MaxTelemetryLineChars));
+                }
+                if (signals.Count > MaxTelemetryLines)
+                    builder.AppendLine($"  (showing the newest {MaxTelemetryLines} signals)");
             }
         }
 

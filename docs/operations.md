@@ -342,6 +342,8 @@ The `Integrations` section is disabled by default. When enabled:
 | `Integrations:TicketWebhook` | Posts an `incident.created` event to a chat or paging webhook |
 | `Integrations:Health` | Reads live status and optional dependencies from `{BaseUrl}/{service}` and falls back to the catalog |
 | `Integrations:Logs` | Reads recent log lines from `{BaseUrl}/{service}` for incident context |
+| `Integrations:Ticketing` | Reads open tickets from `{BaseUrl}/tickets` and creates tickets there after approval; replaces the local ticket store when enabled |
+| `Integrations:Telemetry` | Reads bounded read-only metrics, alerts or events from `{BaseUrl}/signals` for incident context |
 | `Integrations:Kubernetes` | Registers `get_recent_deployments` (read-only) and `scale_deployment` (approval, bounded) |
 | `Integrations:ExternalTools` | Registers read-only GET tools with a host allow-list and required arguments |
 
@@ -381,3 +383,137 @@ model.
 When the endpoint fails, times out or returns another shape, the section reports logs as
 unavailable and the metric `provider="logs"` records the failed read. The reader is read-only, is
 not retried, and registers no extra tool.
+
+### Ticketing and telemetry adapters
+
+Both adapters are disabled by default, so the offline demo keeps using the local ticket store and
+reports telemetry as not enabled. Enable them with server configuration; tokens belong in the
+secret store or environment variables such as `Integrations__Ticketing__Token`, never in
+source-controlled files.
+
+Local development (offline demo defaults):
+
+```json
+"Integrations": {
+  "Ticketing": {
+    "Enabled": false,
+    "BaseUrl": "",
+    "TimeoutSeconds": 5,
+    "MaxTickets": 10
+  },
+  "Telemetry": {
+    "Enabled": false,
+    "BaseUrl": "",
+    "TimeoutSeconds": 5,
+    "MaxSignals": 10
+  }
+}
+```
+
+Local development against stub or mock HTTP services:
+
+```json
+"Integrations": {
+  "Ticketing": {
+    "Enabled": true,
+    "BaseUrl": "http://localhost:9100/",
+    "TimeoutSeconds": 5,
+    "MaxTickets": 10
+  },
+  "Telemetry": {
+    "Enabled": true,
+    "BaseUrl": "http://localhost:9200/",
+    "TimeoutSeconds": 5,
+    "MaxSignals": 10
+  }
+}
+```
+
+Production-like environment (token left empty in the file and supplied by the secret store):
+
+```json
+"Integrations": {
+  "Ticketing": {
+    "Enabled": true,
+    "BaseUrl": "https://tickets.example.internal/",
+    "Token": "",
+    "TimeoutSeconds": 5,
+    "MaxTickets": 20
+  },
+  "Telemetry": {
+    "Enabled": true,
+    "BaseUrl": "https://telemetry.example.internal/",
+    "Token": "",
+    "TimeoutSeconds": 5,
+    "MaxSignals": 12
+  }
+},
+"Agent": {
+  "ApprovalEnvironment": "production",
+  "ApprovalRules": [
+    {
+      "Tool": "create_incident_ticket",
+      "Environment": "production",
+      "Action": "require_approval"
+    },
+    {
+      "Tool": "scale_deployment",
+      "Environment": "production",
+      "Action": "require_approval",
+      "MaxReplicas": 6,
+      "MaxScaleUpDelta": 2,
+      "AllowedDeployments": ["payments-api"]
+    }
+  ]
+}
+```
+
+Startup validation rejects an enabled ticketing or telemetry adapter without an absolute `BaseUrl`,
+`TimeoutSeconds` in 1..30 and a limit (`MaxTickets` or `MaxSignals`) in 1..50. Outbound calls are not
+retried by the resilience pipeline.
+
+#### Ticketing adapter
+
+`Integrations:Ticketing:Enabled` (default `false`) registers `HttpTicketClient`:
+
+- **Read:** `GET {BaseUrl}/tickets?status=open&service={service}` returns
+  `{"tickets":[{"reference":"OPS-42","service":"payments-api","severity":"SEV-2","status":"open","summary":"Checkout 503s","createdAt":"2026-12-28T09:00:00Z"}]}`.
+  The adapter caps the list at `MaxTickets` and truncates each field. When this integration is
+  enabled, `get_incident_context` and `get_open_incidents` read from it instead of the local
+  `incident_tickets` store.
+- **Create:** `POST {BaseUrl}/tickets` with JSON
+  `{"service":"...","severity":"...","summary":"...","requestedBy":"...","tenant":"..."}` and expects
+  `{"reference":"OPS-42"}`. This is called only through `create_incident_ticket`, which is privileged
+  and runs only after approval. The adapter sends an optional bearer `Token`.
+- **Permissions:** the token needs read-ticket access for the configured service/project and
+  create-ticket access; least privilege is one project or queue. `BaseUrl` must be reachable from the
+  API and worker.
+- **Failure behavior:** a non-success status, timeout, malformed JSON or missing reference is treated
+  as unavailable. `get_incident_context` prints `Open incidents: ticketing is unavailable; no ticket
+  data was read.` and never falls back to local rows. A failed create returns a failed tool result
+  with no local ticket and no invented reference. Metrics record `provider="ticketing"` with
+  `operation="list"` or `operation="create"` and outcome.
+
+`create_incident_ticket` always requires human approval, independent of ticketing configuration. A
+policy rule can set `Action: "disable"` for `create_incident_ticket` in stricter environments; there
+is no rule action that bypasses approval.
+
+#### Telemetry adapter
+
+`Integrations:Telemetry:Enabled` (default `false`) registers the read-only `HttpTelemetryReader`.
+`GET {BaseUrl}/signals?service={service}` returns:
+
+```json
+{"signals":[{"kind":"alert","name":"HighErrorRate","status":"firing","value":"4.1%","summary":"5xx above threshold","observedAt":"2026-12-28T09:25:00Z"}]}
+```
+
+The adapter caps the list at `MaxSignals` and truncates each field. `get_incident_context` shows the
+section as `Telemetry (source: telemetry):` with one line per signal, or
+`Telemetry: unavailable; no telemetry signals were read.` on any non-success status, timeout,
+malformed response or missing `signals` array. An empty array is reported as `none reported`, not as
+healthy. The token needs read-only access to the metrics, alerts or events endpoint. When disabled,
+the section says `Telemetry: telemetry collection is not enabled.` Metrics record
+`provider="telemetry"`, `operation="read"` and outcome.
+
+The whole incident context observation is capped before it reaches the model, so large ticket or
+signal responses cannot exceed the `Agent:MaxObservationChars` budget.

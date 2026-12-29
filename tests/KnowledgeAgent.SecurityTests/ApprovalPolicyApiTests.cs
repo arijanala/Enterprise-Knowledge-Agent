@@ -84,8 +84,43 @@ public sealed class ApprovalPolicyApiTests
         Assert.Contains("policy=allowed", audit.Detail);
     }
 
+    [Fact]
+    public async Task TicketCreationWaitsForApprovalBeforeWriting()
+    {
+        using var factory = new TestWebApplicationFactory();
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"open a ticket","action":"tool","tool":"create_incident_ticket","arguments":{"service":"payments-api","summary":"Elevated 503 rate","severity":"SEV-2"}}""");
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"done","action":"answer","answer":"Ticket recorded."}""");
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+
+        var started = await alice.PostAsJsonAsync("/api/agent/runs", new { goal = "open a ticket for payments-api" });
+        var waiting = await started.Content.ReadFromJsonAsync<RunDto>(Json);
+
+        Assert.Equal("WaitingForApproval", waiting!.Status);
+        var before = await alice.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=open", Json);
+        Assert.Empty(before!);
+
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+        var approval = Assert.Single((await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json))!);
+        Assert.Equal("create_incident_ticket", approval.ToolName);
+        Assert.Contains("Creates an incident ticket", approval.Impact);
+        Assert.False(approval.Reversible);
+
+        var decided = await admin.PostAsJsonAsync(
+            $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
+        Assert.Equal(HttpStatusCode.OK, decided.StatusCode);
+
+        var after = await alice.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=open", Json);
+        var ticket = Assert.Single(after!);
+        Assert.Equal("payments-api", ticket.Service);
+        Assert.Equal("SEV-2", ticket.Severity);
+    }
+
+    private sealed record IncidentDto(Guid Id, string Service, string Severity);
+
     private sealed record RunDto(Guid Id, string Status);
     private sealed record ApprovalDto(
         Guid Id, Guid RunId, string ToolName, string PolicyEnvironment, string PolicyRule,
-        string PolicySummary, bool PolicyAllowed);
+        string PolicySummary, bool PolicyAllowed, string Impact, bool Reversible);
 }

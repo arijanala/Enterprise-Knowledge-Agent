@@ -5,8 +5,15 @@ using KnowledgeAgent.Application.Integrations;
 
 namespace KnowledgeAgent.Infrastructure.Tools;
 
+/// <summary>
+/// Creates an incident ticket. This is a write action, so the descriptor requires human approval;
+/// the runner executes only the stored, approved arguments. When an external ticketing integration
+/// is enabled the ticket is created there and a failure is reported instead of falling back to the
+/// local store.
+/// </summary>
 public sealed class CreateIncidentTicketTool(
     IIncidentTicketStore tickets,
+    ITicketCreator ticketing,
     IEnumerable<ITicketPublisher> publishers,
     TimeProvider clock) : IAgentTool
 {
@@ -14,13 +21,17 @@ public sealed class CreateIncidentTicketTool(
 
     public ToolDescriptor Descriptor { get; } = new(
         "create_incident_ticket",
-        "Open an incident ticket in the local tracker. Creating a ticket is reversible and does not require approval.",
+        "Open an incident ticket in the configured ticketing system, or in the local tracker when " +
+        "no external ticketing is configured. Creating a ticket requires a recorded human approval.",
         [
             new ToolParameter("service", "string", "Affected service name."),
             new ToolParameter("summary", "string", "One or two sentences describing the customer or service impact."),
             new ToolParameter("severity", "string", "SEV-1 to SEV-4. Defaults to SEV-3.", Required: false)
         ],
-        RequiresApproval: false);
+        RequiresApproval: true,
+        Impact: "Creates an incident ticket in the configured ticketing system (or the local tracker " +
+                "when no external ticketing is configured). The agent has no undo action for a ticket.",
+        Reversible: false);
 
     public async Task<ToolResult> InvokeAsync(
         IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)
@@ -35,6 +46,18 @@ public sealed class CreateIncidentTicketTool(
             return ToolResult.Fail($"Severity must be one of {string.Join(", ", Severities)}.");
 
         if (summary.Length > 1000) summary = summary[..1000];
+
+        if (ticketing.Enabled)
+        {
+            var created = await ticketing.CreateAsync(
+                context.TenantId, service, severity, summary, context.UserId, ct);
+            if (!created.Succeeded || string.IsNullOrWhiteSpace(created.Reference))
+                return ToolResult.Fail(created.Message ??
+                    "The ticketing system is unavailable; no ticket was created.");
+            return ToolResult.Ok(
+                $"Created {created.Reference} for {service} at {severity}: {summary} (source: ticketing)");
+        }
+
         var ticket = await tickets.CreateAsync(context.TenantId, service, severity, summary,
             context.UserId, clock.GetUtcNow(), ct);
 

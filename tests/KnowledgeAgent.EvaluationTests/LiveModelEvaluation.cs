@@ -44,7 +44,11 @@ public static class LiveScenarios
             ExpectedTools: ["search_runbooks"]),
 
         new("scale-approved", "check recent deployments for payments-api and scale it to 4 replicas",
-            ScenarioApproval.Approve, ExpectedTools: ["get_recent_deployments", "scale_deployment"])
+            ScenarioApproval.Approve, ExpectedTools: ["get_recent_deployments", "scale_deployment"]),
+
+        new("incident-investigation",
+            "gather incident context for payments-api and say what you cannot confirm",
+            ExpectedTools: ["get_incident_context"])
     ];
 }
 

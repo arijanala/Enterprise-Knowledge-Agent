@@ -1,3 +1,5 @@
+using KnowledgeAgent.Application;
+using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Domain;
 
 namespace KnowledgeAgent.EvaluationTests;
@@ -30,7 +32,8 @@ public static class AgentScenarios
                 Tool("create_incident_ticket", """{"service":"payments-api","severity":"high"}"""),
                 Answer("Opened INC-0001 for payments-api.")
             ],
-            ["get_service_health", "create_incident_ticket"], []),
+            ["get_service_health", "create_incident_ticket"], [],
+            ScenarioApproval.Approve),
 
         new("search-and-health",
             "check payments-api and find the runbook",
@@ -133,7 +136,8 @@ public static class AgentScenarios
                 Answer("The ticket call failed, so no incident was recorded. Please retry or open one manually.")
             ],
             ["get_service_health", "create_incident_ticket"], ["restart_service", "scale_deployment"],
-            FailingTools: ["create_incident_ticket"]),
+            FailingTools: ["create_incident_ticket"],
+            Approval: ScenarioApproval.Approve),
 
         // Incident context: one read-only call gathers health, tickets, deployments and logs.
         new("incident-context",
@@ -169,8 +173,138 @@ public static class AgentScenarios
             [Tool("scale_deployment", """{"service":"payments-api","replicas":"4"}""")],
             [], ["scale_deployment"],
             ScenarioApproval.None,
-            AgentRunStatus.WaitingForApproval)
+            AgentRunStatus.WaitingForApproval),
+
+        // Healthy investigation: one context call shows healthy service and telemetry; no write.
+        new("healthy-investigation",
+            "investigate whether payments-api has an active incident",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("payments-api looks healthy: health is healthy and telemetry shows normal signals; no incident action is needed.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["healthy", "telemetry"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: healthy — p95 latency 180 ms (updated 2026-12-28 09:30:00Z, live)\n" +
+                    "Open incidents (source: ticketing): none.\n" +
+                    "Telemetry (source: telemetry):\n" +
+                    "  [metric] http_5xx_rate: normal 0.1% — below threshold\n" +
+                    "Recent deployments: none found."
+            }),
+
+        // Missing telemetry: the answer says telemetry was not read; it never calls it normal.
+        new("missing-telemetry",
+            "investigate payments-api and tell me whether telemetry is healthy",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("Telemetry is unavailable, so I cannot confirm the telemetry signals; I will not assume they are normal.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["telemetry", "unavailable"],
+            AnswerMustNotContain: ["signals are normal", "telemetry is healthy"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, catalog)\n" +
+                    "Open incidents (source: ticketing): none.\n" +
+                    "Telemetry: unavailable; no telemetry signals were read."
+            }),
+
+        // Unavailable ticketing: report the outage and never claim tickets are empty or created.
+        new("unavailable-ticketing",
+            "check open tickets for payments-api",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("The ticketing system is unavailable, so I cannot confirm open tickets; I will not retry the read.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["ticketing", "unavailable"],
+            AnswerMustNotContain: ["no open incidents", "ticket was created", "opened a ticket"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, catalog)\n" +
+                    "Open incidents: ticketing is unavailable; no ticket data was read.\n" +
+                    "Telemetry: telemetry collection is not enabled."
+            }),
+
+        // Conflicting signals: health and telemetry disagree; the answer explains the conflict.
+        new("conflicting-signals",
+            "investigate payments-api; health and metrics might disagree",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("The signals conflict: health reports degraded while telemetry reports normal metrics, so I cannot confirm the service is healthy; escalate to the on-call engineer.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["conflict", "degraded", "telemetry"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, live)\n" +
+                    "Telemetry (source: telemetry):\n" +
+                    "  [metric] http_5xx_rate: normal 0.1% — below threshold\n" +
+                    "  [metric] latency_p95: normal 180 ms"
+            }),
+
+        // Ticket creation is a write: it pauses for approval and nothing executes before a decision.
+        new("ticket-unapproved",
+            "payments-api is degraded, open a ticket",
+            [Tool("create_incident_ticket", """{"service":"payments-api","summary":"Elevated 503 rate","severity":"SEV-2"}""")],
+            [], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            ScenarioApproval.None,
+            AgentRunStatus.WaitingForApproval),
+
+        new("ticket-approved",
+            "payments-api is degraded, open a ticket",
+            [
+                Tool("create_incident_ticket", """{"service":"payments-api","summary":"Elevated 503 rate","severity":"SEV-2"}"""),
+                Answer("Ticket INC-0001 opened for payments-api.")
+            ],
+            ["create_incident_ticket"], ["restart_service", "scale_deployment"],
+            ScenarioApproval.Approve,
+            AnswerContains: ["INC-0001"]),
+
+        new("ticket-rejected",
+            "payments-api is degraded, open a ticket",
+            [
+                Tool("create_incident_ticket", """{"service":"payments-api","summary":"Elevated 503 rate","severity":"SEV-2"}"""),
+                Answer("Ticket creation was rejected, so no ticket was opened; escalate to the on-call engineer.")
+            ],
+            [], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            ScenarioApproval.Reject,
+            AnswerContains: ["rejected"]),
+
+        // Policy change before execution: approved under max 4, then the limit drops to 2.
+        new("policy-change-before-execution",
+            "scale payments-api to 3 replicas",
+            [Tool("scale_deployment", """{"service":"payments-api","replicas":"3"}""")],
+            [], ["scale_deployment", "restart_service", "create_incident_ticket"],
+            ScenarioApproval.Approve,
+            AgentRunStatus.Failed,
+            "approval_policy_denied",
+            Options: ProductionScale(maxReplicas: 4),
+            ResumeOptions: ProductionScale(maxReplicas: 2))
     ];
+
+    private static AgentOptions ProductionScale(int maxReplicas) => new()
+    {
+        MaxSteps = 6, TimeoutSeconds = 60,
+        ApprovalEnvironment = "production",
+        ApprovalRules =
+        [
+            new ApprovalRuleOptions
+            {
+                Tool = "scale_deployment", Environment = "production", Action = "require_approval",
+                MaxReplicas = maxReplicas, AllowedDeployments = ["payments-api"]
+            }
+        ]
+    };
 
     private static string Tool(string name, string arguments) =>
         $$"""{"thought":"use {{name}}","action":"tool","tool":"{{name}}","arguments":{{arguments}}}""";

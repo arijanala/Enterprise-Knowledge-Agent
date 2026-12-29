@@ -32,6 +32,39 @@ public sealed class ApprovalRulesTests
         "search_runbooks", "Search runbooks.", [new ToolParameter("query", "string", "query")], false);
 
     [Fact]
+    public void TicketCreationIsPrivilegedByDefaultAndCanBeDisabledByRule()
+    {
+        var ticket = new ToolDescriptor(
+            "create_incident_ticket", "Create a ticket.",
+            [new ToolParameter("service", "string", "service"), new ToolParameter("summary", "string", "summary")],
+            true);
+        var arguments = new Dictionary<string, string>
+        {
+            ["service"] = "payments-api", ["summary"] = "Elevated 503 rate"
+        };
+        var defaultOptions = new AgentOptions { ApprovalEnvironment = "development" };
+        var allowed = ApprovalRules.Evaluate(defaultOptions, new IntegrationOptions(), ticket, arguments);
+        Assert.True(allowed.Allowed);
+        Assert.True(allowed.RequiresApproval);
+        Assert.Equal("default", allowed.Rule);
+
+        var disabledOptions = new AgentOptions
+        {
+            ApprovalEnvironment = "production",
+            ApprovalRules =
+            [
+                new ApprovalRuleOptions
+                {
+                    Tool = "create_incident_ticket", Environment = "production", Action = "disable"
+                }
+            ]
+        };
+        var disabled = ApprovalRules.Evaluate(disabledOptions, new IntegrationOptions(), ticket, arguments);
+        Assert.False(disabled.Allowed);
+        Assert.Contains("disabled by approval policy", disabled.Reason);
+    }
+
+    [Fact]
     public void DefaultPolicyRequiresApprovalWithNoExtraLimits()
     {
         var options = new AgentOptions { ApprovalEnvironment = "development" };

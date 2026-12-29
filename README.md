@@ -32,8 +32,10 @@ at a human approval gate before any privileged action.
 | Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
 | Incident queue visible outside a run transcript | `incident_tickets`, `GET /api/incidents`, UI `/Incidents` |
 | Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
-| Outbound integrations: Jira, webhook, live health probe, log reader, configured HTTP tools | `Infrastructure/Integrations/` |
-| Incident context snapshot: health with dependencies, open tickets, deployments and logs | `Infrastructure/Tools/GetIncidentContextTool.cs`, `Infrastructure/Integrations/HttpLogReader.cs` |
+| Outbound integrations: Jira, webhook, live health probe, log reader, ticketing, telemetry, configured HTTP tools | `Infrastructure/Integrations/` |
+| Incident context snapshot: health with dependencies, open tickets, telemetry signals, deployments and logs | `Infrastructure/Tools/GetIncidentContextTool.cs`, `Infrastructure/Integrations/HttpLogReader.cs` |
+| Real ticketing adapter: read open tickets for context and create one only after approval | `Infrastructure/Integrations/HttpTicketClient.cs`, `Integrations:Ticketing` |
+| Read-only telemetry signals (metrics, alerts, events) with explicit source and availability | `Infrastructure/Integrations/HttpTelemetryReader.cs`, `Integrations:Telemetry` |
 | Real read-only Kubernetes deployment lookup and one bounded scale action behind approval | `Infrastructure/Integrations/KubernetesWorkloadClient.cs`, tools `get_recent_deployments` / `scale_deployment` |
 | Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
@@ -43,10 +45,27 @@ A tenant's `payments-api` is degraded. An engineer types a goal into the workspa
 
 > "payments-api is returning 503s. Find the runbook, check the service, and open a ticket."
 
-The agent searches the runbook corpus, reads service health, and opens an incident ticket. When it
-decides to restart the service, the run pauses: `restart_service` is privileged. An administrator
-sees the request in the approval inbox, with the exact arguments, and approves or rejects it. Only
-then does the stored call execute — once. The whole trajectory is visible in the run timeline.
+The agent searches the runbook corpus, reads service health and incident context, and requests an
+incident ticket. Because `create_incident_ticket` is a write action, the run pauses: an administrator
+sees the request in the approval inbox, with the exact arguments, policy and evidence, and approves
+or rejects it. Only then does the stored call execute — once. If the agent later decides to restart
+the service, `restart_service` pauses for its own approval too. The whole trajectory is visible in
+the run timeline.
+
+## Incident workflow demo
+
+Try a goal such as:
+
+> "Investigate payments-api 503s: gather incident context, tell me what you cannot confirm, and propose a ticket if impact is confirmed."
+
+The agent calls `get_incident_context`. The observation labels every source: health (live or catalog),
+tickets (external ticketing when enabled, otherwise the local tracker), telemetry, deployments and
+logs. Disabled or failed sources say so (for example `Telemetry: unavailable; no telemetry signals
+were read.`), so uncertainty stays visible. If health and telemetry disagree, the agent explains the
+conflict instead of picking the convenient signal. When it proposes the controlled next step —
+`create_incident_ticket` — the run parks in `WaitingForApproval` until a second person approves;
+a rejection or a policy change before execution leaves no ticket behind. See
+[docs/runbook.md](docs/runbook.md) for the walkthrough.
 
 ## Architecture
 
@@ -175,6 +194,8 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Allow-list** — `Agent:AllowedTools` can disable tools per environment.
 - **Required arguments** — validated before invocation.
 - **Approval gate** — privileged tools pause the run and store the exact arguments and their hash.
+  `create_incident_ticket` is privileged like `restart_service` and `scale_deployment`, so ticket
+  creation always goes through approval, expiry, four-eyes and execution-time re-checks.
 - **Policy rules by environment** — `Agent:ApprovalRules` can disable a privileged tool or apply
   stricter limits per environment (maximum replicas, maximum scale-up delta, allowed deployments).
   Rules are matched server-side and fail closed when configuration is invalid or missing for an
@@ -201,8 +222,9 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 
 ## Evaluation
 
-`tests/KnowledgeAgent.EvaluationTests` runs eighteen labelled trajectories through the **real** agent
-loop with a scripted model and recording tools, then reports:
+`tests/KnowledgeAgent.EvaluationTests` runs 26 labelled trajectories through the **real** agent
+loop with a scripted model and recording tools, including healthy investigation, missing telemetry,
+unavailable ticketing, conflicting signals, ticket approval and policy-change denial, then reports:
 
 - success rate (expected status and failure reason),
 - tool-selection accuracy (expected tools called, forbidden tools not called),
@@ -218,8 +240,12 @@ check that its free-form planning stays inside the gate; it is skipped unless
 
 - `restart_service` records a restart timestamp in the service catalog; it does not touch real
   infrastructure.
-- Incident tickets are rows in PostgreSQL, not calls to ServiceNow or Jira.
+- Incident tickets are rows in PostgreSQL when `Integrations:Ticketing` is disabled; Jira or the
+  configured webhook can mirror them. When ticketing is enabled, reads and creation go to the
+  external adapter and an outage is reported as unavailable instead of falling back to local rows.
 - Service health is seeded demo data.
+- Telemetry signals come from the external endpoint only when `Integrations:Telemetry` is enabled;
+  disabled or unavailable telemetry is reported as such.
 - Runbooks are embedded resources seeded through the real ingestion path into PostgreSQL and Qdrant.
 - The Kubernetes adapter reads a real Kubernetes API and runs the approved `scale_deployment` call
   only when `Integrations:Kubernetes:Enabled` is true. Disabled is the default, so the offline demo

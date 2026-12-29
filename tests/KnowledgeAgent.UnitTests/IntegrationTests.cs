@@ -281,6 +281,8 @@ public sealed class IntegrationTests
             new StubServiceStore(health),
             new StubProbe(enabled: false),
             new StubTicketStore([ticket]),
+            new StubTicketingReader(false),
+            new StubTelemetry(false),
             new StubDeployments(true, [new DeploymentInfo("payments-api", "payments:1.4.2", 3, 2, "Progressing", now)]),
             new StubLogs(true, ["2026-12-28T09:20:00Z ERROR 503 checkout", "2026-12-28T09:19:00Z WARN retry"]));
 
@@ -297,15 +299,18 @@ public sealed class IntegrationTests
 
         var offline = new GetIncidentContextTool(
             new StubServiceStore(health), new StubProbe(false), new StubTicketStore(),
+            new StubTicketingReader(false), new StubTelemetry(false),
             new StubDeployments(false), new StubLogs(false));
         var offlineResult = await offline.InvokeAsync(
             new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
         Assert.True(offlineResult.Succeeded);
         Assert.Contains("Kubernetes lookup is not enabled", offlineResult.Observation);
         Assert.Contains("log collection is not enabled", offlineResult.Observation);
+        Assert.Contains("Telemetry: telemetry collection is not enabled.", offlineResult.Observation);
 
         var unavailable = new GetIncidentContextTool(
             new StubServiceStore(health), new StubProbe(false), new StubTicketStore(),
+            new StubTicketingReader(false), new StubTelemetry(false),
             new StubDeployments(true), new StubLogs(true));
         var unavailableResult = await unavailable.InvokeAsync(
             new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
@@ -317,10 +322,52 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task IncidentContextUsesExternalTicketingAndTelemetryAndNeverFallsBack()
+    {
+        var now = DateTimeOffset.Parse("2026-12-28T09:30:00Z");
+        var health = new ServiceHealth("tenant-a", "payments-api", "degraded", "Elevated 503 rate.", now);
+        var local = new IncidentTicket(Guid.NewGuid(), "tenant-a", "INC-LOCAL", "payments-api", "SEV-2",
+            "local ticket must not appear", "open", "alice", now);
+        var tool = new GetIncidentContextTool(
+            new StubServiceStore(health),
+            new StubProbe(enabled: false),
+            new StubTicketStore([local]),
+            new StubTicketingReader(true,
+                [new TicketSummary("OPS-42", "payments-api", "SEV-2", "open", "Checkout 503s in tracker", now)]),
+            new StubTelemetry(true,
+                [new TelemetrySignal("alert", "HighErrorRate", "firing", "4.1%", "5xx above threshold", now)]),
+            new StubDeployments(false), new StubLogs(false));
+
+        var result = await tool.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+
+        Assert.True(result.Succeeded);
+        Assert.Contains("Open incidents (source: ticketing", result.Observation);
+        Assert.Contains("OPS-42 [SEV-2] open: Checkout 503s in tracker", result.Observation);
+        Assert.DoesNotContain("INC-LOCAL", result.Observation);
+        Assert.Contains("Telemetry (source: telemetry):", result.Observation);
+        Assert.Contains("[alert] HighErrorRate: firing 4.1% — 5xx above threshold", result.Observation);
+
+        // When the enabled ticketing and telemetry sources fail, report them unavailable rather than
+        // showing local/seeded rows or claiming there are no tickets or signals.
+        var unavailable = new GetIncidentContextTool(
+            new StubServiceStore(health), new StubProbe(false), new StubTicketStore([local]),
+            new StubTicketingReader(true), new StubTelemetry(true),
+            new StubDeployments(false), new StubLogs(false));
+        var unavailableResult = await unavailable.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.Contains("Open incidents: ticketing is unavailable", unavailableResult.Observation);
+        Assert.Contains("Telemetry: unavailable", unavailableResult.Observation);
+        Assert.DoesNotContain("INC-LOCAL", unavailableResult.Observation);
+        Assert.DoesNotContain("Open incidents: none", unavailableResult.Observation);
+    }
+
+    [Fact]
     public async Task TicketToolMirrorsTheLocalTicketIntoTheTracker()
     {
         var published = new RecordingPublisher();
-        var tool = new CreateIncidentTicketTool(new StubTicketStore(), [published], TimeProvider.System);
+        var tool = new CreateIncidentTicketTool(new StubTicketStore(),
+            new StubTicketCreator(false), [published], TimeProvider.System);
 
         var result = await tool.InvokeAsync(new Dictionary<string, string>
         {
@@ -330,9 +377,134 @@ public sealed class IntegrationTests
         }, Context, default);
 
         Assert.True(result.Succeeded);
+        Assert.True(tool.Descriptor.RequiresApproval);
         Assert.Contains("Opened INC-1", result.Observation);
         Assert.Contains("jira OPS-42", result.Observation);
         Assert.Single(published.Tickets);
+    }
+
+    [Fact]
+    public async Task TicketToolCreatesInExternalTicketingWhenEnabledAndFailsClosed()
+    {
+        var store = new StubTicketStore();
+        var creator = new StubTicketCreator(true, TicketCreateResult.Created("OPS-42"));
+        var tool = new CreateIncidentTicketTool(store, creator, [], TimeProvider.System);
+        var arguments = new Dictionary<string, string>
+        {
+            ["service"] = "payments-api",
+            ["summary"] = "503s for a subset of merchants",
+            ["severity"] = "SEV-2"
+        };
+
+        var created = await tool.InvokeAsync(arguments, Context, default);
+        Assert.True(created.Succeeded);
+        Assert.Contains("Created OPS-42", created.Observation);
+        Assert.Equal(0, store.CreateCalls);
+        Assert.Equal(1, creator.Calls);
+
+        var failing = new CreateIncidentTicketTool(store,
+            new StubTicketCreator(true, TicketCreateResult.Failed("Ticketing is unavailable; no ticket was created.")),
+            [], TimeProvider.System);
+        var failed = await failing.InvokeAsync(arguments, Context, default);
+        Assert.False(failed.Succeeded);
+        Assert.Contains("unavailable", failed.Observation);
+        Assert.Equal(0, store.CreateCalls);
+    }
+
+    [Fact]
+    public async Task TicketingAdapterReadsAndCreatesTicketsWithBoundsAndFailsClosed()
+    {
+        var handler = new RecordingHandler(request =>
+            request.Method == HttpMethod.Get
+                ? Json(HttpStatusCode.OK, """{"tickets":[{"reference":"OPS-42","service":"payments-api","severity":"SEV-2","status":"open","summary":"Checkout 503s","createdAt":"2026-12-28T09:00:00Z"},{"reference":"OPS-43","summary":"second"}]}""")
+                : Json(HttpStatusCode.Created, """{"reference":"OPS-44"}"""));
+        var client = new HttpTicketClient(new StubFactory(handler),
+            Options.Create(Settings(ticketing: new TicketingOptions
+            {
+                Enabled = true, BaseUrl = "https://tickets.example.com/", Token = "ticket-token",
+                TimeoutSeconds = 5, MaxTickets = 1
+            })), NullLogger<HttpTicketClient>.Instance);
+
+        var listed = await client.ListOpenAsync("tenant-a", "payments-api", default);
+        var ticket = Assert.Single(listed!);
+        Assert.Equal("OPS-42", ticket.Reference);
+        Assert.Equal("Checkout 503s", ticket.Summary);
+        var read = handler.Requests[0];
+        Assert.Equal(HttpMethod.Get, read.Method);
+        Assert.Equal("https://tickets.example.com/tickets?status=open&service=payments-api", read.Uri.ToString());
+        Assert.Equal("Bearer", read.Authorization!.Scheme);
+        Assert.Equal("ticket-token", read.Authorization.Parameter);
+
+        var created = await client.CreateAsync("tenant-a", "payments-api", "SEV-2", "Checkout 503s", "alice", default);
+        Assert.True(created.Succeeded);
+        Assert.Equal("OPS-44", created.Reference);
+        var post = handler.Requests[1];
+        Assert.Equal(HttpMethod.Post, post.Method);
+        Assert.Equal("https://tickets.example.com/tickets", post.Uri.ToString());
+        var body = JsonDocument.Parse(post.Body!);
+        Assert.Equal("payments-api", body.RootElement.GetProperty("service").GetString());
+        Assert.Equal("alice", body.RootElement.GetProperty("requestedBy").GetString());
+
+        var disabled = new HttpTicketClient(new StubFactory(handler),
+            Options.Create(Settings()), NullLogger<HttpTicketClient>.Instance);
+        Assert.False(disabled.Enabled);
+        Assert.Null(await disabled.ListOpenAsync("tenant-a", "payments-api", default));
+        Assert.False((await disabled.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)).Succeeded);
+
+        var failing = new HttpTicketClient(
+            new StubFactory(new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))),
+            Options.Create(Settings(ticketing: new TicketingOptions
+            {
+                Enabled = true, BaseUrl = "https://tickets.example.com/"
+            })), NullLogger<HttpTicketClient>.Instance);
+        Assert.Null(await failing.ListOpenAsync("tenant-a", "payments-api", default));
+        Assert.False((await failing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)).Succeeded);
+    }
+
+    [Fact]
+    public async Task TelemetryReaderReadsBoundedSignalsAndFailsClosed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK,
+            """{"signals":[{"kind":"alert","name":"HighErrorRate","status":"firing","value":"4.1%","summary":"5xx above threshold","observedAt":"2026-12-28T09:25:00Z"},{"kind":"metric","name":"http_5xx_rate","status":"normal","value":"0.1%"}]}"""));
+        var reader = new HttpTelemetryReader(new StubFactory(handler),
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/", Token = "telemetry-token",
+                TimeoutSeconds = 5, MaxSignals = 1
+            })), NullLogger<HttpTelemetryReader>.Instance);
+
+        var signals = await reader.ReadRecentAsync("tenant-a", "payments-api", default);
+        var signal = Assert.Single(signals!);
+        Assert.Equal("alert", signal.Kind);
+        Assert.Equal("HighErrorRate", signal.Name);
+        Assert.Equal("firing", signal.Status);
+        Assert.Equal("4.1%", signal.Value);
+        var request = Assert.Single(handler.Requests);
+        Assert.Equal(HttpMethod.Get, request.Method);
+        Assert.Equal("https://telemetry.example.com/signals?service=payments-api", request.Uri.ToString());
+        Assert.Equal("Bearer", request.Authorization!.Scheme);
+        Assert.Equal("telemetry-token", request.Authorization.Parameter);
+
+        var disabled = new HttpTelemetryReader(new StubFactory(handler),
+            Options.Create(Settings()), NullLogger<HttpTelemetryReader>.Instance);
+        Assert.False(disabled.Enabled);
+        Assert.Null(await disabled.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var failing = new HttpTelemetryReader(
+            new StubFactory(new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.ServiceUnavailable))),
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/"
+            })), NullLogger<HttpTelemetryReader>.Instance);
+        Assert.Null(await failing.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var malformed = new HttpTelemetryReader(
+            new StubFactory(new RecordingHandler(_ => Json(HttpStatusCode.OK, """{"other":[]}"""))),
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/"
+            })), NullLogger<HttpTelemetryReader>.Instance);
+        Assert.Null(await malformed.ReadRecentAsync("tenant-a", "payments-api", default));
     }
 
     private static ExternalToolOptions StatusTool(string allowedHost) => new()
@@ -350,12 +522,15 @@ public sealed class IntegrationTests
 
     private static IntegrationOptions Settings(
         JiraOptions? jira = null, TicketWebhookOptions? webhook = null, KubernetesOptions? kubernetes = null,
-        LogsOptions? logs = null, HealthProbeOptions? health = null) => new()
+        LogsOptions? logs = null, HealthProbeOptions? health = null,
+        TicketingOptions? ticketing = null, TelemetryOptions? telemetry = null) => new()
     {
         Jira = jira ?? new JiraOptions(),
         TicketWebhook = webhook ?? new TicketWebhookOptions(),
         Health = health ?? new HealthProbeOptions(),
         Logs = logs ?? new LogsOptions(),
+        Ticketing = ticketing ?? new TicketingOptions(),
+        Telemetry = telemetry ?? new TelemetryOptions(),
         Kubernetes = kubernetes ?? new KubernetesOptions()
     };
 
@@ -438,15 +613,20 @@ public sealed class IntegrationTests
 
     private sealed class StubTicketStore(IReadOnlyList<IncidentTicket>? tickets = null) : IIncidentTicketStore
     {
+        public int CreateCalls { get; private set; }
+
         public Task<IReadOnlyList<IncidentTicket>> ListAsync(
             string tenantId, string? service, string? status, int take, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<IncidentTicket>>(tickets ?? []);
 
         public Task<IncidentTicket> CreateAsync(
             string tenantId, string service, string severity, string summary, string createdBy,
-            DateTimeOffset now, CancellationToken ct) =>
-            Task.FromResult(new IncidentTicket(Guid.NewGuid(), tenantId, "INC-1", service, severity,
+            DateTimeOffset now, CancellationToken ct)
+        {
+            CreateCalls++;
+            return Task.FromResult(new IncidentTicket(Guid.NewGuid(), tenantId, "INC-1", service, severity,
                 summary, "Open", createdBy, now));
+        }
 
         public Task<IncidentTicket?> ResolveAsync(
             Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct) =>
@@ -491,5 +671,34 @@ public sealed class IntegrationTests
         public Task<IReadOnlyList<string>?> ReadRecentAsync(
             string tenantId, string service, CancellationToken ct) =>
             Task.FromResult<IReadOnlyList<string>?>(enabled ? lines : null);
+    }
+
+    private sealed class StubTicketingReader(bool enabled, IReadOnlyList<TicketSummary>? tickets = null) : ITicketReader
+    {
+        public bool Enabled => enabled;
+        public Task<IReadOnlyList<TicketSummary>?> ListOpenAsync(
+            string tenantId, string? service, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<TicketSummary>?>(enabled ? tickets : null);
+    }
+
+    private sealed class StubTicketCreator(bool enabled, TicketCreateResult? result = null) : ITicketCreator
+    {
+        public bool Enabled => enabled;
+        public int Calls { get; private set; }
+        public Task<TicketCreateResult> CreateAsync(
+            string tenantId, string service, string severity, string summary, string requestedBy,
+            CancellationToken ct)
+        {
+            Calls++;
+            return Task.FromResult(result ?? TicketCreateResult.Failed("dispatch failed"));
+        }
+    }
+
+    private sealed class StubTelemetry(bool enabled, IReadOnlyList<TelemetrySignal>? signals = null) : ITelemetryReader
+    {
+        public bool Enabled => enabled;
+        public Task<IReadOnlyList<TelemetrySignal>?> ReadRecentAsync(
+            string tenantId, string service, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<TelemetrySignal>?>(enabled ? signals : null);
     }
 }

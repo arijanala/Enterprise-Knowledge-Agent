@@ -159,6 +159,10 @@ public sealed class IntegrationOptions
     public HealthProbeOptions Health { get; set; } = new();
     /// <summary>Read-only recent log lines used to enrich incident context.</summary>
     public LogsOptions Logs { get; set; } = new();
+    /// <summary>External ticketing: read open tickets for context and create a ticket after approval.</summary>
+    public TicketingOptions Ticketing { get; set; } = new();
+    /// <summary>Read-only telemetry signals (metrics, alerts, events) used to enrich incident context.</summary>
+    public TelemetryOptions Telemetry { get; set; } = new();
     /// <summary>Read-only Kubernetes deployment lookup plus one approved scale action.</summary>
     public KubernetesOptions Kubernetes { get; set; } = new();
     /// <summary>Generic read-only HTTP tools registered from configuration.</summary>
@@ -198,6 +202,39 @@ public sealed class LogsOptions
     public int TimeoutSeconds { get; set; } = 5;
     /// <summary>Most recent log lines read for one service.</summary>
     public int MaxLines { get; set; } = 30;
+}
+
+/// <summary>
+/// Optional external ticketing adapter. When enabled it replaces the local ticket store for incident
+/// context reads and ticket creation; an unavailable tracker is reported as unavailable instead of
+/// falling back to local rows.
+/// </summary>
+public sealed class TicketingOptions
+{
+    public bool Enabled { get; set; }
+    /// <summary>Base URL; <c>/tickets</c> is appended for reads and creates.</summary>
+    public string BaseUrl { get; set; } = "";
+    /// <summary>Optional bearer token for the ticketing API.</summary>
+    public string? Token { get; set; }
+    public int TimeoutSeconds { get; set; } = 5;
+    /// <summary>Most open tickets read for one service.</summary>
+    public int MaxTickets { get; set; } = 10;
+}
+
+/// <summary>
+/// Optional read-only telemetry adapter. <c>{BaseUrl}/signals?service=...</c> returns metrics, alerts
+/// or recent events for one service. When enabled, an unavailable source is reported as
+/// unavailable and never replaced with invented signals.
+/// </summary>
+public sealed class TelemetryOptions
+{
+    public bool Enabled { get; set; }
+    public string BaseUrl { get; set; } = "";
+    /// <summary>Optional bearer token for the telemetry API.</summary>
+    public string? Token { get; set; }
+    public int TimeoutSeconds { get; set; } = 5;
+    /// <summary>Most signals read for one service.</summary>
+    public int MaxSignals { get; set; } = 10;
 }
 
 public sealed class KubernetesOptions

@@ -87,6 +87,20 @@ The optional log reader is read-only and feeds only `get_incident_context`, whic
 system. The response is bounded by `Integrations:Logs:MaxLines`, each line is truncated before it
 reaches the model, and a failure reports logs as unavailable instead of inventing lines.
 
+The optional ticketing adapter is the only external ticket path. Reading open tickets for incident
+context is read-only and time-bounded; when ticketing is enabled, a failed read reports ticketing as
+unavailable and the tool does not fall back to local or seeded tickets. `create_incident_ticket` is
+an approval-gated write: it is privileged by default, subject to `Agent:ApprovalRules` (for example a
+rule can disable it in an environment), exact-call binding, expiry, four-eyes and the execution-time
+policy re-check. When ticketing is enabled it creates only in the external tracker; a failed create
+returns a failure and creates no local or fabricated ticket. The adapter token needs only read-ticket
+and create-ticket permission for the configured project or queue, and comes from server
+configuration or the secret store, never from source-controlled files or the model.
+
+The optional telemetry adapter is read-only. It returns bounded metrics, alerts or recent events for
+one service, each field capped before reaching the model. A failed or malformed response is reported
+as telemetry unavailable; the context never invents signals or treats missing telemetry as healthy.
+
 ## Approval semantics
 
 A privileged call is bound to `(run_id, tool_name, SHA-256 of canonical arguments)`. That binding is
@@ -114,8 +128,10 @@ what makes the gate meaningful:
 - **Rejection is terminal for that invocation.** The model is told not to retry and must explain the
   blocker.
 
-Approvals are tenant-scoped, cascade-delete with the run, and record requester, decider, timestamp
-and optional comment.
+Approvals are tenant-scoped, cascade-delete with the run, and record requester, decider, timestamp,
+optional comment and the policy fingerprint. Ticket creation
+(`create_incident_ticket`) goes through the same gate as restart and scale actions; there is no
+policy action that lets it bypass approval.
 
 A decision needs more than a tool name. The inbox projects the durable trajectory into a payload:
 the run goal, the exact stored arguments, the tool's declared impact and whether it is reversible,

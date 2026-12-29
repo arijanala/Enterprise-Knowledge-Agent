@@ -73,3 +73,60 @@ public interface IDeploymentScaler
     bool Enabled { get; }
     Task<DeploymentScaleResult> ScaleAsync(string tenantId, string service, int replicas, CancellationToken ct);
 }
+
+/// <summary>Read-only open ticket summary from an external ticketing system.</summary>
+public sealed record TicketSummary(
+    string Reference,
+    string Service,
+    string Severity,
+    string Status,
+    string Summary,
+    DateTimeOffset? CreatedAt);
+
+public sealed record TicketCreateResult(bool Succeeded, string? Reference = null, string? Message = null)
+{
+    public static TicketCreateResult Created(string reference) =>
+        new(true, Reference: reference, Message: $"Created ticket {reference}.");
+
+    public static TicketCreateResult Failed(string message) => new(false, Message: message);
+}
+
+/// <summary>
+/// Read-only ticket lookup. Returns null when the integration is unavailable, so callers report
+/// ticketing as unavailable instead of inventing or falling back to other ticket data.
+/// </summary>
+public interface ITicketReader
+{
+    bool Enabled { get; }
+    Task<IReadOnlyList<TicketSummary>?> ListOpenAsync(string tenantId, string? service, CancellationToken ct);
+}
+
+/// <summary>
+/// The narrow ticketing write: create one ticket. The agent runner calls it only for a stored
+/// create_incident_ticket call that a person approved.
+/// </summary>
+public interface ITicketCreator
+{
+    bool Enabled { get; }
+    Task<TicketCreateResult> CreateAsync(
+        string tenantId, string service, string severity, string summary, string requestedBy, CancellationToken ct);
+}
+
+/// <summary>One read-only incident signal: a metric, alert or recent event.</summary>
+public sealed record TelemetrySignal(
+    string Kind,
+    string Name,
+    string Status,
+    string? Value,
+    string? Summary,
+    DateTimeOffset? ObservedAt);
+
+/// <summary>
+/// Read-only telemetry lookup for one service. Returns null when the integration is unavailable, so
+/// callers report telemetry as unavailable instead of filling the gap with invented signals.
+/// </summary>
+public interface ITelemetryReader
+{
+    bool Enabled { get; }
+    Task<IReadOnlyList<TelemetrySignal>?> ReadRecentAsync(string tenantId, string service, CancellationToken ct);
+}

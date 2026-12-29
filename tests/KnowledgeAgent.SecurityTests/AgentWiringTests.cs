@@ -28,6 +28,7 @@ public sealed class AgentWiringTests
         Assert.Contains(tools, tool => tool.Name == "search_runbooks" && !tool.RequiresApproval);
         Assert.Contains(tools, tool => tool.Name == "get_incident_context" && !tool.RequiresApproval);
         Assert.Contains(tools, tool => tool.Name == "restart_service" && tool.RequiresApproval);
+        Assert.Contains(tools, tool => tool.Name == "create_incident_ticket" && tool.RequiresApproval);
         Assert.All(tools, tool => Assert.False(string.IsNullOrWhiteSpace(tool.Description)));
     }
 }

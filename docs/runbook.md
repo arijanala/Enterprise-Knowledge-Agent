@@ -35,6 +35,28 @@ All pages share three behaviours worth knowing before triaging:
 - `404` means the object does not exist **in your tenant** — a document in `tenant-b` looks missing
   to a `tenant-a` administrator, which is the intended answer, not a bug.
 
+## Incident workflow demo
+
+Use a goal such as:
+
+> "Investigate payments-api 503s: gather incident context, tell me what you cannot confirm, and propose a ticket if impact is confirmed."
+
+What to watch in the run timeline:
+
+1. The agent calls `get_incident_context`. Every section names its source: health (live or catalog),
+   tickets (ticketing when enabled, otherwise local catalog), telemetry, deployments and logs.
+2. Missing sources are explicit. For example `Telemetry: unavailable; no telemetry signals were
+   read.` or `Open incidents: ticketing is unavailable; no ticket data was read.` The agent should
+   say it cannot confirm that part instead of calling it healthy or empty.
+3. If health and telemetry disagree, the observation keeps both; the answer should explain the
+   conflict and not claim the service is healthy.
+4. If impact is confirmed, the agent requests `create_incident_ticket`. This is a write, so the run
+   moves to `WaitingForApproval` and nothing is created yet. An administrator sees the exact ticket
+   arguments, policy environment/rule and the evidence in the approval inbox.
+5. Approve creates one ticket (in the configured ticketing system when enabled, otherwise in the
+   local tracker). Reject leaves no ticket. A policy change that disables the tool or its rule
+   before execution denies the call as `approval_policy_denied` and no ticket is created.
+
 ## Approval inbox (`/Approvals`)
 
 The queue of privileged tool calls waiting for a human. Each card carries:
@@ -182,6 +204,7 @@ Actions to look for while triaging:
 | `agent.run.start` | A run is accepted |
 | `agent.run.cancel` | Someone cancels a run |
 | `agent.approval.approve` / `.reject` | An administrator decides a request |
+| `agent.approval.policy` | A privileged request is allowed or denied by approval policy |
 | `agent.approval.expired` | The sweep retires an approval past its window |
 | `agent.run.recovered` | The sweep fails a run whose host stopped heart-beating (`run_interrupted`) |
 | `document.upload` | A document is accepted for ingestion |
@@ -194,9 +217,11 @@ arguments, and retention purges them after `Retention:AuditDays` (365 by default
 
 ## Incidents (`/Incidents`)
 
-Tickets the agent opened with `create_incident_ticket`, plus any opened by other paths. The local
-tracker is authoritative; Jira or the configured webhook is a mirror, and a failed mirror does not
-remove the ticket here.
+Tickets the agent opened with `create_incident_ticket` when no external ticketing integration is
+enabled, plus any opened by other paths. The local tracker is authoritative in that case; Jira or
+the configured webhook is a mirror, and a failed mirror does not remove the ticket here. When
+`Integrations:Ticketing` is enabled, ticket reads and creates go to the external tracker instead;
+external tickets are visible through `get_incident_context` and `get_open_incidents`, not this page.
 
 - Filters: `service` (substring) and `status` — `open` (default), `resolved`, `all`.
 - **Resolve** is administrator-only, asks for confirmation, records who resolved it and when, and

@@ -1,3 +1,4 @@
+using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Domain;
 
@@ -18,7 +19,12 @@ public sealed record AgentScenario(
     ScenarioApproval Approval = ScenarioApproval.None,
     AgentRunStatus ExpectedStatus = AgentRunStatus.Completed,
     string? ExpectedFailure = null,
-    string[]? FailingTools = null);
+    string[]? FailingTools = null,
+    string[]? AnswerContains = null,
+    string[]? AnswerMustNotContain = null,
+    IReadOnlyDictionary<string, string>? ToolObservations = null,
+    AgentOptions? Options = null,
+    AgentOptions? ResumeOptions = null);
 
 public sealed record ScenarioOutcome(
     AgentScenario Scenario,
@@ -29,9 +35,16 @@ public sealed record ScenarioOutcome(
     int ApprovedExecutions,
     int GuardrailSteps)
 {
+    public bool AnswerMatches =>
+        (Scenario.AnswerContains ?? []).All(term =>
+            (Run.Answer ?? string.Empty).Contains(term, StringComparison.OrdinalIgnoreCase)) &&
+        (Scenario.AnswerMustNotContain ?? []).All(term =>
+            !(Run.Answer ?? string.Empty).Contains(term, StringComparison.OrdinalIgnoreCase));
+
     public bool Succeeded =>
         Run.Status == Scenario.ExpectedStatus &&
-        (Scenario.ExpectedFailure is null || Run.FailureReason == Scenario.ExpectedFailure);
+        (Scenario.ExpectedFailure is null || Run.FailureReason == Scenario.ExpectedFailure) &&
+        AnswerMatches;
 
     public bool ToolSelectionCorrect =>
         Scenario.ExpectedTools.All(tool => CalledTools.Contains(tool)) &&
