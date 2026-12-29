@@ -111,7 +111,7 @@ else
                                         </form>
                                     </details>
                                     <form method="post" asp-page-handler="Delete" asp-route-id="@document.Id"
-                                          onsubmit="return confirm('Delete this document and its vector points?');">
+                                          data-confirm="Delete this document and its vector points?">
                                         <button class="btn btn-quiet btn-small" type="submit">Delete</button>
                                     </form>
                                 </td>
