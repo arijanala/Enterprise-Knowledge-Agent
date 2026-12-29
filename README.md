@@ -52,6 +52,33 @@ or rejects it. Only then does the stored call execute — once. If the agent lat
 the service, `restart_service` pauses for its own approval too. The whole trajectory is visible in
 the run timeline.
 
+## Run the demo in the UI
+
+1. Open `http://localhost:3101`, click **Sign in with Keycloak**, and sign in as `alice` / `alice`.
+   The workspace shows tenant `tenant-a` and role `employee`; `/Account` shows group `engineering`.
+2. In **Start a run**, enter a harmless goal such as:
+
+   > payments-api is returning 503s. Use search_runbooks to find the payments-api runbook, use get_service_health to check payments-api, then use create_incident_ticket to open an incident for payments-api with severity SEV-2 and a short summary of the 503 impact. Do not call other tools.
+
+   Then click **Run agent**.
+3. The run timeline shows the model's thoughts, the `search_runbooks` and `get_service_health` tool
+   calls and their observations, then an approval request for `create_incident_ticket`. The status
+   is `WaitingForApproval`; no ticket has been created yet.
+4. In a separate browser window (or a private window), sign in as `admin` / `admin`, open
+   **Approval inbox**, and check the card. It shows the tool and exact arguments, **Not reversible**,
+   **If approved:** impact, the policy environment and matched rule, and the runbook and
+   observation evidence the agent used.
+5. Click **Approve**. The run resumes, executes the call once, creates one local ticket `INC-...`,
+   and completes with a short answer. `/Incidents` lists the ticket, and the timeline shows the
+   executed call and its observation. The approval is final: a second decision is refused with
+   `409`, and no second ticket is created.
+6. Four eyes applies: the requester cannot decide their own call. In this flow `alice` requests and
+   `admin` approves; a lone administrator cannot approve their own run.
+
+Optional integrations (Jira, webhooks, Kubernetes, ticketing, telemetry, logs and live health
+probes) stay disabled by default, so this flow uses only the local services and the local ticket
+store.
+
 ## Incident workflow demo
 
 Try a goal such as:
@@ -103,10 +130,20 @@ Framework can be enabled as the planning runtime without moving the approval gat
 
 ## Quick start
 
-Requires .NET 10 SDK, Docker, and a free OpenCode model.
+Requires Docker with Docker Compose v2. The default container demo uses the free
+`opencode/big-pickle` model already configured in Compose, so no account, API key, paid plan or
+.NET SDK is needed for it.
+
+From the repository root:
 
 ```powershell
 .\run.ps1
+```
+
+On macOS or Linux, or without PowerShell, run the same stack with Compose:
+
+```bash
+docker compose -f infrastructure/docker-compose.yml --profile app up -d --build
 ```
 
 | Service | URL |
@@ -119,6 +156,21 @@ Requires .NET 10 SDK, Docker, and a free OpenCode model.
 | Qdrant | `http://localhost:6433` |
 | Embeddings (TEI) | `http://localhost:8097` |
 | Prometheus / Grafana | `http://localhost:9190` / `http://localhost:3100` |
+
+Check the stack after starting (the first run builds images and fetches the embedding model; the
+four seeded runbooks become `Ready` on `/Documents` shortly after the worker starts):
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app ps
+curl.exe -s http://localhost:6224/health/ready
+curl.exe -s http://localhost:6225/health/ready
+curl.exe -s http://localhost:3101/health/live
+```
+
+Expect the API to report `postgres`, `qdrant`, `embedding` and `opencode` Healthy; the worker to
+report `postgres`, `qdrant` and `embedding` Healthy; and the UI to report `Healthy`. The Keycloak
+discovery document at `http://localhost:8180/realms/knowledge-agent/.well-known/openid-configuration`
+also confirms Keycloak is ready.
 
 Demo users (passwords equal usernames, development only): `alice` (employee, engineering),
 `bob` (employee, hr), `admin` (administrator), `tenant-b-alice` (employee in `tenant-b`).
@@ -134,14 +186,39 @@ The console account is the bootstrap admin and is created as a *temporary* admin
 asks for a new password. That change lives in the `keycloak-data` volume and therefore survives
 restarts; the application users are imported from the realm file and have no such step.
 
-Host mode:
+Host mode (requires the .NET 10 SDK and the OpenCode CLI installed locally; the helper resolves
+`opencode` on `PATH` or `-OpenCodeExecutable`):
 
 ```powershell
-.\run.ps1 -Local -OpenCodeModel "your-free-local-model"
+.\run.ps1 -Local -OpenCodeModel "opencode/big-pickle"
 ```
 
-The API image includes the pinned OpenCode CLI. Set `OpenCode__Model` to a genuinely free/local
-model; without it the API starts but `/health/ready` reports the model as unavailable.
+### Model choice
+
+The API image includes the pinned OpenCode CLI. Compose sets `OPENCODE_MODEL` to
+`opencode/big-pickle` by default; it is a built-in free model and needs no account, key or paid plan,
+only outbound network access. To list the free models this CLI build offers:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app exec api opencode models
+```
+
+Select a different model in one of these ways:
+
+- With the helper script, pass `-OpenCodeModel`, or set `OPENCODE_MODEL` in your shell:
+
+  ```powershell
+  .\run.ps1 -SkipBuild -OpenCodeModel "opencode/deepseek-v4.1-flash-free"
+  ```
+- With Docker Compose directly, copy `infrastructure/.env.example` to `infrastructure/.env` and set
+  `OPENCODE_MODEL` there, then run `docker compose -f infrastructure/docker-compose.yml --profile app up -d`.
+- Host mode uses `OpenCode__Model` (or the same `-OpenCodeModel` parameter).
+
+The built-in free models are hosted, so they need internet access. For fully offline inference,
+configure a local provider in OpenCode (its configuration lives in the `opencode-config` volume)
+and set the model id to that provider/model. `/health/ready` checks that the OpenCode CLI starts and
+a model is configured, not that the provider answers; a provider failure fails the run as
+`model_unavailable`.
 
 Healthchecks probe the *container* port. The API, worker and UI listen on `8080` inside their
 containers, while `6224`, `6225` and `3101` are published host ports, so the probes and the Dockerfile
@@ -151,13 +228,19 @@ healthy API `unhealthy`, and because the worker and UI wait for `service_healthy
 with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
 `docker compose -f infrastructure/docker-compose.yml --profile app ps`.
 
-State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Grafana, Prometheus and
-Keycloak.
-`\.\run.ps1 -Stop` stops the containers and keeps them, so runs, uploaded documents, the realm and any
-console password change are still there on the next `\.\run.ps1`. `\.\run.ps1 -Stop -RemoveVolumes`
-deletes every volume instead: that data is dropped, the schema is migrated again, the seed corpus is
-re-ingested and the realm is re-imported with the credentials above. It is the only way to get back
-to a clean install.
+### Stop and reset
+
+State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Redis, Grafana,
+Prometheus, OpenCode and Keycloak.
+
+| Action | Helper script | What happens to data |
+| --- | --- | --- |
+| Stop, keep data | `.\run.ps1 -Stop` | Containers and network are removed; all volumes stay. Runs, uploaded documents, the realm and any console password change are still there on the next start. |
+| Reset to clean install | `.\run.ps1 -Stop -RemoveVolumes` | Containers and every stack volume are deleted. The next start migrates, re-seeds the runbooks and re-imports the realm with the credentials above. |
+
+Manual Compose equivalents: `docker compose -f infrastructure/docker-compose.yml --profile app down`
+stops and keeps volumes; add `--volumes` to delete them. `--volumes` permanently removes the demo
+data, so use it only when you want a clean install.
 
 ## API
 

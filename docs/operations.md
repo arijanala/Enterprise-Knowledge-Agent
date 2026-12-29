@@ -13,12 +13,18 @@ with dropped capabilities.
 .\run.ps1
 ```
 
+Validate the Compose model with:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app config --quiet
+```
+
 | Service | URL | Notes |
 | --- | --- | --- |
 | UI | `http://localhost:3101` | Workspace, run timeline, approval inbox; container port `8080` |
 | API | `http://localhost:6224` | Swagger at `/swagger` in Development |
 | Worker | `http://localhost:6225` | health and `/metrics` only |
-| PostgreSQL | `localhost:5433` | `knowledge` / `knowledge` / `local-development-only` |
+| PostgreSQL | `localhost:5433` | database and user `knowledge`, password `local-development-only` |
 | Qdrant | `http://localhost:6433` | collection `knowledge-chunks`, bootstrapped at API startup |
 | Redis | internal Compose service | UI ticket/cache store and API rate-limit counters; not published |
 | Keycloak | `http://localhost:8180` | realm `knowledge-agent`; master admin `admin` / `local-development-only` |
@@ -29,6 +35,11 @@ with dropped capabilities.
 Host ports bind to `127.0.0.1`. Copy `infrastructure/.env.example` to `infrastructure/.env` to
 override ports, passwords or the OpenCode model. The Keycloak issuer is configured separately from
 the internal metadata address so tokens issued through the host URL validate inside the network.
+
+`UI_PORT` is not free to change on its own: the imported `knowledge-ui` client allows redirect URIs
+`http://localhost:3101/*` only. If you change `UI_PORT`, also change the redirect URIs and web
+origins of `knowledge-ui` in Keycloak (or edit the realm import before the first start), otherwise
+sign-in fails with a redirect URI error.
 
 ## Local credentials
 
@@ -86,7 +97,9 @@ The worker runs `DemoDataSeeder` at worker startup for tenant `tenant-a` (the AP
   real pipeline into PostgreSQL and Qdrant, granted to the `employee` role;
 - three services: `payments-api` (degraded), `search-api` (healthy), `identity` (healthy).
 
-Seeding is idempotent: existing documents and services are left alone.
+Seeding is idempotent: existing documents and services are left alone. On a fresh start the worker
+embeds the four runbooks in the background; they show as `Ready` on `/Documents` once ingestion
+finishes (usually a few seconds). Until then the corpus may return no passages.
 
 ## Running the hosts
 
@@ -99,9 +112,14 @@ dotnet run --project src/KnowledgeAgent.Ui
 The UI listens on `ASPNETCORE_URLS` (for example `http://localhost:3101`) and expects Keycloak at
 `Ui:Authority`. `run.ps1 -Local` wires the URL, API base address and Data Protection keys.
 
-Set `OpenCode__Model` (and optionally `OpenCode__Executable`) to a genuinely free/local model. When
-the executable is not set, the client resolves `OPENCODE_CLI_PATH`, the Windows npm
-`@opencode/cli/bin/opencode.exe`, or `opencode` on `PATH`.
+Host mode needs the .NET 10 SDK and an OpenCode CLI on the host. Set `OpenCode__Model` (or pass
+`-OpenCodeModel` to `run.ps1 -Local`) to a free or local model; the container stack instead uses the
+`OPENCODE_MODEL` value in `infrastructure/.env` and defaults to `opencode/big-pickle`. List free
+models inside the API container with
+`docker compose -f infrastructure/docker-compose.yml --profile app exec api opencode models`.
+All built-in free models require outbound network access; configure a local provider in OpenCode for
+offline inference. When the executable is not set, the client resolves `OPENCODE_CLI_PATH`, the
+Windows npm `@opencode/cli/bin/opencode.exe`, or `opencode` on `PATH`.
 
 ### Keycloak metadata and issuer in containers
 
