@@ -97,6 +97,28 @@ public sealed class ApprovalContextBuilderTests
         Assert.Null(context.SecondsUntilExpiry);
     }
 
+    [Fact]
+    public void IncludesTheMatchingPolicyEnvironmentAndLimits()
+    {
+        var run = Run();
+        var approval = Approval(run.Id, Now, """{"service":"payments-api"}""");
+        var validation = new ApprovalPolicyCheck(true, true, "restart_service", "production",
+            "ApprovalRules[0]", "Rule ApprovalRules[0] (environment production): approval required for 'restart_service'; no extra limits.");
+
+        var context = ApprovalContextBuilder.Build(run, approval, [],
+            new ToolDescriptor("restart_service", "Restart a service.", [], true), Now, 72, validation);
+
+        Assert.True(context.PolicyAllowed);
+        Assert.Equal("production", context.PolicyEnvironment);
+        Assert.Equal("ApprovalRules[0]", context.PolicyRule);
+        Assert.Contains("no extra limits", context.PolicySummary);
+        Assert.Null(context.PolicyReason);
+
+        var denied = ApprovalContextBuilder.Build(run, approval, [], tool: null, Now, 72, policy: null);
+        Assert.False(denied.PolicyAllowed);
+        Assert.Equal("unavailable", denied.PolicyRule);
+    }
+
     private static AgentRun Run() =>
         new(Guid.NewGuid(), "tenant-a", "alice", "payments-api is returning 503s",
             AgentRunStatus.WaitingForApproval, StepsUsed: 3, MaxSteps: 8,

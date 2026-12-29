@@ -36,7 +36,11 @@ Worker ──> PostgreSQL (ingestion queue, outbox, retention)
 2. Ask the model for exactly one JSON action.
 3. Parse it locally into `AgentDecision` (`tool`, `answer`, or invalid).
 4. Validate the action: known tool, allowed tool, required arguments present.
-5. If the tool requires approval, look up an approval bound to `(run, tool, arguments hash)`:
+5. If the tool requires approval, evaluate the configured approval rules for the tool and current
+   environment (`ApprovalRules`). A disabled tool, a disallowed deployment or a request over a
+   limit becomes a guardrail step, writes an `agent.approval.policy` audit row and never creates an
+   approval.
+6. Look up an approval bound to `(run, tool, arguments hash)`:
    - none → store a pending approval, record an `Approval` step, set `WaitingForApproval`, stop;
    - pending → stay waiting;
    - rejected → record a guardrail step and continue planning;
@@ -45,8 +49,8 @@ Worker ──> PostgreSQL (ingestion queue, outbox, retention)
    - expired → mark the approval `Expired`, fail the run as `approval_expired`, do not take the call.
      Expiry is checked here as well as when the decision is recorded, so a decision made just before
      the deadline cannot execute just after it.
-6. Execute the tool, truncate the observation, append `ToolCall` and `Observation` steps.
-7. Stop on an answer, on the step budget, on the time budget, or on a model failure.
+7. Execute the tool, truncate the observation, append `ToolCall` and `Observation` steps.
+8. Stop on an answer, on the step budget, on the time budget, or on a model failure.
 
 `ResumeAsync` re-enters the loop after an approval decision. It applies the decision to the stored
 call before asking the model anything, so the model never gets to reinterpret an approved action.

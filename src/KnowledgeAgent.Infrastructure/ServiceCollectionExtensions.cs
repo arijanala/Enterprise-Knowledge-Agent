@@ -66,8 +66,10 @@ public static class ServiceCollectionExtensions
                            o.RunLeaseSeconds > o.TimeoutSeconds && o.RunLeaseSeconds <= 86_400 &&
                            o.ApprovalExpiryHours is >= 0 and <= 8_760 &&
                            o.RecoveryIntervalSeconds is >= 5 and <= 3_600 &&
-                           o.QueuePollSeconds is >= 1 and <= 30,
-                "Agent step, time or size budgets are invalid; the run lease must exceed the run timeout.")
+                           o.QueuePollSeconds is >= 1 and <= 30 &&
+                           ApprovalRules.Validate(o,
+                               configuration.GetSection(IntegrationOptions.SectionName).Get<IntegrationOptions>() ?? new IntegrationOptions()).Length == 0,
+                "Agent step, time or size budgets are invalid; the run lease must exceed the run timeout, or approval policy configuration is invalid.")
             .ValidateOnStart();
         services.AddOptions<PromptOptions>().Bind(configuration.GetSection(PromptOptions.SectionName));
         services.AddSingleton<IPromptRegistry, PromptRegistry>();
@@ -225,6 +227,7 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IAgentRunStore, PostgresAgentRunStore>();
         services.AddScoped<IServiceHealthStore, PostgresServiceHealthStore>();
         services.AddScoped<IIncidentTicketStore, PostgresIncidentTicketStore>();
+        services.AddScoped<IApprovalPolicyEvaluator, ApprovalPolicyEvaluator>();
 
         services.AddScoped<IAgentTool, SearchRunbooksTool>();
         services.AddScoped<IAgentTool, GetServiceHealthTool>();

@@ -20,6 +20,9 @@ public static class ApprovalPolicy
     public const string ExpiredMessage =
         "The approval expired before it was executed. The run stopped; start it again if the action is still needed.";
 
+    /// <summary>Failure reason for a run whose approved call is denied by the current policy.</summary>
+    public const string DeniedFailureReason = "approval_policy_denied";
+
     public static bool IsExpired(ApprovalRequest approval, AgentOptions options, DateTimeOffset now) =>
         options.ApprovalExpiryHours > 0 &&
         now > approval.CreatedAt.AddHours(options.ApprovalExpiryHours);

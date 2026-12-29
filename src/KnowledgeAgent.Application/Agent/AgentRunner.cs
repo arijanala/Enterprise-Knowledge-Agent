@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.Json;
+using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Application.Prompts;
 using KnowledgeAgent.Domain;
 using Microsoft.Extensions.Logging;
@@ -27,9 +28,31 @@ public sealed class AgentRunner(
     IOptions<AgentOptions> options,
     TimeProvider clock,
     ILogger<AgentRunner> logger,
-    IPromptRegistry? prompts = null) : IAgentRunner
+    IPromptRegistry? prompts = null,
+    IApprovalPolicyEvaluator? approvalPolicies = null,
+    IAuditLog? audit = null,
+    IOptions<IntegrationOptions>? integrations = null) : IAgentRunner
 {
     private IPromptRegistry Prompts => prompts ?? PromptRegistry.Default;
+
+    private Task<ApprovalPolicyCheck> EvaluatePolicyAsync(
+        string tenantId, ToolDescriptor descriptor, IReadOnlyDictionary<string, string> arguments, CancellationToken ct) =>
+        approvalPolicies is not null
+            ? approvalPolicies.EvaluateAsync(tenantId, descriptor, arguments, ct)
+            : Task.FromResult(ApprovalRules.Evaluate(options.Value,
+                integrations?.Value ?? new IntegrationOptions(), descriptor, arguments));
+
+    private string FingerprintFor(ToolDescriptor descriptor, AgentOptions settings) =>
+        ToolPolicy.Fingerprint(descriptor, settings, integrations?.Value);
+
+    private async Task AuditPolicyAsync(
+        AgentRun run, string actor, ApprovalPolicyCheck policy, string decision, string phase, CancellationToken ct)
+    {
+        if (audit is null) return;
+        await audit.RecordAsync(run.TenantId, actor, "agent.approval.policy", "agent_run", run.Id.ToString(),
+            $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision={decision};phase={phase}",
+            null, ct);
+    }
 
     public const int MinGoalLength = 5;
 
@@ -275,6 +298,22 @@ public sealed class AgentRunner(
                 continue;
             }
 
+            ApprovalPolicyCheck? policy = null;
+            if (tool.Descriptor.RequiresApproval)
+            {
+                policy = await EvaluatePolicyAsync(scope.TenantId, tool.Descriptor, arguments, ct);
+                if (!policy.Allowed)
+                {
+                    RecordGuardrail("approval_policy_denied");
+                    lastError = $"Tool '{tool.Descriptor.Name}' is blocked by approval policy: {policy.Reason ?? policy.Summary}";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    await AuditPolicyAsync(run, userId, policy, "denied", "request", ct);
+                    continue;
+                }
+                await AuditPolicyAsync(run, userId, policy, "allowed", "request", ct);
+            }
+
             ApprovalRequest? approval = null;
             if (tool.Descriptor.RequiresApproval)
             {
@@ -286,12 +325,12 @@ public sealed class AgentRunner(
                     var pending = new ApprovalRequest(Guid.NewGuid(), run.Id, scope.TenantId,
                         tool.Descriptor.Name, hash, Serialize(arguments), userId,
                         ApprovalDecision.Pending, clock.GetUtcNow(),
-                        PolicyFingerprint: ToolPolicy.Fingerprint(tool.Descriptor, settings));
+                        PolicyFingerprint: FingerprintFor(tool.Descriptor, settings));
                     await runs.SaveApprovalAsync(pending, ct);
                     AgentTelemetry.ApprovalsRequested.Add(1,
                         new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
                     await AppendAsync(run, ++sequence, AgentStepKind.Approval,
-                        $"Approval requested for '{tool.Descriptor.Name}'.", tool.Descriptor.Name,
+                        $"Approval requested for '{tool.Descriptor.Name}'. Policy: {policy!.Summary}", tool.Descriptor.Name,
                         Serialize(arguments), null, steps, ct);
 
                     var waiting = run with
@@ -378,6 +417,14 @@ public sealed class AgentRunner(
             return (false, run, sequence, error);
         }
 
+        if (approval.Decision == ApprovalDecision.Denied)
+        {
+            RecordGuardrail("approval_policy_denied");
+            var error = $"Tool '{approval.ToolName}' was denied by approval policy. Do not retry it.";
+            await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error, approval.ToolName, null, null, steps, ct);
+            return (false, run, sequence, error);
+        }
+
         if (approval.ExecutedAt is not null)
         {
             RecordGuardrail("already_executed");
@@ -407,11 +454,41 @@ public sealed class AgentRunner(
             return (false, run, sequence, error);
         }
 
-        // Re-authorize the decision against the tool's policy as it exists now. A decision made
-        // before a deployment cannot execute under different privileges; it goes back to pending.
+        // Re-check the current policy for the stored arguments immediately before execution. A
+        // policy change can disable the tool or make the request exceed a new limit; then it must
+        // never reach the integration, even though a person approved it under the older policy.
+        var arguments = DeserializeArguments(approval.Arguments);
         if (tool.Descriptor.RequiresApproval)
         {
-            var fingerprint = ToolPolicy.Fingerprint(tool.Descriptor, settings);
+            var policy = await EvaluatePolicyAsync(scope.TenantId, tool.Descriptor, arguments, ct);
+            if (!policy.Allowed)
+            {
+                RecordGuardrail("approval_policy_denied");
+                var reason = policy.Reason ?? policy.Summary;
+                if (approval.Decision != ApprovalDecision.Denied)
+                {
+                    await runs.SaveApprovalAsync(approval with
+                    {
+                        Decision = ApprovalDecision.Denied,
+                        DecidedBy = "policy",
+                        DecidedAt = now,
+                        Comment = reason.Length <= 1024 ? reason : reason[..1024]
+                    }, ct);
+                }
+                await AuditPolicyAsync(run, "system", policy, "denied", "execution", ct);
+                var deniedMessage =
+                    $"The current approval policy does not allow this call; the run stopped without executing it. Policy: {policy.Summary}";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, deniedMessage,
+                    approval.ToolName, approval.Arguments, null, steps, ct);
+                return (false, await FailAsync(run, ApprovalPolicy.DeniedFailureReason, run.StepsUsed, ct),
+                    sequence, deniedMessage);
+            }
+
+            await AuditPolicyAsync(run, "system", policy, "allowed", "execution", ct);
+
+            // Re-authorize the decision against the tool's policy as it exists now. A decision made
+            // before a deployment cannot execute under different privileges; it goes back to pending.
+            var fingerprint = FingerprintFor(tool.Descriptor, settings);
             if (approval.PolicyFingerprint is not null && approval.PolicyFingerprint != fingerprint)
             {
                 RecordGuardrail("approval_stale");
@@ -423,9 +500,9 @@ public sealed class AgentRunner(
                     Comment = null,
                     PolicyFingerprint = fingerprint
                 }, ct);
-                const string message = "The tool's approval policy changed; a person must approve it again.";
+                var message = $"The tool's approval policy changed; a person must approve it again. Policy: {policy.Summary}";
                 await AppendAsync(run, ++sequence, AgentStepKind.Approval, message,
-                    approval.ToolName, null, null, steps, ct);
+                    approval.ToolName, approval.Arguments, null, steps, ct);
                 var waiting = run with
                 {
                     Status = AgentRunStatus.WaitingForApproval,
@@ -439,7 +516,6 @@ public sealed class AgentRunner(
                 approval = approval with { PolicyFingerprint = fingerprint };
         }
 
-        var arguments = DeserializeArguments(approval.Arguments);
         var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
         if (executed is null)
             return (true, await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run, sequence, null);

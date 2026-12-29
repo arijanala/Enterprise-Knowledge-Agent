@@ -78,7 +78,12 @@ public sealed record ApprovalContextResponse(
     string? DecidedBy,
     DateTimeOffset? DecidedAt,
     string? Comment,
-    DateTimeOffset? ExecutedAt);
+    DateTimeOffset? ExecutedAt,
+    string PolicyEnvironment,
+    string PolicyRule,
+    string PolicySummary,
+    bool PolicyAllowed,
+    string? PolicyReason);
 
 public static class AgentEndpoints
 {
@@ -303,7 +308,8 @@ public static class AgentEndpoints
         var admin = app.MapGroup("/api/agent").RequireAuthorization("Administrator");
 
         admin.MapGet("/approvals", async (int? take, ClaimsPrincipal user, IAgentRunStore runs,
-            IToolRegistry tools, IOptions<AgentOptions> agentOptions, TimeProvider clock, CancellationToken ct) =>
+            IToolRegistry tools, IApprovalPolicyEvaluator policies, IOptions<AgentOptions> agentOptions,
+            TimeProvider clock, CancellationToken ct) =>
         {
             var tenant = RequestScope.Tenant(user);
             var pending = await runs.ListPendingApprovalsAsync(tenant, Math.Clamp(take ?? 50, 1, 200), ct);
@@ -321,8 +327,13 @@ public static class AgentEndpoints
                 var steps = await runs.ListStepsAsync(group.Key, ct);
                 foreach (var approval in group)
                 {
+                    var descriptor = tools.Find(approval.ToolName)?.Descriptor;
+                    ApprovalPolicyCheck? policy = descriptor is null
+                        ? null
+                        : await policies.EvaluateAsync(tenant, descriptor,
+                            ApprovalRules.ParseArguments(approval.Arguments), ct);
                     contexts.Add(ToContext(ApprovalContextBuilder.Build(
-                        run, approval, steps, tools.Find(approval.ToolName)?.Descriptor, now, expiryHours)));
+                        run, approval, steps, descriptor, now, expiryHours, policy)));
                 }
             }
 
@@ -333,7 +344,8 @@ public static class AgentEndpoints
         admin.MapPost("/runs/{runId:guid}/approvals/{approvalId:guid}",
             async (Guid runId, Guid approvalId, DecideApprovalRequest body, ClaimsPrincipal user,
                 IAgentRunStore runs, IAgentRunner runner, IToolRegistry tools,
-                IOptions<AgentOptions> agentOptions, IAuditLog audit, TimeProvider clock,
+                IApprovalPolicyEvaluator policies, IOptions<AgentOptions> agentOptions,
+                IOptions<IntegrationOptions> integrationOptions, IAuditLog audit, TimeProvider clock,
                 HttpContext http, CancellationToken ct) =>
             {
                 var decision = (body.Decision ?? string.Empty).Trim().ToLowerInvariant();
@@ -364,7 +376,31 @@ public static class AgentEndpoints
                     return Conflict("This tool is no longer registered.", http);
                 if (!ToolPolicy.IsAllowed(settings, tool.Descriptor.Name))
                     return Conflict("This tool is disabled for this environment.", http);
-                var fingerprint = ToolPolicy.Fingerprint(tool.Descriptor, settings);
+
+                var arguments = ApprovalRules.ParseArguments(approval.Arguments);
+                var policy = await policies.EvaluateAsync(tenant, tool.Descriptor, arguments, ct);
+                var policyLabel = policy.Allowed ? "allowed" : "denied";
+                if (!policy.Allowed && decision == "approve")
+                {
+                    await audit.RecordAsync(tenant, subject, "agent.approval.policy", "agent_run",
+                        runId.ToString(),
+                        $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision=denied;phase=decision",
+                        http.TraceIdentifier, ct);
+                    return Conflict(
+                        $"The current approval policy does not allow this call: {policy.Reason ?? policy.Summary}", http);
+                }
+
+                var fingerprint = ToolPolicy.Fingerprint(tool.Descriptor, settings, integrationOptions.Value);
+                if (decision == "approve" && approval.PolicyFingerprint is not null &&
+                    approval.PolicyFingerprint != fingerprint)
+                {
+                    await audit.RecordAsync(tenant, subject, "agent.approval.policy", "agent_run",
+                        runId.ToString(),
+                        $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision=denied;phase=decision;reason=policy_changed",
+                        http.TraceIdentifier, ct);
+                    return Conflict(
+                        "The approval policy changed since this request. Refresh the inbox and decide again.", http);
+                }
 
                 var comment = string.IsNullOrWhiteSpace(body.Comment) ? null : body.Comment.Trim();
                 if (comment is { Length: > 1024 }) comment = comment[..1024];
@@ -402,13 +438,16 @@ public static class AgentEndpoints
                     if (!await runs.TryRequeueForResumeAsync(runId, tenant, clock.GetUtcNow(), ct))
                     {
                         await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
-                            runId.ToString(), $"tool={approval.ToolName};run_status=not_waiting",
+                            runId.ToString(),
+                            $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status=not_waiting",
                             http.TraceIdentifier, ct);
                         return Conflict("The run is no longer waiting for approval.", http);
                     }
 
                     await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
-                        runId.ToString(), $"tool={approval.ToolName};run_status=Queued", http.TraceIdentifier, ct);
+                        runId.ToString(),
+                        $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status=Queued",
+                        http.TraceIdentifier, ct);
                     return Results.Accepted($"/api/agent/runs/{runId}",
                         ToResponse(pendingRun with { Status = AgentRunStatus.Queued }));
                 }
@@ -421,7 +460,8 @@ public static class AgentEndpoints
                     : pendingRun.ToAccessScope();
                 var run = await runner.ResumeAsync(runId, pendingRun.CreatedBy, resumeScope, ct);
                 await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run", runId.ToString(),
-                    $"tool={approval.ToolName};run_status={run.Status}", http.TraceIdentifier, ct);
+                    $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status={run.Status}",
+                    http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(run));
             });
 
@@ -520,5 +560,7 @@ public static class AgentEndpoints
         context.PriorTools,
         context.Evidence.Select(item => new ApprovalEvidenceResponse(item.Kind, item.Title, item.Detail)).ToArray(),
         context.Approval.Decision.ToString(), context.Approval.DecidedBy, context.Approval.DecidedAt,
-        context.Approval.Comment, context.Approval.ExecutedAt);
+        context.Approval.Comment, context.Approval.ExecutedAt,
+        context.PolicyEnvironment, context.PolicyRule, context.PolicySummary, context.PolicyAllowed,
+        context.PolicyReason);
 }

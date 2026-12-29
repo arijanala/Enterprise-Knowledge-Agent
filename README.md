@@ -19,6 +19,7 @@ at a human approval gate before any privileged action.
 | Human-in-the-loop approval for privileged tools | `agent_approvals`, `POST /api/agent/runs/{id}/approvals/{approvalId}` |
 | Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
 | Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
+| Configurable approval rules by tool and environment (disable, replica, scale-up and deployment limits) | `Application/Agent/ApprovalRules.cs`, `Agent:ApprovalRules`, `Agent:ApprovalEnvironment` |
 | Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
 | Team workspace: share a run read-only with your own teams (groups) | `agent_runs.SharedGroups`, `PUT /api/agent/runs/{id}/share`, UI `/Team` |
 | Guardrails against a confused or hostile model | unknown tool, allow-list, required args, step/time budgets, invalid JSON |
@@ -174,12 +175,19 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Allow-list** — `Agent:AllowedTools` can disable tools per environment.
 - **Required arguments** — validated before invocation.
 - **Approval gate** — privileged tools pause the run and store the exact arguments and their hash.
+- **Policy rules by environment** — `Agent:ApprovalRules` can disable a privileged tool or apply
+  stricter limits per environment (maximum replicas, maximum scale-up delta, allowed deployments).
+  Rules are matched server-side and fail closed when configuration is invalid or missing for an
+  enabled privileged integration. A policy check runs at request time, when a person decides, and
+  again immediately before execution; a request denied by policy never reaches the integration,
+  and a policy change resets an approval to pending or denies it as `approval_policy_denied`.
 - **Executed once** — an approved call is marked `ExecutedAt`; a repeated request is refused.
 - **Time-bounded approval** — a decision after `Agent:ApprovalExpiryHours` (72 by default) is
   refused, and an approved call past the window is never executed. Expiry is re-checked at
   execution time, not only when the decision is made.
 - **Informed approval** — the inbox shows the goal, what the call changes, whether it is reversible,
-  and the runbook passages and observations the agent relied on, not only the tool and arguments.
+  the applicable policy environment, matched rule and limits, and the runbook passages and
+  observations the agent relied on, not only the tool and arguments.
 - **Four eyes** — the requester cannot decide their own approval (409).
 - **Observation truncation** — tool output is capped before it reaches the model.
 - **Model failure** — a provider error fails the run safely instead of retrying blindly.

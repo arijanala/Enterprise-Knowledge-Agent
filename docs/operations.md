@@ -217,6 +217,92 @@ The lease must exceed `Agent:TimeoutSeconds` plus one model or tool turn; startu
 a lease at or below the timeout. The sweep runs on every API replica, and the store transition is
 conditional, so a run is recovered and audited exactly once.
 
+## Approval policies
+
+`Agent:ApprovalEnvironment` names the current environment (for example `development`, `staging` or
+`production`) and `Agent:ApprovalRules` lists server-side rules for privileged tools. Rules are
+matched in order: the first rule whose `Tool` equals the tool name and whose `Environment` equals
+the current environment (or is `*`) applies. If no rule matches, the default policy applies:
+approval is required, with only the tool's built-in bounds. The model and UI never supply policy
+values.
+
+A rule's `Action` is `require_approval` (default) or `disable`. `require_approval` can add stricter
+conditions for `scale_deployment`:
+
+- `MaxReplicas` — upper bound for the requested replica count (must not exceed
+  `Integrations:Kubernetes:MaxReplicas`);
+- `MaxScaleUpDelta` — largest allowed increase from the current desired replica count, read from
+  the Kubernetes API at check time; if the current count cannot be read, a delta rule fails closed;
+- `AllowedDeployments` — optional deployment name allow-list.
+
+Realistic examples:
+
+Development (Kubernetes is off, so no scale rule is required; restart still needs approval by default):
+
+```json
+"Agent": {
+  "ApprovalEnvironment": "development",
+  "ApprovalRules": []
+}
+```
+
+Staging (Kubernetes is enabled, so a `scale_deployment` rule is required for this environment):
+
+```json
+"Agent": {
+  "ApprovalEnvironment": "staging",
+  "ApprovalRules": [
+    {
+      "Tool": "scale_deployment",
+      "Environment": "staging",
+      "Action": "require_approval",
+      "MaxReplicas": 8,
+      "MaxScaleUpDelta": 4,
+      "AllowedDeployments": ["payments-api", "search-api"]
+    }
+  ]
+}
+```
+
+Production (tighter scale limits, and `restart_service` is disabled by policy):
+
+```json
+"Agent": {
+  "ApprovalEnvironment": "production",
+  "ApprovalRules": [
+    {
+      "Tool": "scale_deployment",
+      "Environment": "production",
+      "Action": "require_approval",
+      "MaxReplicas": 6,
+      "MaxScaleUpDelta": 2,
+      "AllowedDeployments": ["payments-api"]
+    },
+    {
+      "Tool": "restart_service",
+      "Environment": "production",
+      "Action": "disable"
+    }
+  ]
+}
+```
+
+Startup validation fails closed when configuration is missing or invalid: the environment must be
+named, every rule must be well formed, scale limits are allowed only on `scale_deployment`, an
+enabled Kubernetes integration must have a rule covering `scale_deployment` in the current
+environment (or `*`), and a rule may not raise `MaxReplicas` above
+`Integrations:Kubernetes:MaxReplicas`. The runtime evaluator also fails closed on invalid
+configuration or when a required scale-up delta cannot be checked.
+
+A denied request creates no approval and never reaches the tool. The runner checks policy when the
+model asks, the decision endpoint checks it when an administrator decides, and the runner checks it
+again immediately before execution. A rule or environment change alters the stored policy
+fingerprint: an approved call under the old policy returns to pending, or, if the new policy
+disallows it, the approval is marked `Denied` and the run fails as `approval_policy_denied`. The
+inbox shows the environment, matched rule and limits (see `docs/runbook.md`). Policy evaluations
+write `agent.approval.policy` audit rows with actor, tenant, run, tool, environment, matched rule
+and decision; approval decision audit rows carry the same fields. No tokens or secrets are written.
+
 ## Approval expiry
 
 A privileged call stays actionable for `Agent:ApprovalExpiryHours` (72 by default; `0` disables).

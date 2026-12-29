@@ -29,9 +29,10 @@ The model is never an authorization control. Before a tool runs, the loop checks
 1. the tool name exists in the registry;
 2. the tool is not disabled by `Agent:AllowedTools`;
 3. every required argument is present;
-4. if the tool is privileged, an approval bound to the exact invocation exists and is approved;
-5. the approved decision still matches the tool's current policy fingerprint (name, approval
-   requirement and allow-list state).
+4. if the tool is privileged, the server-side approval rules allow the call in this environment;
+5. if the tool is privileged, an approval bound to the exact invocation exists and is approved;
+6. the approved decision still matches the tool's current policy fingerprint (name, approval
+   requirement, allow-list state, environment and applicable approval rules).
 
 Tools receive a context built from the token (`TenantId`, `UserId`, `AccessScope`, `RunId`) and
 cannot be told to act on another tenant. `search_runbooks` additionally rechecks every candidate
@@ -59,7 +60,28 @@ reaches the model.
 
 The optional Kubernetes adapter is read-only for `get_recent_deployments`. Its one write action,
 `scale_deployment`, requires approval, validates the deployment name, and bounds the replica count
-by `Integrations:Kubernetes:MaxReplicas`. It is registered only when the adapter is enabled.
+by `Integrations:Kubernetes:MaxReplicas`. It is registered only when the adapter is enabled, and
+startup validation requires an approval rule to cover it in the current environment.
+
+### Approval policy rules
+
+`Agent:ApprovalEnvironment` names the deployment environment and `Agent:ApprovalRules` lists rules
+for privileged tools. The first rule that matches the tool name and the current environment (or
+`*`) applies. With no matching rule the default policy requires approval and adds no limits beyond
+the tool's own bounds. A rule can set `Action` to `disable`, which blocks the tool before any
+approval request is created, or `require_approval` with stricter scale conditions: `MaxReplicas`,
+`MaxScaleUpDelta` (checked against the current desired replicas read from Kubernetes) and
+`AllowedDeployments`. Policy values come only from server configuration; the model and UI cannot
+supply or override them.
+
+Configuration fails closed. Startup rejects an enabled Kubernetes integration without a matching
+`scale_deployment` rule, a rule that widens `Integrations:Kubernetes:MaxReplicas`, scale limits on
+another tool, or a malformed rule or environment name. At runtime the evaluator also rejects
+invalid configuration, a disabled tool, a disallowed deployment, a request over a limit, or a
+scale-up delta it cannot check because the current replica count is unavailable. A denied request
+creates no approval and never calls the tool. At execution time the runner re-evaluates the stored
+arguments against the current policy before invoking the tool; a changed fingerprint resets the
+approval to pending, and a stricter policy denies it as `approval_policy_denied`.
 
 The optional log reader is read-only and feeds only `get_incident_context`, which never changes a
 system. The response is bounded by `Integrations:Logs:MaxLines`, each line is truncated before it
@@ -82,10 +104,13 @@ what makes the gate meaningful:
   marked `Expired` and their run fails as `approval_expired`; they are never executed. The sweep
   that retires them runs on the API recovery worker, and the runner enforces the same check on
   resume, so an inline deployment reaches the same outcome.
-- **Policy-bound.** Each request stores a fingerprint of the tool's approval policy. Before
-  execution the runner recomputes it; if the policy changed after the decision (for example a
-  deployment removed the tool from the allow-list, or a new approval requirement appeared), the
-  decision is reset to pending, the run waits again, and the action does not execute.
+- **Policy-bound.** Each request stores a fingerprint of the tool's approval policy, including
+  the environment and applicable approval rules. The decision endpoint refuses a stale request
+  with 409, and before execution the runner recomputes the fingerprint. If the policy changed after
+  the decision (for example a deployment changed a rule limit, removed the tool from the allow-list,
+  or a new approval requirement appeared), the decision is reset to pending and the run waits
+  again. If the new policy does not allow the call at all, the approval is marked `Denied`, the run
+  fails as `approval_policy_denied`, and the tool never executes.
 - **Rejection is terminal for that invocation.** The model is told not to retry and must explain the
   blocker.
 
@@ -94,10 +119,12 @@ and optional comment.
 
 A decision needs more than a tool name. The inbox projects the durable trajectory into a payload:
 the run goal, the exact stored arguments, the tool's declared impact and whether it is reversible,
-the tools already called, and the reasoning, runbook passage and observations recorded *before* the
-request. Steps written after the request are excluded, so the approver sees what the agent knew when
-it asked. The projection is computed from stored rows (`ApprovalContextBuilder`); the API endpoint
-returns it, and the UI only renders it.
+the applicable policy environment, matched rule and limits, the tools already called, and the
+reasoning, runbook passage and observations recorded *before* the request. Steps written after the
+request are excluded, so the approver sees what the agent knew when it asked. The projection is
+computed from stored rows (`ApprovalContextBuilder`) and the current server policy; the API endpoint
+returns it, and the UI only renders it. A tool blocked by the current policy is shown as blocked
+and cannot be approved.
 
 ## Prompt injection
 
@@ -115,8 +142,11 @@ decision labels; tenant, user, goal, arguments and observations are never metric
 
 ## Audit and retention
 
-Run starts, approval decisions and runbook searches append tenant-scoped rows to `audit_events`
-through `IAuditLog`. The worker's `RetentionWorker` purges audit rows older than
+Run starts, approval decisions, policy evaluations and runbook searches append tenant-scoped rows
+to `audit_events` through `IAuditLog`. Each policy evaluation records `agent.approval.policy` with
+the actor, tenant, run id, tool, environment, matched rule and decision; approval outcome events
+carry the same policy fields. Audit details contain no tokens, URLs, credentials or arguments. The
+worker's `RetentionWorker` purges audit rows older than
 `Retention:AuditDays` (365 by default). Finished runs, their steps and their approvals are purged
 when older than `Retention:RunDays` (30 by default; 0 disables). Runs that are still running or
 waiting for approval are never purged.

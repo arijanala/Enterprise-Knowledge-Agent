@@ -52,6 +52,18 @@ else
                 <strong>If approved:</strong> @approval.Impact
             </div>
 
+            <h3>Policy</h3>
+            <p class="muted">
+                Environment <code>@approval.PolicyEnvironment</code> · matched rule <code>@approval.PolicyRule</code>
+            </p>
+            <p>@approval.PolicySummary</p>
+            @if (!approval.PolicyAllowed)
+            {
+                <div class="alert alert-error" role="alert">
+                    Blocked by the current policy: @approval.PolicyReason
+                </div>
+            }
+
             @if (approval.PriorTools.Count > 0)
             {
                 <p class="muted">Checked before asking: @string.Join(", ", approval.PriorTools)</p>
@@ -79,7 +91,10 @@ else
             <form method="post" asp-page-handler="Decide"
                   asp-route-runId="@approval.RunId" asp-route-approvalId="@approval.Id">
                 <input type="text" name="comment" maxlength="1024" placeholder="Reason (recorded with the decision)" />
-                <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+                @if (approval.PolicyAllowed)
+                {
+                    <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+                }
                 <button class="btn btn-quiet" type="submit" name="decision" value="reject">Reject</button>
             </form>
 

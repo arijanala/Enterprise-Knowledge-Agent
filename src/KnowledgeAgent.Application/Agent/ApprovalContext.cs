@@ -20,7 +20,12 @@ public sealed record ApprovalContext(
     IReadOnlyList<string> PriorTools,
     IReadOnlyList<ApprovalEvidence> Evidence,
     DateTimeOffset? ExpiresAt,
-    long? SecondsUntilExpiry);
+    long? SecondsUntilExpiry,
+    string PolicyEnvironment,
+    string PolicyRule,
+    string PolicySummary,
+    bool PolicyAllowed,
+    string? PolicyReason);
 
 public static class ApprovalContextBuilder
 {
@@ -34,7 +39,8 @@ public static class ApprovalContextBuilder
         IReadOnlyList<AgentStep> steps,
         ToolDescriptor? tool,
         DateTimeOffset now,
-        int expiryHours)
+        int expiryHours,
+        ApprovalPolicyCheck? policy = null)
     {
         var ordered = steps.OrderBy(step => step.Sequence).ToArray();
 
@@ -99,7 +105,12 @@ public static class ApprovalContextBuilder
             priorTools,
             evidence,
             expiresAt,
-            secondsUntilExpiry);
+            secondsUntilExpiry,
+            policy?.Environment ?? "unknown",
+            policy?.Rule ?? "unavailable",
+            policy?.Summary ?? "No policy check is available for this request.",
+            policy?.Allowed ?? false,
+            policy?.Reason);
     }
 
     private static string Truncate(string text) =>

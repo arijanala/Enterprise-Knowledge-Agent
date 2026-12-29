@@ -117,6 +117,34 @@ public sealed class AgentOptions
     /// </summary>
     public bool QueueRuns { get; set; }
     public int QueuePollSeconds { get; set; } = 2;
+    /// <summary>
+    /// Deployment environment matched against <see cref="ApprovalRules"/>, for example
+    /// <c>development</c>, <c>staging</c> or <c>production</c>. Server-side only.
+    /// </summary>
+    public string ApprovalEnvironment { get; set; } = "development";
+    /// <summary>
+    /// Optional rules for privileged tools. The first rule that matches the tool name and the
+    /// current environment applies; when none matches, the default policy requires approval with
+    /// only the tool's built-in bounds. Rules come from server configuration only.
+    /// </summary>
+    public ApprovalRuleOptions[] ApprovalRules { get; set; } = [];
+}
+
+/// <summary>
+/// One server-side approval rule. <see cref="Action"/> is <c>require_approval</c> (default) or
+/// <c>disable</c>. Scale limits apply only to <c>scale_deployment</c> and are stricter than the
+/// integration's own bound.
+/// </summary>
+public sealed class ApprovalRuleOptions
+{
+    public string Tool { get; set; } = "";
+    /// <summary>Environment name, or <c>*</c> to match every environment.</summary>
+    public string Environment { get; set; } = "*";
+    /// <summary><c>require_approval</c> (default) or <c>disable</c>.</summary>
+    public string Action { get; set; } = "require_approval";
+    public int? MaxReplicas { get; set; }
+    public int? MaxScaleUpDelta { get; set; }
+    public string[] AllowedDeployments { get; set; } = [];
 }
 
 /// <summary>

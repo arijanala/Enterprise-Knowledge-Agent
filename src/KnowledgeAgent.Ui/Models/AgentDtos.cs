@@ -56,7 +56,12 @@ public sealed record ApprovalContextDto(
     string? DecidedBy,
     DateTimeOffset? DecidedAt,
     string? Comment,
-    DateTimeOffset? ExecutedAt);
+    DateTimeOffset? ExecutedAt,
+    string? PolicyEnvironment = null,
+    string? PolicyRule = null,
+    string? PolicySummary = null,
+    bool PolicyAllowed = true,
+    string? PolicyReason = null);
 
 public sealed record RunCountDto(int Total);
 

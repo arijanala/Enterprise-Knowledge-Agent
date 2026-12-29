@@ -41,6 +41,9 @@ The queue of privileged tool calls waiting for a human. Each card carries:
 
 - the tool, the requester, the time, and a **Reversible / Not reversible** badge;
 - the goal, and **If approved:** a plain statement of what the call changes;
+- **Policy**: the environment, the matched rule (`ApprovalRules[n]` or `default`) and the limits
+  that applied, such as maximum replicas, allowed deployments or maximum scale-up delta. If the
+  current policy blocks the call, the card shows why and the Approve button is hidden;
 - the tools the agent called before asking (`Checked before asking`), as context;
 - **Evidence**: the runbook passages and observations the agent relied on;
 - **Exact call**: the stored arguments, which are the arguments that execute;
@@ -55,8 +58,9 @@ Rules the inbox enforces, from the API:
   approve their own run's restart; another administrator must.
 - **Expiry**: a decision past the window is refused, and the run is failed as `approval_expired`.
 - **Executed once**: an approved call is marked executed; asking again is refused.
-- **Re-authorization**: the tool policy is re-checked on resume, so an approval stored under an older
-  policy is refused if the policy has since changed.
+- **Re-authorization**: the tool policy and approval rules are re-checked when the decision is
+  recorded and immediately before execution. A changed policy resets the approval to pending, or
+  marks it `Denied` and fails the run as `approval_policy_denied` if the call is no longer allowed.
 
 A card stays actionable until it expires (72 hours by default), so hours of waiting is a decision
 backlog, not a fault: the `AgentApprovalPendingForADay` warning says approvers are not responding.

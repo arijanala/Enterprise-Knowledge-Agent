@@ -47,7 +47,8 @@ public sealed class TestAuthHandler(
         value.Split(',', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
 }
 
-public sealed class TestWebApplicationFactory(bool queueRuns = false) : WebApplicationFactory<Program>
+public sealed class TestWebApplicationFactory(
+    bool queueRuns = false, IReadOnlyDictionary<string, string?>? settings = null) : WebApplicationFactory<Program>
 {
     public InMemoryDocumentRepository Repository { get; } = new(TimeProvider.System);
     public FakeVectorSearch VectorSearch { get; } = new();
@@ -69,6 +70,8 @@ public sealed class TestWebApplicationFactory(bool queueRuns = false) : WebAppli
         // a background worker. Tests that exercise the queue opt in through the constructor.
         builder.UseSetting("Agent:QueueRuns", queueRuns ? "true" : "false");
         builder.UseSetting("Agent:QueuePollSeconds", "1");
+        foreach (var (key, value) in settings ?? new Dictionary<string, string?>())
+            builder.UseSetting(key, value);
         builder.ConfigureTestServices(services =>
         {
             services.RemoveAll<IDocumentRepository>();
