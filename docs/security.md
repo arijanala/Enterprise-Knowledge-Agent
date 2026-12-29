@@ -97,6 +97,14 @@ returns a failure and creates no local or fabricated ticket. The adapter token n
 and create-ticket permission for the configured project or queue, and comes from server
 configuration or the secret store, never from source-controlled files or the model.
 
+The Incidents page and `GET /api/incidents` return an explicit source and status (`local` or
+`external`; `ok`, `unavailable` or `unsupported`) instead of letting the UI infer the source from
+ticket contents. The endpoint stays tenant-scoped and requires the Employee role. When ticketing is
+enabled but unavailable, the response carries a fixed safe message with no exception, URL or token
+detail and empty tickets; it never returns local rows. External tickets carry no local id and are
+never resolvable here: `/api/admin/incidents/{id}/resolve` stays administrator-only, tenant-scoped
+and local-only, and no external resolve operation exists.
+
 The optional telemetry adapter is read-only. It returns bounded metrics, alerts or recent events for
 one service, each field capped before reaching the model. A failed or malformed response is reported
 as telemetry unavailable; the context never invents signals or treats missing telemetry as healthy.

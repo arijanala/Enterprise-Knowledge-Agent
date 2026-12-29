@@ -98,8 +98,8 @@ public sealed class ApprovalPolicyApiTests
         var waiting = await started.Content.ReadFromJsonAsync<RunDto>(Json);
 
         Assert.Equal("WaitingForApproval", waiting!.Status);
-        var before = await alice.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=open", Json);
-        Assert.Empty(before!);
+        var before = await alice.GetFromJsonAsync<IncidentListDto>("/api/incidents?status=open", Json);
+        Assert.Empty(before!.Tickets);
 
         using var admin = factory.Client("admin", "tenant-a", "administrator");
         var approval = Assert.Single((await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json))!);
@@ -111,11 +111,13 @@ public sealed class ApprovalPolicyApiTests
             $"/api/agent/runs/{waiting.Id}/approvals/{approval.Id}", new { decision = "approve" });
         Assert.Equal(HttpStatusCode.OK, decided.StatusCode);
 
-        var after = await alice.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=open", Json);
-        var ticket = Assert.Single(after!);
+        var after = await alice.GetFromJsonAsync<IncidentListDto>("/api/incidents?status=open", Json);
+        var ticket = Assert.Single(after!.Tickets);
         Assert.Equal("payments-api", ticket.Service);
         Assert.Equal("SEV-2", ticket.Severity);
     }
+
+    private sealed record IncidentListDto(List<IncidentDto> Tickets);
 
     private sealed record IncidentDto(Guid Id, string Service, string Severity);
 

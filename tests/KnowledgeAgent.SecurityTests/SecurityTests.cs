@@ -205,14 +205,15 @@ public sealed class SecurityTests
         Assert.Equal(HttpStatusCode.Unauthorized, (await anonymous.GetAsync("/api/incidents")).StatusCode);
 
         using var client = factory.Client("bob", "tenant-a", "employee", "hr");
-        var all = await client.GetFromJsonAsync<List<IncidentDto>>("/api/incidents", Json);
+        var all = await client.GetFromJsonAsync<IncidentListDto>("/api/incidents", Json);
 
-        Assert.Equal(2, all!.Count);
-        Assert.DoesNotContain(all, ticket => ticket.Summary == "tenant B outage");
+        Assert.Equal("local", all!.Source);
+        Assert.Equal(2, all.Tickets.Count);
+        Assert.DoesNotContain(all.Tickets, ticket => ticket.Summary == "tenant B outage");
 
-        var filtered = await client.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?service=payments-api", Json);
+        var filtered = await client.GetFromJsonAsync<IncidentListDto>("/api/incidents?service=payments-api", Json);
 
-        var ticket = Assert.Single(filtered!);
+        var ticket = Assert.Single(filtered!.Tickets);
         Assert.Equal("SEV-2", ticket.Severity);
         Assert.Equal("alice", ticket.CreatedBy);
     }
@@ -371,20 +372,20 @@ public sealed class SecurityTests
         var resolved = await admin.PostAsync($"/api/admin/incidents/{ticket.Id}/resolve", null);
         resolved.EnsureSuccessStatusCode();
 
-        var open = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents", Json);
-        Assert.Empty(open!);
+        var open = await admin.GetFromJsonAsync<IncidentListDto>("/api/incidents", Json);
+        Assert.Empty(open!.Tickets);
         Assert.Contains(factory.Audit.Entries, entry =>
             entry.Action == "incident.resolve" && entry.ActorId == "admin" &&
             entry.ResourceId == ticket.Id.ToString());
 
-        var resolvedHistory = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=resolved", Json);
-        var closed = Assert.Single(resolvedHistory!);
+        var resolvedHistory = await admin.GetFromJsonAsync<IncidentListDto>("/api/incidents?status=resolved", Json);
+        var closed = Assert.Single(resolvedHistory!.Tickets);
         Assert.Equal("resolved", closed.Status);
         Assert.Equal("admin", closed.ResolvedBy);
         Assert.NotNull(closed.ResolvedAt);
 
-        var all = await admin.GetFromJsonAsync<List<IncidentDto>>("/api/incidents?status=all", Json);
-        Assert.Single(all!);
+        var all = await admin.GetFromJsonAsync<IncidentListDto>("/api/incidents?status=all", Json);
+        Assert.Single(all!.Tickets);
 
         var rejected = await admin.GetAsync("/api/incidents?status=snoozed");
         Assert.Equal(HttpStatusCode.BadRequest, rejected.StatusCode);
@@ -460,7 +461,11 @@ public sealed class SecurityTests
 
     private sealed record PrincipalView(string PrincipalType, string PrincipalId, int GrantCount);
 
+    private sealed record IncidentListDto(
+        string Source, string Status, string? Message, List<IncidentDto> Tickets);
+
     private sealed record IncidentDto(
-        Guid Id, string Reference, string Service, string Severity, string Summary, string Status,
-        string CreatedBy, string? ResolvedBy, DateTimeOffset? ResolvedAt);
+        string Source, Guid? Id, string Reference, string Service, string Severity, string Summary,
+        string Status, string? CreatedBy, DateTimeOffset? CreatedAt, string? ResolvedBy,
+        DateTimeOffset? ResolvedAt, bool CanResolve);
 }

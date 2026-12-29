@@ -99,13 +99,13 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
 
     // ------------------------------------------------------------ incidents
 
-    public async Task<IReadOnlyList<IncidentTicketDto>> ListIncidentsAsync(
+    public async Task<IncidentListDto> ListIncidentsAsync(
         string? service = null, string? status = "open", CancellationToken cancellationToken = default)
     {
         var query = new List<string> { $"status={Uri.EscapeDataString(status ?? "open")}" };
         if (!string.IsNullOrWhiteSpace(service)) query.Add($"service={Uri.EscapeDataString(service)}");
-        return await SendListAsync<IncidentTicketDto>("api/incidents?" + string.Join('&', query),
-            cancellationToken);
+        return await SendAsync<IncidentListDto>(HttpMethod.Get,
+            "api/incidents?" + string.Join('&', query), content: null, cancellationToken);
     }
 
     public async Task ResolveIncidentAsync(Guid id, CancellationToken cancellationToken = default)

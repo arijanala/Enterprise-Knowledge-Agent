@@ -1,6 +1,7 @@
 using System.Security.Claims;
 using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Application.Runbooks;
 using KnowledgeAgent.Domain;
 
@@ -19,18 +20,32 @@ public sealed record ServiceHealthResponse(
     DateTimeOffset UpdatedAt,
     DateTimeOffset? LastRestartAt);
 
-/// <summary>One ticket the agent opened, so the queue is readable without a run transcript.</summary>
+/// <summary>
+/// The incident list with an explicit data source and state. <c>Source</c> is <c>local</c> or
+/// <c>external</c>; <c>Status</c> is <c>ok</c>, <c>unavailable</c> (external ticketing enabled but
+/// the read failed) or <c>unsupported</c> (external ticketing cannot serve the requested filter).
+/// The shape is fixed so the UI never has to infer the source from ticket contents.
+/// </summary>
+public sealed record IncidentListResponse(
+    string Source,
+    string Status,
+    string? Message,
+    IReadOnlyList<IncidentTicketResponse> Tickets);
+
+/// <summary>One incident ticket. Local tickets have an id and can be resolved; external ones cannot.</summary>
 public sealed record IncidentTicketResponse(
-    Guid Id,
+    string Source,
+    Guid? Id,
     string Reference,
     string Service,
     string Severity,
     string Summary,
     string Status,
-    string CreatedBy,
-    DateTimeOffset CreatedAt,
+    string? CreatedBy,
+    DateTimeOffset? CreatedAt,
     string? ResolvedBy,
-    DateTimeOffset? ResolvedAt);
+    DateTimeOffset? ResolvedAt,
+    bool CanResolve);
 
 public static class EndpointExtensions
 {
@@ -60,9 +75,11 @@ public static class EndpointExtensions
         }).RequireRateLimiting("search");
 
         // The ticket queue the agent writes to, tenant-scoped and newest first. A resolved ticket
-        // keeps who closed it and when, so the history explains an empty open queue.
+        // keeps who closed it and when, so the history explains an empty open queue. When external
+        // ticketing is enabled the list comes from that adapter only; an outage is reported as
+        // unavailable and never filled with local rows.
         api.MapGet("/incidents", async (string? service, string? status, int? take, ClaimsPrincipal user,
-            IIncidentTicketStore tickets, CancellationToken ct) =>
+            IIncidentTicketStore tickets, ITicketReader ticketing, CancellationToken ct) =>
         {
             var requested = string.IsNullOrWhiteSpace(status) ? "open" : status.Trim().ToLowerInvariant();
             if (requested is not ("open" or "resolved" or "all"))
@@ -73,9 +90,30 @@ public static class EndpointExtensions
 
             var tenant = RequestScope.Tenant(user);
             var filter = string.IsNullOrWhiteSpace(service) ? null : service.Trim();
+            var limit = Math.Clamp(take ?? 100, 1, 200);
+
+            if (ticketing.Enabled)
+            {
+                // The external adapter reads open tickets only. Refuse to relabel another filter's
+                // result instead of ignoring the filter or falling back to local rows.
+                if (requested != "open")
+                    return Results.Ok(new IncidentListResponse(ExternalSource, UnsupportedStatus,
+                        "The external ticketing source lists open tickets only. Use the configured " +
+                        "ticketing system to see resolved or all tickets.", []));
+
+                var external = await ticketing.ListOpenAsync(tenant, filter, ct);
+                if (external is null)
+                    return Results.Ok(new IncidentListResponse(ExternalSource, UnavailableStatus,
+                        "The external ticketing system is unavailable. No local tickets are shown.", []));
+
+                return Results.Ok(new IncidentListResponse(ExternalSource, OkStatus, null,
+                    external.Take(limit).Select(ToResponse).ToArray()));
+            }
+
             var listed = await tickets.ListAsync(tenant, filter, requested == "all" ? null : requested,
-                Math.Clamp(take ?? 100, 1, 200), ct);
-            return Results.Ok(listed.Select(ToResponse));
+                limit, ct);
+            return Results.Ok(new IncidentListResponse(LocalSource, OkStatus, null,
+                listed.Select(ToResponse).ToArray()));
         });
 
         // The catalog the health tool reads, so a person can see the same state the agent saw.
@@ -117,7 +155,18 @@ public static class EndpointExtensions
         return app;
     }
 
+    private const string LocalSource = "local";
+    private const string ExternalSource = "external";
+    private const string OkStatus = "ok";
+    private const string UnavailableStatus = "unavailable";
+    private const string UnsupportedStatus = "unsupported";
+
     private static IncidentTicketResponse ToResponse(IncidentTicket ticket) => new(
-        ticket.Id, ticket.Reference, ticket.Service, ticket.Severity, ticket.Summary,
-        ticket.Status, ticket.CreatedBy, ticket.CreatedAt, ticket.ResolvedBy, ticket.ResolvedAt);
+        LocalSource, ticket.Id, ticket.Reference, ticket.Service, ticket.Severity, ticket.Summary,
+        ticket.Status, ticket.CreatedBy, ticket.CreatedAt, ticket.ResolvedBy, ticket.ResolvedAt,
+        CanResolve: ticket.Status == "open");
+
+    private static IncidentTicketResponse ToResponse(TicketSummary ticket) => new(
+        ExternalSource, null, ticket.Reference, ticket.Service, ticket.Severity, ticket.Summary,
+        ticket.Status, null, ticket.CreatedAt, null, null, CanResolve: false);
 }

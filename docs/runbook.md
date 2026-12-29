@@ -217,18 +217,41 @@ arguments, and retention purges them after `Retention:AuditDays` (365 by default
 
 ## Incidents (`/Incidents`)
 
-Tickets the agent opened with `create_incident_ticket` when no external ticketing integration is
-enabled, plus any opened by other paths. The local tracker is authoritative in that case; Jira or
-the configured webhook is a mirror, and a failed mirror does not remove the ticket here. When
-`Integrations:Ticketing` is enabled, ticket reads and creates go to the external tracker instead;
-external tickets are visible through `get_incident_context` and `get_open_incidents`, not this page.
+The page shows tickets from one source at a time and labels that source clearly:
 
-- Filters: `service` (substring) and `status` — `open` (default), `resolved`, `all`.
-- **Resolve** is administrator-only, asks for confirmation, records who resolved it and when, and
-  writes an `incident.resolve` audit event. A resolved ticket keeps leaving the open queue; its
-  history is still there under `resolved`.
+| Ticketing config | Source badge | Availability badge | What is shown |
+| --- | --- | --- | --- |
+| `Integrations:Ticketing:Enabled=false` (default) | **Local database** | **Available** | Local `incident_tickets` rows in the tenant, as before. Jira or the webhook is only a mirror; a failed mirror does not remove the local ticket. |
+| Enabled and the read succeeds | **External ticketing** | **Available** | External open tickets for the tenant. Local rows are not shown. |
+| Enabled and the read fails | **External ticketing** | **Unavailable** | No tickets and a short safe message. The page does not fall back to local rows. |
+| Enabled and `status=resolved` or `all` | **External ticketing** | **Open tickets only** | No tickets; a message explains the external source lists open tickets only. |
+
+- Filters: `service` (substring) and `status` — `open` (default), `resolved`, `all`. The external
+  source supports `open` only.
+- **Resolve** is local-only and administrator-only. It appears only for open local tickets, asks for
+  confirmation, records who resolved it and when, and writes an `incident.resolve` audit event. The
+  resolved ticket leaves the open queue; its history is still under `resolved`. External tickets
+  have no resolve button, even for an administrator, because no external resolve operation exists.
 - The resolve action is not a place to add commentary: the reason belongs in the linked run or the
-  mirror system.
+  tracker.
+- An API error (for example the API itself is unreachable) shows the existing error banner instead
+  of a misleading empty list.
+
+Manual UI checks (there is no UI test project):
+
+1. Default config: sign in as `alice`, open `/Incidents`. Expect the **Local database** and
+   **Available** badges, local tickets, and no Resolve button.
+2. Sign in as `admin` with the default config: expect Resolve on open local tickets; resolving
+   removes the ticket from `open` and shows it under `resolved`.
+3. Enable ticketing against the local test service (or any service implementing `/tickets`): expect
+   **External ticketing**, the external tickets, no local tickets, and no Opened by/Resolved columns
+   or Resolve button. Choose `resolved` or `all`: expect the **Open tickets only** badge and message.
+4. Enable ticketing with the service stopped or returning an error: expect **External ticketing**
+   and **Unavailable**, with no tickets and no local rows.
+5. Enable ticketing with an empty ticket list: expect **External ticketing**, **Available**, and the
+   empty external message.
+
+See `docs/operations.md` for the local HTTP test service commands.
 
 ## Services (`/Services`)
 

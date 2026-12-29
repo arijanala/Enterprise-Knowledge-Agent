@@ -20,9 +20,21 @@ public sealed class IncidentsModel(ApiClient api) : PageModel
     [BindProperty(SupportsGet = true)]
     public string? Status { get; set; } = "open";
 
-    public IReadOnlyList<IncidentTicketDto> Tickets { get; private set; } = [];
+    public IncidentListDto? Result { get; private set; }
+    public IReadOnlyList<IncidentTicketDto> Tickets => Result?.Tickets ?? [];
     public string? ErrorMessage { get; private set; }
     public bool IsAdministrator => User.IsInRole("administrator");
+
+    public bool IsExternal => string.Equals(Result?.Source, "external", StringComparison.OrdinalIgnoreCase);
+    public bool IsUnavailable => string.Equals(Result?.Status, "unavailable", StringComparison.OrdinalIgnoreCase);
+    public bool IsUnsupported => string.Equals(Result?.Status, "unsupported", StringComparison.OrdinalIgnoreCase);
+    public string SourceLabel => IsExternal ? "External ticketing" : "Local database";
+    public string AvailabilityLabel => Result?.Status?.ToLowerInvariant() switch
+    {
+        "unavailable" => "Unavailable",
+        "unsupported" => "Open tickets only",
+        _ => "Available"
+    };
 
     public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
     {
@@ -30,7 +42,7 @@ public sealed class IncidentsModel(ApiClient api) : PageModel
 
         try
         {
-            Tickets = await api.ListIncidentsAsync(
+            Result = await api.ListIncidentsAsync(
                 string.IsNullOrWhiteSpace(Service) ? null : Service.Trim(), Status, cancellationToken);
         }
         catch (SessionExpiredException)

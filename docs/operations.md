@@ -498,6 +498,48 @@ retried by the resilience pipeline.
 policy rule can set `Action: "disable"` for `create_incident_ticket` in stricter environments; there
 is no rule action that bypasses approval.
 
+#### Incidents page and `/api/incidents`
+
+`GET /api/incidents?service=&status=` returns a fixed shape so the UI never infers the source from
+ticket contents:
+
+```json
+{
+  "source": "local",
+  "status": "ok",
+  "message": null,
+  "tickets": [
+    {
+      "source": "local",
+      "id": "...",
+      "reference": "INC-0001",
+      "service": "payments-api",
+      "severity": "SEV-2",
+      "summary": "Checkout 503s",
+      "status": "open",
+      "createdBy": "alice",
+      "createdAt": "2026-12-28T09:00:00+00:00",
+      "resolvedBy": null,
+      "resolvedAt": null,
+      "canResolve": true
+    }
+  ]
+}
+```
+
+| State | `source` | `status` | `tickets` | Meaning |
+| --- | --- | --- | --- | --- |
+| Ticketing disabled | `local` | `ok` | Local rows in the tenant | Existing demo behavior; `resolved` and `all` work against the local tracker |
+| Ticketing enabled, read succeeded | `external` | `ok` | External open tickets | Local rows are not read or shown |
+| Ticketing enabled, read failed | `external` | `unavailable` | Empty | Fixed safe message; no exception, URL or token detail; never local fallback |
+| Ticketing enabled, `status=resolved` or `all` | `external` | `unsupported` | Empty | The external adapter reads open tickets only |
+
+The `/Incidents` UI shows a **Source** badge (`Local database` or `External ticketing`) and an
+availability badge (`Available`, `Unavailable` or `Open tickets only`). External tickets have no
+local id and `canResolve: false`; the UI hides the local-only columns and the Resolve button. The
+resolve endpoint `/api/admin/incidents/{id}/resolve` remains administrator-only, tenant-scoped and
+local-only. No external resolve write action exists.
+
 #### Telemetry adapter
 
 `Integrations:Telemetry:Enabled` (default `false`) registers the read-only `HttpTelemetryReader`.
@@ -517,3 +559,37 @@ the section says `Telemetry: telemetry collection is not enabled.` Metrics recor
 
 The whole incident context observation is capped before it reaches the model, so large ticket or
 signal responses cannot exceed the `Agent:MaxObservationChars` budget.
+
+### Local adapter validation
+
+`tests/Shared/LocalIntegrationServer.cs` is a test fixture that starts a real Kestrel HTTP server on
+`http://127.0.0.1:<port>` (ephemeral port). It implements the documented contracts:
+
+- `GET /tickets?status=open&service=...` and `POST /tickets`;
+- `GET /signals?service=...`.
+
+It can require a bearer token, return `503`, delay past the adapter timeout, return malformed JSON
+or a missing ticket reference, and return more rows than the adapter limit. It records every
+request so the tests check methods, paths, headers and the create body. No Docker, cloud service or
+account is needed.
+
+Run the real HTTP adapter validation:
+
+```powershell
+dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~AdapterHttpValidationTests"
+```
+
+This covers ticket reads and creates, telemetry reads, bearer tokens, timeout and failure handling,
+malformed responses and response limits over real HTTP requests. The existing stub-handler unit
+tests in `tests/KnowledgeAgent.UnitTests/IntegrationTests.cs` stay in place.
+
+Run the Incidents API and approval-path validation, which also uses the local HTTP server for
+ticket reads and for `create_incident_ticket` approved through the normal inbox flow:
+
+```powershell
+dotnet test tests/KnowledgeAgent.SecurityTests/KnowledgeAgent.SecurityTests.csproj -c Release --filter "FullyQualifiedName~IncidentsSourceApiTests"
+```
+
+For a manual local demo, start any local service that implements the contracts above and set
+`Integrations:Ticketing:BaseUrl` and `Integrations:Telemetry:BaseUrl` to its URL. The fixture itself
+is test-only and stops when the test run ends.

@@ -2,6 +2,7 @@ using System.Security.Claims;
 using System.Text.Encodings.Web;
 using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Domain;
 using KnowledgeAgent.Infrastructure;
 using Microsoft.AspNetCore.Authentication;
@@ -48,7 +49,8 @@ public sealed class TestAuthHandler(
 }
 
 public sealed class TestWebApplicationFactory(
-    bool queueRuns = false, IReadOnlyDictionary<string, string?>? settings = null) : WebApplicationFactory<Program>
+    bool queueRuns = false, IReadOnlyDictionary<string, string?>? settings = null,
+    ITicketReader? ticketReader = null, ITicketCreator? ticketCreator = null) : WebApplicationFactory<Program>
 {
     public InMemoryDocumentRepository Repository { get; } = new(TimeProvider.System);
     public FakeVectorSearch VectorSearch { get; } = new();
@@ -86,6 +88,16 @@ public sealed class TestWebApplicationFactory(
             services.RemoveAll<IAgentModel>();
             services.RemoveAll<IServiceHealthStore>();
             services.RemoveAll<IIncidentTicketStore>();
+            if (ticketReader is not null)
+            {
+                services.RemoveAll<ITicketReader>();
+                services.AddSingleton(ticketReader);
+            }
+            if (ticketCreator is not null)
+            {
+                services.RemoveAll<ITicketCreator>();
+                services.AddSingleton(ticketCreator);
+            }
 
             services.AddSingleton<IDocumentRepository>(Repository);
             services.AddSingleton<IVectorSearch>(VectorSearch);

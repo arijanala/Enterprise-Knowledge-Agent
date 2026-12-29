@@ -30,7 +30,7 @@ at a human approval gate before any privileged action.
 | Read-only specialists and parallel read-only tool calls | `Application/Agent/SubAgentCatalog.cs`, `AgentRunner` |
 | Durable run queue and server-sent timeline | `IAgentRunQueue`, `QueuedAgentRunWorker`, `GET /api/agent/runs/{id}/events` |
 | Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
-| Incident queue visible outside a run transcript | `incident_tickets`, `GET /api/incidents`, UI `/Incidents` |
+| Incident queue visible outside a run transcript | local `incident_tickets` or external ticketing, `GET /api/incidents` (explicit source and status), UI `/Incidents` |
 | Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
 | Outbound integrations: Jira, webhook, live health probe, log reader, ticketing, telemetry, configured HTTP tools | `Infrastructure/Integrations/` |
 | Incident context snapshot: health with dependencies, open tickets, telemetry signals, deployments and logs | `Infrastructure/Tools/GetIncidentContextTool.cs`, `Infrastructure/Integrations/HttpLogReader.cs` |
@@ -179,8 +179,8 @@ to a clean install.
 | `GET` | `/api/runbooks/search?q=` | Employee; ACL-filtered runbook passages |
 | `GET` | `/api/admin/audit` | Administrator; newest audit events |
 | `GET` | `/api/services` | Employee; the service catalog with status and last restart |
-| `GET` | `/api/incidents?service=&status=` | Employee; tickets in the tenant, `open` by default, `resolved` or `all` for history |
-| `POST` | `/api/admin/incidents/{id}/resolve` | Administrator; closes an open ticket and records who did it |
+| `GET` | `/api/incidents?service=&status=` | Employee; returns `{source,status,message,tickets}`. `source` is `local` (ticketing disabled) or `external` (ticketing enabled); `status` is `ok`, `unavailable` or `unsupported`; `open` by default, `resolved` or `all` for local history |
+| `POST` | `/api/admin/incidents/{id}/resolve` | Administrator; closes an open local ticket and records who did it (external tickets have no resolve action) |
 
 A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 (`step_budget_exhausted`, `time_budget_exhausted`, `model_unavailable`).
@@ -236,6 +236,23 @@ needs no network, and runs in CI. An opt-in second lane runs the same goals agai
 check that its free-form planning stays inside the gate; it is skipped unless
 `KNOWLEDGE_AGENT_LIVE_MODEL` is set. See [docs/evaluation.md](docs/evaluation.md).
 
+## Local adapter validation
+
+The ticketing and telemetry adapters have stub-handler unit tests and real HTTP tests. The real
+HTTP tests start a local Kestrel test fixture (`tests/Shared/LocalIntegrationServer.cs`) on
+`http://127.0.0.1:<port>` that implements the documented `/tickets` and `/signals` contracts. No
+Docker, cloud service or account is needed.
+
+```powershell
+dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTests.csproj -c Release --filter "FullyQualifiedName~AdapterHttpValidationTests"
+dotnet test tests/KnowledgeAgent.SecurityTests/KnowledgeAgent.SecurityTests.csproj -c Release --filter "FullyQualifiedName~IncidentsSourceApiTests"
+```
+
+The first command validates ticket reads and creates, telemetry reads, bearer tokens, timeout and
+failure handling, malformed responses and response limits over real HTTP requests. The second
+validates the Incidents source contract and ticket creation through the existing approval path
+against the same local service. See [docs/operations.md](docs/operations.md).
+
 ## What is simulated
 
 - `restart_service` records a restart timestamp in the service catalog; it does not touch real
@@ -243,6 +260,8 @@ check that its free-form planning stays inside the gate; it is skipped unless
 - Incident tickets are rows in PostgreSQL when `Integrations:Ticketing` is disabled; Jira or the
   configured webhook can mirror them. When ticketing is enabled, reads and creation go to the
   external adapter and an outage is reported as unavailable instead of falling back to local rows.
+  The `/Incidents` page labels the source (local or external) and shows an explicit unavailable
+  state instead of local data. Resolve stays local-only.
 - Service health is seeded demo data.
 - Telemetry signals come from the external endpoint only when `Integrations:Telemetry` is enabled;
   disabled or unavailable telemetry is reported as such.
@@ -269,6 +288,8 @@ The authorization, approval, persistence and guardrail code is real; the side ef
   gate, budgets and approvals stay in the native runner either way.
 - Ticket, health and HTTP integrations are real calls only when configured; the demo still uses
   seeded data and simulated side effects by default.
+- With `Integrations:Ticketing` enabled, the Incidents page shows open external tickets only;
+  `resolved` and `all` return an explicit `unsupported` state, and resolve stays a local-only action.
 
 ## Documentation
 
