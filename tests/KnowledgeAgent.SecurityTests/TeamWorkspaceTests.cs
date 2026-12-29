@@ -16,6 +16,10 @@ public sealed class TeamWorkspaceTests
     public async Task SharingARunWithATeamLetsThatTeamReadItButNotControlIt()
     {
         using var factory = new TestWebApplicationFactory();
+        // The run records a read-only tool observation so the test can prove shared viewers see
+        // the full transcript, including observations, by design.
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"check health","action":"tool","tool":"get_service_health","arguments":{"service":"payments-api"}}""");
         using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
         using var bob = factory.Client("bob", "tenant-a", "employee", "engineering");
         using var carol = factory.Client("carol", "tenant-a", "employee", "hr");
@@ -46,7 +50,12 @@ public sealed class TeamWorkspaceTests
         var sharedRun = await shared.Content.ReadFromJsonAsync<SharedRunDto>(Json);
         Assert.Contains("engineering", sharedRun!.SharedGroups);
 
-        // The teammate can now read the run, follow its events and see it in the team list.
+        // The teammate can now read the run, follow its events and see it in the team list, including
+        // the recorded tool observation (full transcript is shared by design).
+        var sharedDetail = await bob.GetFromJsonAsync<SharedDetailDto>($"/api/agent/runs/{runId}", Json);
+        Assert.NotNull(sharedDetail);
+        Assert.Contains(sharedDetail!.Steps, step =>
+            step.Kind == "Observation" && step.Summary.Contains("payments-api"));
         (await bob.GetAsync($"/api/agent/runs/{runId}")).EnsureSuccessStatusCode();
         (await bob.GetAsync($"/api/agent/runs/{runId}/events")).EnsureSuccessStatusCode();
         var teamList = await bob.GetFromJsonAsync<List<SharedRunDto>>("/api/agent/runs?shared=true", Json);
@@ -76,6 +85,10 @@ public sealed class TeamWorkspaceTests
     }
 
     private sealed record SharedRunDto(Guid Id, string Status, string Goal, List<string> SharedGroups);
+
+    private sealed record SharedStepDto(string Kind, string Summary);
+
+    private sealed record SharedDetailDto(SharedRunDto Run, List<SharedStepDto> Steps);
 
     private sealed record RunCountDto(int Total);
 }

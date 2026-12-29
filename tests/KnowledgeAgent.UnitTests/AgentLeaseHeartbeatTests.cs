@@ -118,6 +118,21 @@ public sealed class AgentLeaseHeartbeatTests
                 policyFingerprint, ct);
         public Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct) =>
             _inner.TryRequeueForResumeAsync(id, tenantId, now, ct);
+        public Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct) =>
+            _inner.TryResumeAsync(id, tenantId, now, ct);
+        public Task<bool> TryUpdateProgressAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+            int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct) =>
+            _inner.TryUpdateProgressAsync(id, tenantId, expectedStatus, stepsUsed, updatedAt, ct);
+        public Task<bool> TryMarkWaitingAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+            int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct) =>
+            _inner.TryMarkWaitingAsync(id, tenantId, expectedStatus, stepsUsed, updatedAt, ct);
+        public Task<bool> TryCompleteAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+            int stepsUsed, string answer, DateTimeOffset updatedAt, DateTimeOffset completedAt, CancellationToken ct) =>
+            _inner.TryCompleteAsync(id, tenantId, expectedStatus, stepsUsed, answer, updatedAt, completedAt, ct);
+        public Task<bool> TryFailAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+            int stepsUsed, string failureReason, DateTimeOffset updatedAt, DateTimeOffset completedAt,
+            CancellationToken ct) =>
+            _inner.TryFailAsync(id, tenantId, expectedStatus, stepsUsed, failureReason, updatedAt, completedAt, ct);
         public Task<AgentRun?> SetSharedGroupsAsync(
             Guid id, string tenantId, string createdBy, string[] groups, CancellationToken ct) =>
             _inner.SetSharedGroupsAsync(id, tenantId, createdBy, groups, ct);

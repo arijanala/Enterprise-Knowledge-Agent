@@ -49,8 +49,10 @@ public sealed class HttpTicketClient(
                 return null;
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            if (!document.RootElement.TryGetProperty("tickets", out var tickets) ||
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("tickets", out var tickets) ||
                 tickets.ValueKind != JsonValueKind.Array)
             {
                 Record("list", false);
@@ -79,7 +81,7 @@ public sealed class HttpTicketClient(
             Record("list", true);
             return results;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Ticket list failed: {ErrorType}", ex.GetType().Name);
             Record("list", false);
@@ -120,8 +122,11 @@ public sealed class HttpTicketClient(
                     $"The ticketing API returned {(int)response.StatusCode}; no ticket was created.");
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            var reference = ReadString(document.RootElement, "reference");
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
+            var reference = document.RootElement.ValueKind == JsonValueKind.Object
+                ? ReadString(document.RootElement, "reference")
+                : null;
             if (string.IsNullOrWhiteSpace(reference))
             {
                 Record("create", false);
@@ -132,7 +137,7 @@ public sealed class HttpTicketClient(
             Record("create", true);
             return TicketCreateResult.Created(Truncate(reference, 64));
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Ticket creation failed: {ErrorType}", ex.GetType().Name);
             Record("create", false);

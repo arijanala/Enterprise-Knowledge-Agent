@@ -53,11 +53,16 @@ public sealed class JiraTicketPublisher(
                 return TicketPublishResult.Failed($"Jira returned {(int)response.StatusCode}");
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(ct));
-            var key = document.RootElement.TryGetProperty("key", out var value) ? value.GetString() : null;
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, ct));
+            var key = document.RootElement.ValueKind == JsonValueKind.Object &&
+                      document.RootElement.TryGetProperty("key", out var value) &&
+                      value.ValueKind == JsonValueKind.String
+                ? value.GetString()
+                : null;
             return TicketPublishResult.Delivered(key);
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Jira ticket publishing failed: {ErrorType}", ex.GetType().Name);
             return TicketPublishResult.Failed("Jira is unavailable");

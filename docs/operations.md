@@ -80,7 +80,7 @@ dotnet ef database update --project src/KnowledgeAgent.Infrastructure `
 
 ## Seeding
 
-`DemoDataSeeder` runs at API startup for tenant `tenant-a`:
+The worker runs `DemoDataSeeder` at worker startup for tenant `tenant-a` (the API does not seed):
 
 - four runbooks (payment API, deployment, incident response, access review) ingested through the
   real pipeline into PostgreSQL and Qdrant, granted to the `employee` role;
@@ -151,10 +151,11 @@ Expect `200` and `401`. A signed-in run needs Keycloak, TEI and a model.
 
 `GET /metrics` exposes OpenTelemetry metrics in Prometheus format (API `6224`, worker `6225`;
 container port `8080`). Prometheus scrapes `api:8080` and `worker:8080` as `knowledge-api` and
-`knowledge-worker`. Grafana provisioning lives in `infrastructure/grafana/provisioning`; the
-dashboard is `infrastructure/grafana/dashboards/knowledge-agent.json`.
+`knowledge-worker`. Grafana provisioning lives in `infrastructure/grafana/provisioning`; the two
+dashboards live in `infrastructure/grafana/dashboards/` as `knowledge-agent-knowledge.json` and
+`knowledge-agent-agent.json`.
 
-The stack ships two dashboards. `knowledge-agent-knowledge` covers retrieval requests and latency,
+`knowledge-agent-knowledge` covers retrieval requests and latency,
 ACL recheck rejections, ingestion and outbox throughput, and HTTP status/latency.
 `knowledge-agent-agent` covers agent runs by outcome, failure rate, execution duration and decisions
 consumed, tool calls and latency, guardrail reasons, planning-model latency, approval volume and
@@ -380,8 +381,10 @@ model.
 `Integrations:Logs:Enabled` (default `false`) lets the context tool read recent log lines from
 `GET {BaseUrl}/{service}`, which returns `{"lines":["..."]}` newest first. Set `BaseUrl`,
 `TimeoutSeconds` and `MaxLines` (30 by default); each line is trimmed and the count is bounded.
-When the endpoint fails, times out or returns another shape, the section reports logs as
-unavailable and the metric `provider="logs"` records the failed read. The reader is read-only, is
+The response body is read with a shared 1 MiB byte cap before parsing; an oversized body is treated
+as unavailable. When the endpoint fails, times out, returns an oversized body or returns another
+shape, the section reports logs as unavailable and the metric `provider="logs"` records the failed
+read. The reader is read-only, is
 not retried, and registers no extra tool.
 
 ### Ticketing and telemetry adapters
@@ -488,8 +491,8 @@ retried by the resilience pipeline.
 - **Permissions:** the token needs read-ticket access for the configured service/project and
   create-ticket access; least privilege is one project or queue. `BaseUrl` must be reachable from the
   API and worker.
-- **Failure behavior:** a non-success status, timeout, malformed JSON or missing reference is treated
-  as unavailable. `get_incident_context` prints `Open incidents: ticketing is unavailable; no ticket
+- **Failure behavior:** a non-success status, timeout, response body over the shared 1 MiB byte cap,
+  malformed JSON or missing reference is treated as unavailable. `get_incident_context` prints `Open incidents: ticketing is unavailable; no ticket
   data was read.` and never falls back to local rows. A failed create returns a failed tool result
   with no local ticket and no invented reference. Metrics record `provider="ticketing"` with
   `operation="list"` or `operation="create"` and outcome.
@@ -552,7 +555,7 @@ local-only. No external resolve write action exists.
 The adapter caps the list at `MaxSignals` and truncates each field. `get_incident_context` shows the
 section as `Telemetry (source: telemetry):` with one line per signal, or
 `Telemetry: unavailable; no telemetry signals were read.` on any non-success status, timeout,
-malformed response or missing `signals` array. An empty array is reported as `none reported`, not as
+oversized body (over the shared 1 MiB response cap), malformed response or missing `signals` array. An empty array is reported as `none reported`, not as
 healthy. The token needs read-only access to the metrics, alerts or events endpoint. When disabled,
 the section says `Telemetry: telemetry collection is not enabled.` Metrics record
 `provider="telemetry"`, `operation="read"` and outcome.
@@ -580,8 +583,27 @@ dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTest
 ```
 
 This covers ticket reads and creates, telemetry reads, bearer tokens, timeout and failure handling,
-malformed responses and response limits over real HTTP requests. The existing stub-handler unit
-tests in `tests/KnowledgeAgent.UnitTests/IntegrationTests.cs` stay in place.
+malformed responses and row/field limits over real HTTP requests. Response bodies over the shared
+1 MiB byte cap, redirect refusal and malformed JSON structure are covered by the unit tests in
+`tests/KnowledgeAgent.UnitTests/IntegrationTests.cs`.
+
+### PostgreSQL and JWT test lanes
+
+The PostgreSQL store tests in `tests/KnowledgeAgent.IntegrationTests/PostgresAgentRunStoreTests.cs`
+run only when `KNOWLEDGE_TEST_POSTGRES` names a disposable test database, for example:
+
+```powershell
+$env:KNOWLEDGE_TEST_POSTGRES='Host=localhost;Port=5433;Database=knowledge_test;Username=knowledge;Password=local-development-only'
+dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTests.csproj -c Release
+```
+
+They apply migrations to that database and cover the conditional transitions, cancellation during
+tool execution and recovery during tool execution against the real store. Without the variable each
+test returns early. The JWT tests in
+`tests/KnowledgeAgent.SecurityTests/JwtAuthenticationTests.cs` keep the API's real JWT bearer
+configuration and point discovery at `tests/Shared/LocalOidcServer.cs`, a local discovery/JWKS
+fixture; they check a valid token and rejection for a missing `tenant_id`, wrong issuer and wrong
+audience.
 
 Run the Incidents API and approval-path validation, which also uses the local HTTP server for
 ticket reads and for `create_incident_ticket` approved through the normal inbox flow:

@@ -47,8 +47,10 @@ public sealed class KubernetesWorkloadClient(
                 return null;
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            if (!document.RootElement.TryGetProperty("items", out var items) ||
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("items", out var items) ||
                 items.ValueKind != JsonValueKind.Array)
                 return null;
 
@@ -67,7 +69,7 @@ public sealed class KubernetesWorkloadClient(
                 .Take(settings.MaxDeployments)
                 .ToArray();
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Kubernetes deployment list failed: {ErrorType}", ex.GetType().Name);
             Record("list", false);
@@ -137,8 +139,13 @@ public sealed class KubernetesWorkloadClient(
 
     private static DeploymentInfo? Read(JsonElement item)
     {
-        if (!item.TryGetProperty("metadata", out var metadata) ||
-            !metadata.TryGetProperty("name", out var nameElement))
+        // Kubernetes items are objects. Arrays and scalars are ignored instead of throwing from
+        // TryGetProperty, so a malformed response never escapes as an uncaught exception.
+        if (item.ValueKind != JsonValueKind.Object ||
+            !item.TryGetProperty("metadata", out var metadata) ||
+            metadata.ValueKind != JsonValueKind.Object ||
+            !metadata.TryGetProperty("name", out var nameElement) ||
+            nameElement.ValueKind != JsonValueKind.String)
             return null;
         var name = nameElement.GetString();
         if (string.IsNullOrWhiteSpace(name)) return null;
@@ -166,12 +173,14 @@ public sealed class KubernetesWorkloadClient(
 
     private static string ReadImage(JsonElement item)
     {
-        if (!item.TryGetProperty("spec", out var spec) ||
-            !spec.TryGetProperty("template", out var template) ||
-            !template.TryGetProperty("spec", out var podSpec) ||
+        if (item.ValueKind != JsonValueKind.Object ||
+            !item.TryGetProperty("spec", out var spec) || spec.ValueKind != JsonValueKind.Object ||
+            !spec.TryGetProperty("template", out var template) || template.ValueKind != JsonValueKind.Object ||
+            !template.TryGetProperty("spec", out var podSpec) || podSpec.ValueKind != JsonValueKind.Object ||
             !podSpec.TryGetProperty("containers", out var containers) ||
             containers.ValueKind != JsonValueKind.Array ||
-            containers.GetArrayLength() == 0)
+            containers.GetArrayLength() == 0 ||
+            containers[0].ValueKind != JsonValueKind.Object)
             return "unknown";
         return containers[0].TryGetProperty("image", out var image) &&
                image.ValueKind == JsonValueKind.String
@@ -182,13 +191,16 @@ public sealed class KubernetesWorkloadClient(
     private static DateTimeOffset? ReadLastUpdate(JsonElement item, JsonElement metadata)
     {
         DateTimeOffset? latest = null;
-        if (item.TryGetProperty("status", out var status) &&
+        if (item.ValueKind == JsonValueKind.Object &&
+            item.TryGetProperty("status", out var status) &&
+            status.ValueKind == JsonValueKind.Object &&
             status.TryGetProperty("conditions", out var conditions) &&
             conditions.ValueKind == JsonValueKind.Array)
         {
             foreach (var condition in conditions.EnumerateArray())
             {
-                if (!condition.TryGetProperty("lastUpdateTime", out var stamp) ||
+                if (condition.ValueKind != JsonValueKind.Object ||
+                    !condition.TryGetProperty("lastUpdateTime", out var stamp) ||
                     stamp.ValueKind != JsonValueKind.String)
                     continue;
                 if (!DateTimeOffset.TryParse(stamp.GetString(), CultureInfo.InvariantCulture,
@@ -198,7 +210,7 @@ public sealed class KubernetesWorkloadClient(
             }
         }
 
-        if (latest is null &&
+        if (latest is null && metadata.ValueKind == JsonValueKind.Object &&
             metadata.TryGetProperty("creationTimestamp", out var created) &&
             created.ValueKind == JsonValueKind.String &&
             DateTimeOffset.TryParse(created.GetString(), CultureInfo.InvariantCulture,

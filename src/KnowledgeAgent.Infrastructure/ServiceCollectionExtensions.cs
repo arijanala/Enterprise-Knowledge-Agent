@@ -196,6 +196,15 @@ public static class ServiceCollectionExtensions
         // duplicate a ticket. Failures are reported to the caller instead.
         services.AddHttpClient(JiraTicketPublisher.HttpClientName, client =>
             client.Timeout = TimeSpan.FromSeconds(15));
+        // Configured external tools never follow redirects, so a 3xx cannot bypass the host
+        // allow-list and reach loopback, private or cloud metadata addresses.
+        services.AddHttpClient(ConfigurableHttpTool.HttpClientName, client =>
+                client.Timeout = TimeSpan.FromSeconds(15))
+            .ConfigurePrimaryHttpMessageHandler(() => new SocketsHttpHandler
+            {
+                AllowAutoRedirect = false,
+                UseCookies = false
+            });
         services.AddScoped<ITicketPublisher, JiraTicketPublisher>();
         services.AddScoped<ITicketPublisher, WebhookTicketPublisher>();
         services.AddScoped<IServiceHealthProbe, HttpServiceHealthProbe>();

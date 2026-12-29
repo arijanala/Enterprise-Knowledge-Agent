@@ -226,8 +226,9 @@ The page shows tickets from one source at a time and labels that source clearly:
 | Enabled and the read fails | **External ticketing** | **Unavailable** | No tickets and a short safe message. The page does not fall back to local rows. |
 | Enabled and `status=resolved` or `all` | **External ticketing** | **Open tickets only** | No tickets; a message explains the external source lists open tickets only. |
 
-- Filters: `service` (substring) and `status` — `open` (default), `resolved`, `all`. The external
-  source supports `open` only.
+- Filters: `service` (exact, case-sensitive match for local tickets; passed to the external
+  source) and `status` — `open` (default), `resolved`, `all`. The external source supports `open`
+  only.
 - **Resolve** is local-only and administrator-only. It appears only for open local tickets, asks for
   confirmation, records who resolved it and when, and writes an `incident.resolve` audit event. The
   resolved ticket leaves the open queue; its history is still under `resolved`. External tickets
@@ -298,6 +299,11 @@ Open a run you own and use **Team sharing** to pick the teams to share it with (
 belong to appear). Clear every box and save to make the run private again. Each change writes an
 `agent.run.share` audit event. A viewer can open the run only while they still belong to a selected
 team; sharing never crosses tenants.
+
+Sharing exposes the run's full transcript by design: the goal, answer, tool calls and observations,
+including runbook passages and incident context the agent read. Observations are returned as stored
+and are not re-filtered against the viewer's document grants, so share only with a team that may
+read that material. The sharing panel on the run page states this before you save.
 
 ## API equivalents
 

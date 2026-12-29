@@ -74,7 +74,7 @@ call before asking the model anything, so the model never gets to reinterpret an
 
 ```json
 {"thought":"check the runbook first","action":"tool","tool":"search_runbooks","arguments":{"query":"payments-api 503"}}
-{"thought":"two independent reads","action":"tools","calls":[{"tool":"get_service_health","arguments":{"service":"payments-api"}},{"tool":"list_open_incidents","arguments":{"service":"payments-api"}}]}
+{"thought":"two independent reads","action":"tools","calls":[{"tool":"get_service_health","arguments":{"service":"payments-api"}},{"tool":"get_open_incidents","arguments":{"service":"payments-api"}}]}
 {"thought":"delegate the corpus search","action":"delegate","agent":"runbook-researcher","task":"find the 503 runbook"}
 {"thought":"done","action":"answer","answer":"Check the settlement queue, then restart."}
 ```
@@ -131,7 +131,6 @@ reloading the trajectory.
 | --- | --- | --- |
 | `search_runbooks` | no | Qdrant + PostgreSQL ACL recheck |
 | `get_service_health` | no | `service_health` |
-| `get_open_incidents` | no | `incident_tickets` |
 | `get_incident_context` | no | health catalog or live probe (with dependencies), external ticketing or local tickets, optional telemetry, Kubernetes and log readers |
 | `get_open_incidents` | no | external ticketing reader when enabled, otherwise `incident_tickets` |
 | `get_recent_deployments` | no | Kubernetes API (read-only, when configured) |
@@ -205,8 +204,9 @@ version, so a trajectory or evaluation run can be tied to the instructions that 
 
 `Integrations` can enable a Jira publisher, a ticket webhook, a live service-health probe, a
 read-only log reader and read-only HTTP tools declared in configuration. Local rows stay authoritative: a tracker outage
-costs a reference, not the ticket. HTTP tools escape their parameters, enforce a host allow-list and
-truncate the response before it reaches the model. Everything is disabled by default.
+costs a reference, not the ticket. HTTP tools escape their parameters, enforce a host allow-list,
+never follow redirects, read response bodies with a 1 MiB byte cap before parsing and truncate the
+response before it reaches the model. Everything is disabled by default.
 
 Labels are low-cardinality and non-sensitive: outcome, failure reason, tool name, guardrail reason
 and decision. The run id, tenant, user, goal, tool arguments and observations are never metric

@@ -147,6 +147,34 @@ public interface IAgentRunStore
     Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
+    /// Moves a non-terminal run (running, queued or waiting) to <see cref="AgentRunStatus.Running"/>
+    /// on resume. Conditional, so a cancel or recovery that landed first is never overwritten.
+    /// </summary>
+    Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Updates only <c>StepsUsed</c> and <c>UpdatedAt</c> while the persisted status is still
+    /// <paramref name="expectedStatus"/>. Returns false when the run was cancelled or recovered
+    /// elsewhere; the caller must not write a stale full snapshot over it.
+    /// </summary>
+    Task<bool> TryUpdateProgressAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct);
+
+    /// <summary>Sets <see cref="AgentRunStatus.WaitingForApproval"/> only while the run is still in
+    /// <paramref name="expectedStatus"/>.</summary>
+    Task<bool> TryMarkWaitingAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct);
+
+    /// <summary>Completes the run only while it is still in <paramref name="expectedStatus"/>.</summary>
+    Task<bool> TryCompleteAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string answer, DateTimeOffset updatedAt, DateTimeOffset completedAt, CancellationToken ct);
+
+    /// <summary>Fails the run only while it is still in <paramref name="expectedStatus"/>.</summary>
+    Task<bool> TryFailAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string failureReason, DateTimeOffset updatedAt, DateTimeOffset completedAt,
+        CancellationToken ct);
+
+    /// <summary>
     /// Fails runs that are still <see cref="AgentRunStatus.Running"/> but have not been saved since
     /// <paramref name="staleBefore"/>. The transition must be conditional so concurrent replicas
     /// cannot recover the same run twice; each transitioned run is returned for audit.

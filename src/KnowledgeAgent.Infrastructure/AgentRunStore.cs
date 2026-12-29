@@ -170,6 +170,72 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         return affected > 0;
     }
 
+    public async Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId &&
+                        (x.Status == AgentRunStatus.Running || x.Status == AgentRunStatus.Queued ||
+                         x.Status == AgentRunStatus.WaitingForApproval))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.Running)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryUpdateProgressAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        // Only the progress columns: a full-row save could overwrite a terminal status, answer or
+        // sharing change written by another request while the tool was running.
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.StepsUsed, stepsUsed)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)updatedAt), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryMarkWaitingAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.WaitingForApproval)
+                .SetProperty(x => x.StepsUsed, stepsUsed)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)updatedAt), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryCompleteAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string answer, DateTimeOffset updatedAt, DateTimeOffset completedAt, CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.Completed)
+                .SetProperty(x => x.Answer, answer)
+                .SetProperty(x => x.StepsUsed, stepsUsed)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)updatedAt)
+                .SetProperty(x => x.CompletedAt, (DateTimeOffset?)completedAt), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryFailAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string failureReason, DateTimeOffset updatedAt, DateTimeOffset completedAt,
+        CancellationToken ct)
+    {
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.Status == expectedStatus)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.Status, AgentRunStatus.Failed)
+                .SetProperty(x => x.FailureReason, failureReason)
+                .SetProperty(x => x.StepsUsed, stepsUsed)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)updatedAt)
+                .SetProperty(x => x.CompletedAt, (DateTimeOffset?)completedAt), ct);
+        return affected > 0;
+    }
+
     public async Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct)
     {
         var row = await db.AgentApprovals.AsNoTracking()

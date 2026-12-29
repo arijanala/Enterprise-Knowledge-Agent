@@ -50,7 +50,8 @@ public sealed class TestAuthHandler(
 
 public sealed class TestWebApplicationFactory(
     bool queueRuns = false, IReadOnlyDictionary<string, string?>? settings = null,
-    ITicketReader? ticketReader = null, ITicketCreator? ticketCreator = null) : WebApplicationFactory<Program>
+    ITicketReader? ticketReader = null, ITicketCreator? ticketCreator = null,
+    bool testAuthentication = true) : WebApplicationFactory<Program>
 {
     public InMemoryDocumentRepository Repository { get; } = new(TimeProvider.System);
     public FakeVectorSearch VectorSearch { get; } = new();
@@ -112,8 +113,13 @@ public sealed class TestWebApplicationFactory(
             services.AddSingleton<IServiceHealthStore>(ServiceHealth);
             services.AddSingleton<IIncidentTicketStore>(Tickets);
 
-            services.AddAuthentication(TestAuthHandler.SchemeName)
-                .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
+            // The JWT lane keeps the real bearer authentication from Program.cs so negative token
+            // tests exercise the same validation configuration used in production.
+            if (testAuthentication)
+            {
+                services.AddAuthentication(TestAuthHandler.SchemeName)
+                    .AddScheme<AuthenticationSchemeOptions, TestAuthHandler>(TestAuthHandler.SchemeName, _ => { });
+            }
         });
     }
 

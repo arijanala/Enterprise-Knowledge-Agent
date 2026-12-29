@@ -205,6 +205,81 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         }
     }
 
+    public Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId ||
+                run.Status is not (AgentRunStatus.Running or AgentRunStatus.Queued or AgentRunStatus.WaitingForApproval))
+                return Task.FromResult(false);
+            _runs[id] = run with { Status = AgentRunStatus.Running, UpdatedAt = now };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryUpdateProgressAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId || run.Status != expectedStatus)
+                return Task.FromResult(false);
+            _runs[id] = run with { StepsUsed = stepsUsed, UpdatedAt = updatedAt };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryMarkWaitingAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, DateTimeOffset updatedAt, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId || run.Status != expectedStatus)
+                return Task.FromResult(false);
+            _runs[id] = run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = stepsUsed, UpdatedAt = updatedAt };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryCompleteAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string answer, DateTimeOffset updatedAt, DateTimeOffset completedAt, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId || run.Status != expectedStatus)
+                return Task.FromResult(false);
+            _runs[id] = run with
+            {
+                Status = AgentRunStatus.Completed,
+                Answer = answer,
+                StepsUsed = stepsUsed,
+                UpdatedAt = updatedAt,
+                CompletedAt = completedAt
+            };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryFailAsync(Guid id, string tenantId, AgentRunStatus expectedStatus,
+        int stepsUsed, string failureReason, DateTimeOffset updatedAt, DateTimeOffset completedAt,
+        CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId || run.Status != expectedStatus)
+                return Task.FromResult(false);
+            _runs[id] = run with
+            {
+                Status = AgentRunStatus.Failed,
+                FailureReason = failureReason,
+                StepsUsed = stepsUsed,
+                UpdatedAt = updatedAt,
+                CompletedAt = completedAt
+            };
+            return Task.FromResult(true);
+        }
+    }
+
     public Task<IReadOnlyList<AgentRun>> FailStaleRunningAsync(
         DateTimeOffset staleBefore, string failureReason, DateTimeOffset now, CancellationToken ct)
     {

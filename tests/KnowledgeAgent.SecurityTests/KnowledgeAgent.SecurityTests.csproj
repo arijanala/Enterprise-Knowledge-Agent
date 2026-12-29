@@ -21,6 +21,7 @@
 
   <ItemGroup>
     <Compile Include="..\Shared\LocalIntegrationServer.cs" Link="TestSupport\LocalIntegrationServer.cs" />
+    <Compile Include="..\Shared\LocalOidcServer.cs" Link="TestSupport\LocalOidcServer.cs" />
   </ItemGroup>
 
   <ItemGroup>

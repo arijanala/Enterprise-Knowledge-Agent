@@ -507,6 +507,183 @@ public sealed class IntegrationTests
         Assert.Null(await malformed.ReadRecentAsync("tenant-a", "payments-api", default));
     }
 
+    [Fact]
+    public async Task ExternalToolNeverFollowsRedirectsToAnyHost()
+    {
+        foreach (var location in new[]
+                 {
+                     "http://169.254.169.254/latest/meta-data/",
+                     "http://127.0.0.1:8080/admin",
+                     "https://status.example.com/moved"
+                 })
+        {
+            var handler = new RecordingHandler(_ =>
+            {
+                var redirect = new HttpResponseMessage(HttpStatusCode.Found)
+                {
+                    Content = new StringContent("""{"secret":"should not be returned"}""")
+                };
+                redirect.Headers.Location = new Uri(location);
+                return redirect;
+            });
+            var tool = new ConfigurableHttpTool(StatusTool("status.example.com"),
+                new StubFactory(handler), NullLogger<ConfigurableHttpTool>.Instance);
+
+            var result = await tool.InvokeAsync(
+                new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+
+            Assert.False(result.Succeeded);
+            Assert.Contains("redirect", result.Observation);
+            Assert.DoesNotContain("secret", result.Observation);
+            // Only the allowed host was contacted; the redirect target was never requested.
+            var request = Assert.Single(handler.Requests);
+            Assert.Equal("https://status.example.com/api/payments-api", request.Uri.ToString());
+        }
+    }
+
+    [Fact]
+    public async Task AdaptersRejectResponseBodiesLargerThanTheByteLimit()
+    {
+        var oversized = new string('a', IntegrationLimits.MaxResponseBytes + 1);
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StringContent(oversized)
+        });
+
+        var tool = new ConfigurableHttpTool(StatusTool("status.example.com"),
+            new StubFactory(handler), NullLogger<ConfigurableHttpTool>.Instance);
+        var toolResult = await tool.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+        Assert.False(toolResult.Succeeded);
+        Assert.Contains("too large", toolResult.Observation);
+
+        var ticketing = new HttpTicketClient(new StubFactory(handler),
+            Options.Create(Settings(ticketing: new TicketingOptions
+            {
+                Enabled = true, BaseUrl = "https://tickets.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpTicketClient>.Instance);
+        Assert.Null(await ticketing.ListOpenAsync("tenant-a", "payments-api", default));
+        Assert.False((await ticketing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)).Succeeded);
+
+        var telemetry = new HttpTelemetryReader(new StubFactory(handler),
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpTelemetryReader>.Instance);
+        Assert.Null(await telemetry.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var logs = new HttpLogReader(new StubFactory(handler),
+            Options.Create(Settings(logs: new LogsOptions
+            {
+                Enabled = true, BaseUrl = "https://logs.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpLogReader>.Instance);
+        Assert.Null(await logs.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var health = new HttpServiceHealthProbe(new StubFactory(handler),
+            Options.Create(Settings(health: new HealthProbeOptions
+            {
+                Enabled = true, BaseUrl = "https://health.example.com/", TimeoutSeconds = 5
+            })), TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
+        Assert.Null(await health.ProbeAsync("tenant-a", "payments-api", default));
+
+        var kubernetes = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+        Assert.Null(await kubernetes.ListRecentAsync("tenant-a", "payments-api", default));
+
+        var jira = new JiraTicketPublisher(new StubFactory(handler),
+            Options.Create(Settings(jira: new JiraOptions
+            {
+                Enabled = true,
+                BaseUrl = "https://example.atlassian.net/",
+                ProjectKey = "OPS",
+                UserEmail = "bot@example.com",
+                ApiToken = "token"
+            })), NullLogger<JiraTicketPublisher>.Instance);
+        Assert.False((await jira.PublishAsync(Ticket(), default)).Succeeded);
+    }
+
+    [Fact]
+    public async Task ByteLimitIsEnforcedOnTheStreamWhenContentLengthIsMissing()
+    {
+        var handler = new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+        {
+            Content = new StreamingContent(IntegrationLimits.MaxResponseBytes + 1)
+        });
+        var tool = new ConfigurableHttpTool(StatusTool("status.example.com"),
+            new StubFactory(handler), NullLogger<ConfigurableHttpTool>.Instance);
+
+        var result = await tool.InvokeAsync(
+            new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+
+        Assert.False(result.Succeeded);
+        Assert.Contains("too large", result.Observation);
+    }
+
+    [Fact]
+    public async Task AdaptersTreatNonObjectJsonRootAsMalformed()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, "[]"));
+
+        var ticketing = new HttpTicketClient(new StubFactory(handler),
+            Options.Create(Settings(ticketing: new TicketingOptions
+            {
+                Enabled = true, BaseUrl = "https://tickets.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpTicketClient>.Instance);
+        Assert.Null(await ticketing.ListOpenAsync("tenant-a", "payments-api", default));
+        Assert.False((await ticketing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)).Succeeded);
+
+        var telemetry = new HttpTelemetryReader(new StubFactory(handler),
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpTelemetryReader>.Instance);
+        Assert.Null(await telemetry.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var logs = new HttpLogReader(new StubFactory(handler),
+            Options.Create(Settings(logs: new LogsOptions
+            {
+                Enabled = true, BaseUrl = "https://logs.example.com/", TimeoutSeconds = 5
+            })), NullLogger<HttpLogReader>.Instance);
+        Assert.Null(await logs.ReadRecentAsync("tenant-a", "payments-api", default));
+
+        var health = new HttpServiceHealthProbe(new StubFactory(handler),
+            Options.Create(Settings(health: new HealthProbeOptions
+            {
+                Enabled = true, BaseUrl = "https://health.example.com/", TimeoutSeconds = 5
+            })), TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
+        Assert.Null(await health.ProbeAsync("tenant-a", "payments-api", default));
+
+        var kubernetes = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+        Assert.Null(await kubernetes.ListRecentAsync("tenant-a", "payments-api", default));
+    }
+
+    [Fact]
+    public async Task KubernetesReaderIgnoresMalformedItemsAndScalarSections()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, """
+            {"items":[1,"text",[],{"metadata":[]},{"metadata":{"name":42}},
+             {"metadata":{"name":"bad-spec"},"spec":[],"status":[]},
+             {"metadata":{"name":"payments-api"},"spec":{"replicas":2,"template":{"spec":{"containers":[1]}}},"status":{"readyReplicas":0,"conditions":[1,{"lastUpdateTime":"not-a-date"}]}}]}
+            """));
+        var reader = new KubernetesWorkloadClient(new StubFactory(handler),
+            Options.Create(Settings(kubernetes: KubernetesOptions())), TimeProvider.System,
+            NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var listed = await reader.ListRecentAsync("tenant-a", null, default);
+
+        Assert.NotNull(listed);
+        var deployment = Assert.Single(listed!, item => item.Name == "payments-api");
+        Assert.Equal("unknown", deployment.Image);
+        Assert.Equal(2, deployment.DesiredReplicas);
+        Assert.Equal(0, deployment.ReadyReplicas);
+        // A named item with malformed sections falls back to safe defaults instead of throwing.
+        Assert.Contains(listed!, item =>
+            item.Name == "bad-spec" && item.Image == "unknown" && item.DesiredReplicas == 1);
+    }
+
     private static ExternalToolOptions StatusTool(string allowedHost) => new()
     {
         Name = "status_lookup",
@@ -580,6 +757,28 @@ public sealed class IntegrationTests
         string? Body, string? ContentType);
 
     /// <summary>Captures the request before the caller disposes it, including its JSON body.</summary>
+    /// <summary>Streams a body of a known length without a Content-Length header.</summary>
+    private sealed class StreamingContent(int length) : HttpContent
+    {
+        protected override async Task SerializeToStreamAsync(Stream stream, System.Net.TransportContext? context)
+        {
+            var chunk = System.Text.Encoding.UTF8.GetBytes(new string('a', 4096));
+            var written = 0;
+            while (written < length)
+            {
+                var count = Math.Min(chunk.Length, length - written);
+                await stream.WriteAsync(chunk.AsMemory(0, count));
+                written += count;
+            }
+        }
+
+        protected override bool TryComputeLength(out long length)
+        {
+            length = 0;
+            return false;
+        }
+    }
+
     private sealed class RecordingHandler(Func<HttpRequestMessage, HttpResponseMessage> respond) : HttpMessageHandler
     {
         public List<RecordedRequest> Requests { get; } = [];

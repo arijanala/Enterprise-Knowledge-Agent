@@ -42,8 +42,10 @@ public sealed class HttpLogReader(
                 return null;
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            if (!document.RootElement.TryGetProperty("lines", out var lines) ||
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("lines", out var lines) ||
                 lines.ValueKind != JsonValueKind.Array)
             {
                 Record(false);
@@ -62,7 +64,7 @@ public sealed class HttpLogReader(
             Record(true);
             return result;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Log read for {Service} failed: {ErrorType}", service, ex.GetType().Name);
             Record(false);

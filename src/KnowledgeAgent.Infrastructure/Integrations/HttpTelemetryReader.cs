@@ -50,8 +50,10 @@ public sealed class HttpTelemetryReader(
                 return null;
             }
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
-            if (!document.RootElement.TryGetProperty("signals", out var signals) ||
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
+            if (document.RootElement.ValueKind != JsonValueKind.Object ||
+                !document.RootElement.TryGetProperty("signals", out var signals) ||
                 signals.ValueKind != JsonValueKind.Array)
             {
                 Record(false);
@@ -79,7 +81,7 @@ public sealed class HttpTelemetryReader(
             Record(true);
             return results;
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogWarning("Telemetry read for {Service} failed: {ErrorType}", service, ex.GetType().Name);
             Record(false);

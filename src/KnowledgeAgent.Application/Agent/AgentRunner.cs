@@ -85,10 +85,12 @@ public sealed class AgentRunner(
         if (run.Status is AgentRunStatus.Completed or AgentRunStatus.Failed or AgentRunStatus.Cancelled)
             return run;
 
+        var now = clock.GetUtcNow();
+        // Conditional: a cancel or recovery between the read and this write must not be overwritten.
+        if (!await runs.TryResumeAsync(run.Id, scope.TenantId, now, ct))
+            return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
         logger.LogInformation("Agent run {RunId} resumed", run.Id);
-        // Persist the running state first: the conditional heartbeat only touches running rows.
-        var resumed = run with { Status = AgentRunStatus.Running, UpdatedAt = clock.GetUtcNow() };
-        await runs.SaveRunAsync(resumed, ct);
+        var resumed = run with { Status = AgentRunStatus.Running, UpdatedAt = now };
         return await ExecuteAsync(resumed, userId, scope, resumePendingCall: true, ct);
     }
 
@@ -170,9 +172,10 @@ public sealed class AgentRunner(
                 AgentTelemetry.ModelDuration.Record((clock.GetUtcNow() - modelStartedAt).TotalSeconds);
             }
 
-            // A cancel can arrive while the model is thinking; stop before acting on its answer.
-            if (await runs.GetRunAsync(run.Id, scope.TenantId, ct) is { Status: AgentRunStatus.Cancelled } cancelled)
-                return cancelled;
+            // A cancel or recovery can arrive while the model is thinking; stop before acting on its answer.
+            var current = await runs.GetRunAsync(run.Id, scope.TenantId, ct);
+            if (current is not null && current.Status != AgentRunStatus.Running)
+                return current;
 
             decisions++;
             var decision = AgentDecisionParser.Parse(response.Text);
@@ -193,15 +196,19 @@ public sealed class AgentRunner(
             {
                 var answer = decision.Answer!.Trim();
                 await AppendAsync(run, ++sequence, AgentStepKind.Answer, answer, null, null, null, steps, ct);
+                var completedAt = clock.GetUtcNow();
                 var completed = run with
                 {
                     Status = AgentRunStatus.Completed,
                     Answer = answer,
                     StepsUsed = decisions,
-                    UpdatedAt = clock.GetUtcNow(),
-                    CompletedAt = clock.GetUtcNow()
+                    UpdatedAt = completedAt,
+                    CompletedAt = completedAt
                 };
-                await runs.SaveRunAsync(completed, ct);
+                // Conditional: a cancel or recovery that landed while the model answered wins.
+                if (!await runs.TryCompleteAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                        decisions, answer, completedAt, completedAt, ct))
+                    return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
                 logger.LogInformation("Agent run {RunId} completed in {Steps} decisions", run.Id, decisions);
                 return completed;
             }
@@ -218,9 +225,15 @@ public sealed class AgentRunner(
                     continue;
                 }
 
-                sequence = await ExecuteParallelAsync(run, userId, scope, batch, sequence, steps, ct);
-                run = run with { StepsUsed = decisions, UpdatedAt = clock.GetUtcNow() };
-                await runs.SaveRunAsync(run, ct);
+                var batchSequence = await ExecuteParallelAsync(run, userId, scope, batch, sequence, steps, ct);
+                if (batchSequence is null)
+                    return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+                sequence = batchSequence.Value;
+                var parallelUpdatedAt = clock.GetUtcNow();
+                if (!await runs.TryUpdateProgressAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                        decisions, parallelUpdatedAt, ct))
+                    return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+                run = run with { StepsUsed = decisions, UpdatedAt = parallelUpdatedAt };
                 continue;
             }
 
@@ -260,8 +273,12 @@ public sealed class AgentRunner(
                 await AppendAsync(run, ++sequence, AgentStepKind.SubAgent,
                     Truncate($"{specialist.Name}: {delegation.Answer}", settings.MaxObservationChars),
                     specialist.Name, decision.Task, delegation.Answer, steps, ct);
-                run = run with { StepsUsed = Math.Min(decisions, run.MaxSteps), UpdatedAt = clock.GetUtcNow() };
-                await runs.SaveRunAsync(run, ct);
+                var delegatedSteps = Math.Min(decisions, run.MaxSteps);
+                var delegationUpdatedAt = clock.GetUtcNow();
+                if (!await runs.TryUpdateProgressAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                        delegatedSteps, delegationUpdatedAt, ct))
+                    return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+                run = run with { StepsUsed = delegatedSteps, UpdatedAt = delegationUpdatedAt };
                 continue;
             }
 
@@ -333,27 +350,58 @@ public sealed class AgentRunner(
                         $"Approval requested for '{tool.Descriptor.Name}'. Policy: {policy!.Summary}", tool.Descriptor.Name,
                         Serialize(arguments), null, steps, ct);
 
+                    var waitingAt = clock.GetUtcNow();
                     var waiting = run with
                     {
                         Status = AgentRunStatus.WaitingForApproval,
                         StepsUsed = decisions,
-                        UpdatedAt = clock.GetUtcNow()
+                        UpdatedAt = waitingAt
                     };
-                    await runs.SaveRunAsync(waiting, ct);
+                    if (!await runs.TryMarkWaitingAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                            decisions, waitingAt, ct))
+                    {
+                        // Cancelled or recovered while the request was being stored: do not leave an
+                        // actionable approval behind on a run that is no longer waiting.
+                        await runs.TryDecideApprovalAsync(pending.Id, scope.TenantId,
+                            ApprovalDecision.Rejected, "system", waitingAt, "Run is no longer running.", null, ct);
+                        return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+                    }
                     logger.LogInformation("Agent run {RunId} waiting for approval of {Tool}", run.Id, tool.Descriptor.Name);
                     return waiting;
                 }
 
                 if (approval.Decision == ApprovalDecision.Pending)
                 {
-                    await runs.SaveRunAsync(run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = decisions }, ct);
-                    return run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = decisions };
+                    var waitingAt = clock.GetUtcNow();
+                    var waiting = run with { Status = AgentRunStatus.WaitingForApproval, StepsUsed = decisions, UpdatedAt = waitingAt };
+                    if (!await runs.TryMarkWaitingAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                            decisions, waitingAt, ct))
+                        return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+                    return waiting;
                 }
 
                 if (approval.Decision == ApprovalDecision.Rejected)
                 {
                     RecordGuardrail("approval_rejected");
                     lastError = $"Tool '{tool.Descriptor.Name}' was rejected. Do not retry it; explain the blocker instead.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    continue;
+                }
+
+                if (approval.Decision == ApprovalDecision.Denied)
+                {
+                    RecordGuardrail("approval_policy_denied");
+                    lastError = $"Tool '{tool.Descriptor.Name}' was denied by approval policy. Do not retry it.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    continue;
+                }
+
+                if (approval.Decision == ApprovalDecision.Expired)
+                {
+                    RecordGuardrail("approval_expired");
+                    lastError = ApprovalPolicy.ExpiredMessage;
                     await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
                         tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
                     continue;
@@ -367,14 +415,27 @@ public sealed class AgentRunner(
                         tool.Descriptor.Name, null, null, steps, ct);
                     continue;
                 }
+
+                // Defense in depth: only an explicit Approved decision may reach ExecuteToolAsync.
+                if (approval.Decision != ApprovalDecision.Approved)
+                {
+                    RecordGuardrail("approval_not_approved");
+                    lastError = $"Tool '{tool.Descriptor.Name}' has an approval state that cannot execute.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    continue;
+                }
             }
 
             var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
             if (executed is null)
                 return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
             sequence = executed.Value;
-            run = run with { StepsUsed = decisions, UpdatedAt = clock.GetUtcNow() };
-            await runs.SaveRunAsync(run, ct);
+            var toolUpdatedAt = clock.GetUtcNow();
+            if (!await runs.TryUpdateProgressAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
+                    decisions, toolUpdatedAt, ct))
+                return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
+            run = run with { StepsUsed = decisions, UpdatedAt = toolUpdatedAt };
         }
 
         return await FailAsync(run, "step_budget_exhausted", decisions, ct);
@@ -406,7 +467,12 @@ public sealed class AgentRunner(
             // fail it on its next pass; doing it here keeps the resume path from waiting forever.
             if (ApprovalPolicy.IsExpired(approval, settings, now))
                 return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
-            return (true, run with { Status = AgentRunStatus.WaitingForApproval }, sequence, null);
+            var waitingAt = clock.GetUtcNow();
+            var waiting = run with { Status = AgentRunStatus.WaitingForApproval, UpdatedAt = waitingAt };
+            if (!await runs.TryMarkWaitingAsync(run.Id, run.TenantId, AgentRunStatus.Running,
+                    run.StepsUsed, waitingAt, ct))
+                return (false, await runs.GetRunAsync(run.Id, run.TenantId, ct) ?? run, sequence, null);
+            return (true, waiting, sequence, null);
         }
 
         if (approval.Decision == ApprovalDecision.Rejected)
@@ -429,6 +495,18 @@ public sealed class AgentRunner(
         {
             RecordGuardrail("already_executed");
             return (false, run, sequence, $"Tool '{approval.ToolName}' was already executed. Do not repeat it.");
+        }
+
+        // Defense in depth: only an explicit Approved decision may reach the tool. Any unknown or
+        // non-approved state stops the run instead of falling through to execution.
+        if (approval.Decision != ApprovalDecision.Approved)
+        {
+            RecordGuardrail("approval_not_approved");
+            var notApproved = $"Tool '{approval.ToolName}' is not approved and cannot execute.";
+            await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, notApproved,
+                approval.ToolName, null, null, steps, ct);
+            return (false, await FailAsync(run, ApprovalPolicy.NotApprovedFailureReason, run.StepsUsed, ct),
+                sequence, notApproved);
         }
 
         // Approved, not yet executed, but past the window: a decision taken just before the deadline
@@ -492,6 +570,17 @@ public sealed class AgentRunner(
             if (approval.PolicyFingerprint is not null && approval.PolicyFingerprint != fingerprint)
             {
                 RecordGuardrail("approval_stale");
+                var waitingAt = clock.GetUtcNow();
+                var waiting = run with
+                {
+                    Status = AgentRunStatus.WaitingForApproval,
+                    UpdatedAt = waitingAt
+                };
+                // Conditional: a cancel or recovery wins over the stale reset and the approval is
+                // left alone rather than being made pending on a terminal run.
+                if (!await runs.TryMarkWaitingAsync(run.Id, run.TenantId, AgentRunStatus.Running,
+                        run.StepsUsed, waitingAt, ct))
+                    return (false, await runs.GetRunAsync(run.Id, run.TenantId, ct) ?? run, sequence, null);
                 await runs.SaveApprovalAsync(approval with
                 {
                     Decision = ApprovalDecision.Pending,
@@ -503,12 +592,6 @@ public sealed class AgentRunner(
                 var message = $"The tool's approval policy changed; a person must approve it again. Policy: {policy.Summary}";
                 await AppendAsync(run, ++sequence, AgentStepKind.Approval, message,
                     approval.ToolName, approval.Arguments, null, steps, ct);
-                var waiting = run with
-                {
-                    Status = AgentRunStatus.WaitingForApproval,
-                    UpdatedAt = clock.GetUtcNow()
-                };
-                await runs.SaveRunAsync(waiting, ct);
                 logger.LogWarning("Approval for {Tool} on run {RunId} became stale", approval.ToolName, run.Id);
                 return (true, waiting, sequence, null);
             }
@@ -594,13 +677,19 @@ public sealed class AgentRunner(
         AgentTelemetry.ToolDuration.Record((clock.GetUtcNow() - toolStartedAt).TotalSeconds,
             new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
 
+        // Mark the approved invocation consumed so a repeated model request cannot run it twice,
+        // even when the run was cancelled while the tool was executing.
+        if (approval is not null)
+            await runs.SaveApprovalAsync(approval with { ExecutedAt = clock.GetUtcNow() }, ct);
+
+        // A cancel or recovery that arrived during the tool call wins: do not record an observation
+        // for a run that is no longer running, and stop the loop.
+        if (!await HeartbeatAsync(run, scope, ct))
+            return null;
+
         var observation = Truncate(result.Observation, options.Value.MaxObservationChars);
         await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
             tool.Descriptor.Name, null, observation, steps, ct);
-
-        // Mark the approved invocation consumed so a repeated model request cannot run it twice.
-        if (approval is not null)
-            await runs.SaveApprovalAsync(approval with { ExecutedAt = clock.GetUtcNow() }, ct);
 
         return sequence;
     }
@@ -656,11 +745,14 @@ public sealed class AgentRunner(
     /// Runs read-only calls concurrently but records them in request order, so the trajectory stays
     /// deterministic and the dense sequence never races.
     /// </summary>
-    private async Task<int> ExecuteParallelAsync(
+    private async Task<int?> ExecuteParallelAsync(
         AgentRun run, string userId, AccessScope scope,
         IReadOnlyList<(IAgentTool Tool, IReadOnlyDictionary<string, string> Arguments)> batch,
         int sequence, List<AgentStep> steps, CancellationToken ct)
     {
+        if (!await HeartbeatAsync(run, scope, ct))
+            return null;
+
         var outcomes = await Task.WhenAll(batch.Select(async item =>
         {
             using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.tool");
@@ -694,6 +786,10 @@ public sealed class AgentRunner(
                 new KeyValuePair<string, object?>("tool", item.Tool.Descriptor.Name));
             return (item.Tool, item.Arguments, Observation: Truncate(result.Observation, options.Value.MaxObservationChars));
         }));
+
+        // A cancel or recovery during the batch wins: record nothing and stop the loop.
+        if (!await HeartbeatAsync(run, scope, ct))
+            return null;
 
         foreach (var outcome in outcomes)
         {
@@ -827,6 +923,8 @@ public sealed class AgentRunner(
                 { "tool", tool.Descriptor.Name },
                 { "outcome", result.Succeeded ? "succeeded" : "failed" }
             });
+            if (!await HeartbeatAsync(run, scope, ct))
+                return (sequence, used, "The run is no longer running.", "run_interrupted", true);
             var observation = Truncate(result.Observation, settings.MaxObservationChars);
             await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
                 tool.Descriptor.Name, null, observation, steps, ct);
@@ -883,15 +981,19 @@ public sealed class AgentRunner(
 
     private async Task<AgentRun> FailAsync(AgentRun run, string reason, int decisions, CancellationToken ct)
     {
+        var now = clock.GetUtcNow();
         var failed = run with
         {
             Status = AgentRunStatus.Failed,
             FailureReason = reason,
             StepsUsed = decisions,
-            UpdatedAt = clock.GetUtcNow(),
-            CompletedAt = clock.GetUtcNow()
+            UpdatedAt = now,
+            CompletedAt = now
         };
-        await runs.SaveRunAsync(failed, ct);
+        // Conditional: a cancel or recovery that already ended the run keeps its terminal state.
+        if (!await runs.TryFailAsync(run.Id, run.TenantId, AgentRunStatus.Running,
+                decisions, reason, now, now, ct))
+            return await runs.GetRunAsync(run.Id, run.TenantId, ct) ?? run;
         logger.LogInformation("Agent run {RunId} stopped: {Reason}", run.Id, reason);
         return failed;
     }

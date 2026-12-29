@@ -18,6 +18,10 @@ and a run belonging to another tenant is reported as **404**, not 403, so ids do
   sharing or decide approvals. Sharing is validated against the caller's own groups, so a user
   cannot publish a run to a team they are not in, and each change writes an `agent.run.share` audit
   event. Clearing the shared groups makes the run private again.
+  Sharing exposes the **full transcript by design**: the goal, answer, tool calls and tool
+  observations, including runbook passages and incident context the agent read. Stored observations
+  are returned as recorded and are not re-filtered against the viewer's document grants. The
+  owner-facing sharing panel states this before saving.
 - Administrators see and read every run in their tenant.
 - Approvals are listed and decided by administrators only.
 - The approval must belong to the tenant **and** to the run in the URL; a mismatched pair is 404.
@@ -55,8 +59,10 @@ design. Replacing grants writes the Qdrant ACL intent to the outbox in the same 
 deletion refuses a document that is mid-ingestion.
 
 Configured external HTTP tools escape their parameters, require every declared argument, accept
-only the template host unless `AllowedHosts` says otherwise, and truncate the response before it
-reaches the model.
+only the template host unless `AllowedHosts` says otherwise, never follow redirects (automatic
+redirects are disabled and a 3xx response fails closed, so a redirect cannot reach loopback,
+private or cloud metadata addresses), read response bodies with a shared 1 MiB byte cap before
+parsing, and truncate the response before it reaches the model.
 
 The optional Kubernetes adapter is read-only for `get_recent_deployments`. Its one write action,
 `scale_deployment`, requires approval, validates the deployment name, and bounds the replica count
@@ -84,12 +90,14 @@ arguments against the current policy before invoking the tool; a changed fingerp
 approval to pending, and a stricter policy denies it as `approval_policy_denied`.
 
 The optional log reader is read-only and feeds only `get_incident_context`, which never changes a
-system. The response is bounded by `Integrations:Logs:MaxLines`, each line is truncated before it
-reaches the model, and a failure reports logs as unavailable instead of inventing lines.
+system. The response body is read with the shared 1 MiB byte cap before parsing, the line count is
+bounded by `Integrations:Logs:MaxLines`, each line is truncated before it reaches the model, and a
+failure or oversized body reports logs as unavailable instead of inventing lines.
 
 The optional ticketing adapter is the only external ticket path. Reading open tickets for incident
-context is read-only and time-bounded; when ticketing is enabled, a failed read reports ticketing as
-unavailable and the tool does not fall back to local or seeded tickets. `create_incident_ticket` is
+context is read-only, time-bounded and capped at 1 MiB per response body before parsing; when
+ticketing is enabled, a failed or oversized read reports ticketing as unavailable and the tool does
+not fall back to local or seeded tickets. `create_incident_ticket` is
 an approval-gated write: it is privileged by default, subject to `Agent:ApprovalRules` (for example a
 rule can disable it in an environment), exact-call binding, expiry, four-eyes and the execution-time
 policy re-check. When ticketing is enabled it creates only in the external tracker; a failed create
@@ -106,8 +114,9 @@ never resolvable here: `/api/admin/incidents/{id}/resolve` stays administrator-o
 and local-only, and no external resolve operation exists.
 
 The optional telemetry adapter is read-only. It returns bounded metrics, alerts or recent events for
-one service, each field capped before reaching the model. A failed or malformed response is reported
-as telemetry unavailable; the context never invents signals or treats missing telemetry as healthy.
+one service, each field capped before reaching the model. Response bodies are read with a 1 MiB
+byte cap before parsing. A failed, oversized or malformed response is reported as telemetry
+unavailable; the context never invents signals or treats missing telemetry as healthy.
 
 ## Approval semantics
 

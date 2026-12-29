@@ -36,9 +36,11 @@ public sealed class HttpServiceHealthProbe(
             using var response = await client.GetAsync(url, timeout.Token);
             if (!response.IsSuccessStatusCode) return null;
 
-            using var document = JsonDocument.Parse(await response.Content.ReadAsStringAsync(timeout.Token));
+            using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
+                response, IntegrationLimits.MaxResponseBytes, timeout.Token));
             var root = document.RootElement;
-            if (!root.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
+            if (root.ValueKind != JsonValueKind.Object ||
+                !root.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
                 return null;
 
             var summary = root.TryGetProperty("summary", out var value) && value.ValueKind == JsonValueKind.String
@@ -47,7 +49,7 @@ public sealed class HttpServiceHealthProbe(
             return new ServiceHealth(tenantId, service, status.GetString() ?? "unknown",
                 summary, clock.GetUtcNow(), Dependencies: ReadDependencies(root));
         }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException)
+        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
             logger.LogDebug("Health probe for {Service} unavailable: {ErrorType}", service, ex.GetType().Name);
             return null;
@@ -56,7 +58,8 @@ public sealed class HttpServiceHealthProbe(
 
     private static IReadOnlyList<ServiceDependency>? ReadDependencies(JsonElement root)
     {
-        if (!root.TryGetProperty("dependencies", out var dependencies) ||
+        if (root.ValueKind != JsonValueKind.Object ||
+            !root.TryGetProperty("dependencies", out var dependencies) ||
             dependencies.ValueKind != JsonValueKind.Array)
             return null;
 

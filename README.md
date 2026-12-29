@@ -167,7 +167,7 @@ to a clean install.
 | `GET` | `/api/agent/runs?status=&from=&to=&skip=&shared=` | Own runs (or with `shared=true`, runs shared with your teams); administrators see the tenant; filters by status and date, pages with `take` and `skip` |
 | `PUT` | `/api/agent/runs/{id}/share` | Owner; share a run read-only with teams the caller belongs to, or clear to make it private |
 | `GET` | `/api/agent/runs/count?status=&from=&to=` | Own runs; administrators see the tenant; the filtered total behind the run-list pager |
-| `GET` | `/api/agent/runs/{id}` | Owner or tenant administrator |
+| `GET` | `/api/agent/runs/{id}` | Owner, tenant administrator, or a member of a team the run is shared with |
 | `GET` | `/api/agent/runs/{id}/events` | Owner or tenant administrator; SSE step stream |
 | `POST` | `/api/agent/runs/{id}/cancel` | Owner or tenant administrator |
 | `GET`/`POST`/`DELETE` | `/api/admin/documents`, `/api/admin/documents/{id}` | Administrator; list, upload, inspect, delete |
@@ -215,8 +215,11 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Parallel calls are read-only** — a batch containing a privileged tool is rejected before
   anything runs, so an approval cannot be merged into a batch.
 - **Specialists are read-only** — delegation only exposes tools that never require approval.
-- **Team sharing is read-only** — a member of a team a run is shared with can read the timeline,
-  but cannot cancel the run, change sharing or decide approvals.
+- **Team sharing is read-only** — a member of a team a run is shared with can read the full
+  timeline, including the goal, tool observations, runbook passages and incident context the agent
+  saw, but cannot cancel the run, change sharing or decide approvals. Stored observations are not
+  re-filtered against the viewer's document grants, so the sharing panel warns the owner before
+  saving.
 - **Queued runs keep the caller's scope** — the ACL snapshot is persisted with the run, so the
   background worker cannot widen or lose the caller's permissions.
 
@@ -249,9 +252,14 @@ dotnet test tests/KnowledgeAgent.SecurityTests/KnowledgeAgent.SecurityTests.cspr
 ```
 
 The first command validates ticket reads and creates, telemetry reads, bearer tokens, timeout and
-failure handling, malformed responses and response limits over real HTTP requests. The second
-validates the Incidents source contract and ticket creation through the existing approval path
-against the same local service. See [docs/operations.md](docs/operations.md).
+failure handling, malformed responses and row/field limits over real HTTP requests. Oversized
+response bodies over the shared 1 MiB byte cap, redirect refusal and malformed JSON structure are
+covered by unit tests. The second validates the Incidents source contract and ticket creation
+through the existing approval path against the same local service.
+
+The PostgreSQL store lane runs when `KNOWLEDGE_TEST_POSTGRES` points at a disposable test database;
+the JWT negative tests keep the real bearer validation setup and use a local discovery/JWKS
+fixture (`tests/Shared/LocalOidcServer.cs`). See [docs/operations.md](docs/operations.md).
 
 ## What is simulated
 
