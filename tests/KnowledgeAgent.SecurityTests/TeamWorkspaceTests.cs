@@ -84,6 +84,39 @@ public sealed class TeamWorkspaceTests
             entry.ResourceId == runId.ToString());
     }
 
+    [Fact]
+    public async Task ASharedViewerCannotDecideAnApproval()
+    {
+        using var factory = new TestWebApplicationFactory();
+        factory.AgentModel.Responses.Enqueue(
+            """{"thought":"restart","action":"tool","tool":"restart_service","arguments":{"service":"payments-api"}}""");
+        using var alice = factory.Client("alice", "tenant-a", "employee", "engineering");
+        using var bob = factory.Client("bob", "tenant-a", "employee", "engineering");
+        using var admin = factory.Client("admin", "tenant-a", "administrator");
+
+        var started = await alice.PostAsJsonAsync("/api/agent/runs", new { goal = "restart payments-api" });
+        started.EnsureSuccessStatusCode();
+        var runId = (await started.Content.ReadFromJsonAsync<SharedRunDto>(Json))!.Id;
+        var share = await alice.PutAsJsonAsync($"/api/agent/runs/{runId}/share",
+            new { groups = new[] { "engineering" } });
+        share.EnsureSuccessStatusCode();
+
+        var approval = Assert.Single(
+            (await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json))!,
+            item => item.RunId == runId);
+        // The viewer can read the shared run, but the approval inbox is administrator-only.
+        (await bob.GetAsync($"/api/agent/runs/{runId}")).EnsureSuccessStatusCode();
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await bob.GetAsync("/api/agent/approvals")).StatusCode);
+        Assert.Equal(HttpStatusCode.Forbidden,
+            (await bob.PostAsJsonAsync($"/api/agent/runs/{runId}/approvals/{approval.Id}",
+                new { decision = "approve" })).StatusCode);
+        var pending = await admin.GetFromJsonAsync<List<ApprovalDto>>("/api/agent/approvals", Json);
+        Assert.Equal("Pending", Assert.Single(pending!, item => item.RunId == runId).Decision);
+    }
+
+    private sealed record ApprovalDto(Guid Id, Guid RunId, string Decision);
+
     private sealed record SharedRunDto(Guid Id, string Status, string Goal, List<string> SharedGroups);
 
     private sealed record SharedStepDto(string Kind, string Summary);

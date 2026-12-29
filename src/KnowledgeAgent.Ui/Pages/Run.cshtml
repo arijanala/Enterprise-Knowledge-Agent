@@ -74,8 +74,10 @@ else
             <h2>Team sharing</h2>
             <p class="muted">
                 Share this run read-only with a team you belong to. Team members can read the full
-                timeline, including the goal, tool observations, runbook passages and incident
-                context the agent saw. They cannot cancel it or decide approvals.
+                transcript, including the goal, recorded tool observations, runbook passages and
+                incident context the agent saw. Observations are shown as recorded and are not
+                re-filtered against the viewer's document grants, so share only with a team that may
+                read that material. They cannot cancel the run, change sharing or decide approvals.
             </p>
             @if (Model.MyGroups.Count == 0)
             {
