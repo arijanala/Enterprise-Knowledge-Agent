@@ -1,5 +1,6 @@
 using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Domain;
 using KnowledgeAgent.Infrastructure;
 using KnowledgeAgent.Infrastructure.Integrations;
@@ -82,6 +83,7 @@ public sealed class LiveKubernetesDemoTests
         Assert.NotNull(listed);
         var only = Assert.Single(listed!);
         Assert.Equal(deployment, only.Name);
+        Assert.Contains("knowledge-agent-demo/payments-api", only.Image);
         var originalReplicas = only.DesiredReplicas;
         Assert.InRange(originalReplicas, 1, maxReplicas);
         var targetReplicas = originalReplicas == 2 ? 3 : 2;
@@ -97,7 +99,7 @@ public sealed class LiveKubernetesDemoTests
             };
             var script = new SequenceModel(
                 Tool("scale_deployment", deployment, targetReplicas),
-                Answer("The scale request was accepted. Check the deployment for ready replicas."));
+                Answer("The scale request was accepted for desired replicas; recovery is not claimed until the deployment reports the replicas ready and the health check passes."));
             var approvalOptions = new AgentOptions
             {
                 MaxSteps = 6,
@@ -157,6 +159,13 @@ public sealed class LiveKubernetesDemoTests
             var afterApproval = Assert.Single((await client.ListRecentAsync("tenant-a", deployment, default))!);
             Assert.Equal(targetReplicas, afterApproval.DesiredReplicas);
 
+            // Readiness probes /healthz on the sample service. Ready replicas catch up to desired only
+            // after the pods pass that probe, so wait for it before treating the scale as recovered.
+            var ready = await WaitForReadyAsync(client, deployment, targetReplicas, TimeSpan.FromSeconds(60));
+            Assert.Equal(targetReplicas, ready.DesiredReplicas);
+            Assert.Equal(targetReplicas, ready.ReadyReplicas);
+            Assert.Equal("Available", ready.Status);
+
             // Denied scale: a request over the approval rule bound is blocked before any approval or call.
             var deniedStore = new InMemoryAgentRunStore();
             var deniedModel = new SequenceModel(
@@ -206,11 +215,39 @@ public sealed class LiveKubernetesDemoTests
         }
         finally
         {
-            // Restore the disposable demo deployment to its original desired count.
+            // Restore the disposable demo deployment to its original desired count and wait for the
+            // original ready count (best effort; cleanup must not hide the test failure).
             var current = await client.ListRecentAsync("tenant-a", deployment, default);
             if (current is null || current.FirstOrDefault(d => d.Name == deployment)?.DesiredReplicas != originalReplicas)
                 await client.ScaleAsync("tenant-a", deployment, originalReplicas, default);
+            try
+            {
+                await WaitForReadyAsync(client, deployment, originalReplicas, TimeSpan.FromSeconds(30));
+            }
+            catch (TimeoutException)
+            {
+            }
         }
+    }
+
+    private static async Task<DeploymentInfo> WaitForReadyAsync(
+        KubernetesWorkloadClient client, string deployment, int desired, TimeSpan timeout)
+    {
+        var deadline = DateTime.UtcNow + timeout;
+        DeploymentInfo? last = null;
+        while (DateTime.UtcNow < deadline)
+        {
+            var listed = await client.ListRecentAsync("tenant-a", deployment, default);
+            last = listed?.FirstOrDefault(item => string.Equals(item.Name, deployment, StringComparison.Ordinal));
+            if (last is not null && last.DesiredReplicas == desired && last.ReadyReplicas >= desired &&
+                last.Status == "Available")
+                return last;
+            await Task.Delay(500);
+        }
+
+        throw new TimeoutException(
+            $"Deployment '{deployment}' did not reach {desired}/{desired} ready; last state " +
+            $"{last?.Status} ({last?.ReadyReplicas}/{last?.DesiredReplicas} ready).");
     }
 
     private static string Tool(string name, string deployment, int replicas) =>

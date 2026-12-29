@@ -579,13 +579,17 @@ request before a call. An accepted scale response whose replica count cannot be 
 Kubernetes stays disabled in the base configuration (`Integrations:Kubernetes:Enabled=false`).
 The optional demo uses `infrastructure/kubernetes/kind-cluster.yaml` (cluster
 `knowledge-agent-k8s-demo`, loopback API port `16443`), `infrastructure/kubernetes/demo-workload.yaml`
-(namespace `knowledge-agent-demo`, deployment `payments-api`, service account
-`knowledge-agent-scaler` with a Role granting only `get/list` on deployments and
-`get/update/patch` on `deployments/scale` in that namespace) and
-`infrastructure/docker-compose.k8s-demo.yml`.
+(namespace `knowledge-agent-demo`, deployment `payments-api` running the tiny local sample service
+from `infrastructure/kubernetes/sample-service`, service account `knowledge-agent-scaler` with a
+Role granting only `get/list` on deployments and `get/update/patch` on `deployments/scale` in that
+namespace) and `infrastructure/docker-compose.k8s-demo.yml`. The sample service is a standard-library
+Python HTTP app; `up` builds `knowledge-agent-demo/payments-api:1.0.0` locally with Docker and loads
+it into kind, so no cloud registry or paid dependency is needed. It serves `/healthz` for the
+Kubernetes readiness/liveness probes and `/status` with version, replica pod identity and the
+simulated degradation note.
 
 ```powershell
-./scripts/k8s-demo.ps1 up       # create/reuse only the demo cluster, apply the manifest, write infrastructure/.env.k8s-demo
+./scripts/k8s-demo.ps1 up       # create/reuse only the demo cluster, build/load the sample image, apply the manifest, write infrastructure/.env.k8s-demo
 ./scripts/k8s-demo.ps1 status   # desired/ready replicas and pods in the demo namespace
 ./scripts/k8s-demo.ps1 verify   # kubectl auth can-i checks plus the opt-in live Kubernetes tests
 ./scripts/k8s-demo.ps1 stop     # stop only the demo control-plane container; data kept
@@ -607,9 +611,12 @@ the cluster CA and token from the generated file, and adds a `scale_deployment` 
 never checked in; the token is short-lived (8 hours). With the overlay, startup logs show
 `Kubernetes=True` and `agent_integration_enabled{provider="kubernetes"}` is `1` on API and worker.
 Without the overlay the provider stays disabled and no Kubernetes tool is registered. The demo
-scales only the disposable `payments-api` deployment; cleanup is limited to the named cluster and
-namespace resources, and never touches Compose volumes. Resource requirements, the demo goal and
-common startup/connectivity issues are listed in [docs/runbook.md](runbook.md).
+scales only the disposable `payments-api` deployment; `scale_deployment` reports the accepted
+request and desired replicas separately from ready replicas, and the documented scenario does not
+claim recovery until the deployment reports the replicas ready (passing the `/healthz` readiness
+probe). Cleanup is limited to the named cluster and generated credentials, and never touches Compose
+volumes; the locally built sample image remains cached on the machine. Resource requirements, the
+demo goal and common startup/connectivity issues are listed in [docs/runbook.md](runbook.md).
 
 ### Log reader and incident context
 

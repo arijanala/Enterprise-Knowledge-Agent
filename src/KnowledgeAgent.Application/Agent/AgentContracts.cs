@@ -133,10 +133,12 @@ public interface IAgentRunStore
     Task<ApprovalRequest?> GetApprovalAsync(Guid approvalId, string tenantId, CancellationToken ct);
 
     /// <summary>
-    /// Records a decision only while the approval is still pending and its run is still non-terminal.
-    /// Returns false when another administrator decided it first, or when the run was cancelled,
-    /// failed or completed, so the caller can answer 409 instead of resuming twice. A pending
-    /// approval can never become executable after its run is terminal.
+    /// Records a decision only while the approval is still pending and its run is in the expected
+    /// state: WaitingForApproval for a human decision, or any non-terminal state for the system
+    /// Expired retirement. Returns false when another administrator decided it first, when the run
+    /// has not reached WaitingForApproval yet (the approval-creation window), or when the run was
+    /// cancelled, failed or completed, so the caller can answer 409 instead of resuming twice.
+    /// A pending approval can never become executable after its run is terminal.
     /// </summary>
     Task<bool> TryDecideApprovalAsync(
         Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
@@ -159,8 +161,8 @@ public interface IAgentRunStore
     Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct);
 
     /// <summary>
-    /// Moves a non-terminal run (running, queued or waiting) to <see cref="AgentRunStatus.Running"/>
-    /// on resume. Conditional, so a cancel or recovery that landed first is never overwritten.
+    /// Moves a waiting or queued run to <see cref="AgentRunStatus.Running"/> on resume. Conditional,
+    /// so a cancel, recovery or an already-running driver is never overwritten by a second loop.
     /// </summary>
     Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct);
 

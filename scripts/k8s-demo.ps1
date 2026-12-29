@@ -18,6 +18,8 @@ $DeploymentName = 'payments-api'
 $ServiceAccount = 'knowledge-agent-scaler'
 $KindConfig = Join-Path $ProjectRoot 'infrastructure/kubernetes/kind-cluster.yaml'
 $Manifest = Join-Path $ProjectRoot 'infrastructure/kubernetes/demo-workload.yaml'
+$SampleSource = Join-Path $ProjectRoot 'infrastructure/kubernetes/sample-service'
+$SampleImage = 'knowledge-agent-demo/payments-api:1.0.0'
 $EnvFile = Join-Path $ProjectRoot 'infrastructure/.env.k8s-demo'
 $ComposeCommand = 'docker compose --env-file infrastructure/.env.k8s-demo -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.k8s-demo.yml --profile app up -d --build api worker ui'
 
@@ -142,6 +144,10 @@ function Invoke-Up {
         Write-Host "Reusing existing kind cluster '$ClusterName'."
     }
 
+    Write-Host "Building the local sample service image $SampleImage ..."
+    Invoke-Native $Docker @('build', '-t', $SampleImage, $SampleSource) 'Building the sample service image'
+    Invoke-Native $Kind @('load', 'docker-image', $SampleImage, '--name', $ClusterName) 'Loading the sample service image into the demo cluster'
+
     Invoke-Native $Kubectl @('config', 'use-context', "kind-$ClusterName") 'Selecting the demo cluster context' | Out-Null
     Invoke-Native $Kubectl @('apply', '-f', $Manifest) 'Applying the demo namespace, service account, role and workload'
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'rollout', 'status', "deployment/$DeploymentName", '--timeout=180s') 'Waiting for the demo deployment'
@@ -156,6 +162,7 @@ function Invoke-Up {
     Write-Host ''
     Write-Host "Kubernetes demo cluster '$ClusterName' is ready." -ForegroundColor Green
     Write-Host "Namespace: $Namespace   Deployment: $DeploymentName   Service account: $ServiceAccount"
+    Write-Host "Sample service image: $SampleImage (built from infrastructure/kubernetes/sample-service)"
     Write-Host "Generated local credentials: infrastructure/.env.k8s-demo (gitignored; token expires in 8 hours)."
     Write-Host ''
     Write-Host 'Start the app with the optional overlay:'
@@ -178,6 +185,8 @@ function Invoke-Status {
     Write-Host "Context: kind-$ClusterName"
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'deployment', $DeploymentName, '-o', 'wide') 'Reading the demo deployment'
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'pods', '-o', 'wide') 'Reading the demo pods'
+    Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'service', $DeploymentName, '-o', 'wide') 'Reading the demo service'
+    Write-Host "Sample service health/status: kubectl -n $Namespace port-forward service/$DeploymentName 8080:80   then open http://localhost:8080/status"
     if (Test-Path -LiteralPath $EnvFile) {
         Write-Host "Generated credentials: infrastructure/.env.k8s-demo (run ./scripts/k8s-demo.ps1 up again to refresh the token)."
         Write-Host "App overlay command: $ComposeCommand"
@@ -303,6 +312,7 @@ function Invoke-Down {
         Write-Host 'Removed the generated local demo credentials file infrastructure/.env.k8s-demo.'
     }
     Write-Host 'Only the optional demo cluster and its generated credentials were removed.'
+    Write-Host "The local Docker image $SampleImage remains cached on this machine."
     Write-Host 'The default Compose stack and its data volumes were not touched.'
     Write-Host 'If the app is still running with the Kubernetes overlay, restart it without the overlay: .\run.ps1'
 }

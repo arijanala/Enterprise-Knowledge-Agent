@@ -36,7 +36,9 @@ public sealed class QueuedAgentRunWorker(
                 {
                     claimed = true;
                     logger.LogInformation("Executing queued agent run {RunId}", run.Id);
-                    await runner.ResumeAsync(run.Id, run.CreatedBy, run.ToAccessScope(), stoppingToken);
+                    // The queue claim already moved the run Queued -> Running atomically; the
+                    // worker owns that claim and continues it without a second resume transition.
+                    await runner.ExecuteClaimedAsync(run, stoppingToken);
                 }
             }
             catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)

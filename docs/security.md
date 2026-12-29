@@ -66,11 +66,12 @@ redirects are disabled and a 3xx response fails closed, so a redirect cannot rea
 private or cloud metadata addresses), read response bodies with a shared 1 MiB byte cap before
 parsing, and truncate the response before it reaches the model.
 
-The other outbound integration adapters (Jira, webhook, ticketing, telemetry, health, logs and
-Kubernetes) share the `integrations` HTTP client, which also disables automatic redirects and
-cookies; a 3xx response is treated as a failed integration call. The TEI reranker reads its
-response through the same bounded reader and falls back to BM25 on an oversized or malformed
-response.
+The other outbound integration adapters (Jira, webhook, ticketing, telemetry, health and logs)
+share the `integrations` HTTP client, which also disables automatic redirects and cookies; a 3xx
+response is treated as a failed integration call. Kubernetes uses its own redirect-disabled,
+cookie-free `kubernetes` HTTP client with cluster CA trust (described below). The TEI reranker
+reads its response through the same bounded reader and falls back to BM25 on an oversized or
+malformed response.
 
 Ingestion re-checks the stored `SizeBytes` against `Ingestion:MaxFileBytes` before opening or
 reading the file. PDF OCR is bounded by `Pdf:OcrMaxPages` (default 20) and
@@ -99,10 +100,14 @@ and never committed. The disposable deployment `payments-api` is the only demo t
 demo approval rule limits it to 1–4 replicas. The cluster binds its API only on loopback port
 `16443`; cleanup commands operate only on the named cluster and generated credentials file.
 
-An approval decision is accepted only while its correlated run is still non-terminal (`Running`,
-`WaitingForApproval` or `Queued`); recovery or cancellation that reaches the run first makes the
-approval non-decidable, and a decision already recorded is not overwritten as rejected when the
-run is later recovered. Long model and tool calls refresh the run lease while they execute.
+A human approval decision is accepted only while the correlated run is `WaitingForApproval`, so a
+click during the brief approval-creation window (run still `Running`) is refused and cannot leave a
+decided approval behind; recovery or cancellation that reaches the run first makes the approval
+non-decidable, and a decision already recorded is not overwritten as rejected when the run is later
+recovered. The system expiry retirement can still record `Expired` on any non-terminal run. Inline
+resume only transitions a `WaitingForApproval` or `Queued` run to `Running`, so it cannot start a
+second driver while the original runner or queue worker is active; the queue worker continues the
+run it claimed atomically. Long model and tool calls refresh the run lease while they execute.
 
 ### Approval policy rules
 

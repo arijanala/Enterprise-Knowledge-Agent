@@ -14,6 +14,12 @@ public interface IAgentRunner
 {
     Task<AgentRun> StartAsync(StartAgentRun command, string userId, AccessScope scope, CancellationToken ct);
     Task<AgentRun> ResumeAsync(Guid runId, string userId, AccessScope scope, CancellationToken ct);
+
+    /// <summary>
+    /// Continues a run that the durable queue already claimed atomically (Queued to Running).
+    /// The worker owns that claim, so no second resume transition is attempted.
+    /// </summary>
+    Task<AgentRun> ExecuteClaimedAsync(AgentRun run, CancellationToken ct);
 }
 
 /// <summary>
@@ -86,13 +92,18 @@ public sealed class AgentRunner(
             return run;
 
         var now = clock.GetUtcNow();
-        // Conditional: a cancel or recovery between the read and this write must not be overwritten.
+        // Conditional: only a waiting or queued run can be claimed by this driver. A run that is
+        // already Running belongs to another active driver (the original runner or the queue
+        // worker), so a resume racing it returns the stored run instead of starting a second loop.
         if (!await runs.TryResumeAsync(run.Id, scope.TenantId, now, ct))
             return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
         logger.LogInformation("Agent run {RunId} resumed", run.Id);
         var resumed = run with { Status = AgentRunStatus.Running, UpdatedAt = now };
         return await ExecuteAsync(resumed, userId, scope, resumePendingCall: true, ct);
     }
+
+    public Task<AgentRun> ExecuteClaimedAsync(AgentRun run, CancellationToken ct) =>
+        ExecuteAsync(run, run.CreatedBy, run.ToAccessScope(), resumePendingCall: true, ct);
 
     private async Task<AgentRun> ExecuteAsync(
         AgentRun run, string userId, AccessScope scope, bool resumePendingCall, CancellationToken ct)

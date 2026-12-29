@@ -269,17 +269,18 @@ public sealed class PostgresAgentRunStoreTests
             Assert.Equal(AgentRunStatus.WaitingForApproval,
                 (await store.GetRunAsync(decidedRunId, tenant, default))!.Status);
 
-            // Recovery that fails a stale running run does not overwrite an approval already decided.
+            // A decision while the run is still Running (the approval-creation window) is refused;
+            // recovery then fails the stale run and voids its still-pending approval.
             await store.SaveRunAsync(new AgentRun(staleRunId, tenant, "alice", "restart payments-api",
                 AgentRunStatus.Running, StepsUsed: 1, MaxSteps: 8, CreatedAt: now.AddMinutes(-10),
                 UpdatedAt: now.AddMinutes(-10)), default);
             await store.SaveApprovalAsync(new ApprovalRequest(staleApprovalId, staleRunId, tenant,
                 "restart_service", "hash", "{}", "alice", ApprovalDecision.Pending, now.AddMinutes(-10)), default);
-            Assert.True(await store.TryDecideApprovalAsync(staleApprovalId, tenant, ApprovalDecision.Approved,
+            Assert.False(await store.TryDecideApprovalAsync(staleApprovalId, tenant, ApprovalDecision.Approved,
                 "admin", now, null, "fp", default));
             var recovered = await store.FailStaleRunningAsync(now.AddSeconds(-1), "run_interrupted", now, default);
             Assert.Contains(recovered, run => run.Id == staleRunId);
-            Assert.Equal(ApprovalDecision.Approved,
+            Assert.Equal(ApprovalDecision.Rejected,
                 (await store.GetApprovalAsync(staleApprovalId, tenant, default))!.Decision);
 
             // A pending approval on a run that already reached a terminal state cannot be decided.
@@ -301,6 +302,94 @@ public sealed class PostgresAgentRunStoreTests
         finally
         {
             await CleanupAsync(connection, decidedRunId, staleRunId, terminalRunId);
+        }
+    }
+
+    [Fact]
+    public async Task DecisionIsRefusedWhileRunningAndResumeClaimsOnlyWaitingOrQueuedInPostgres()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        var tenant = $"tenant-pg-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var runId = Guid.NewGuid();
+        var approvalId = Guid.NewGuid();
+        try
+        {
+            await store.SaveRunAsync(new AgentRun(runId, tenant, "alice", "scale payments-api",
+                AgentRunStatus.Running, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(approvalId, runId, tenant,
+                "scale_deployment", "hash", "{}", "alice", ApprovalDecision.Pending, now), default);
+
+            // Creation window: run is Running, approval exists. A decision and a resume must both
+            // be refused by the conditional store transitions.
+            Assert.False(await store.TryDecideApprovalAsync(approvalId, tenant, ApprovalDecision.Approved,
+                "admin", now.AddSeconds(1), null, "fp", default));
+            Assert.False(await store.TryResumeAsync(runId, tenant, now.AddSeconds(1), default));
+            Assert.Equal(AgentRunStatus.Running, (await store.GetRunAsync(runId, tenant, default))!.Status);
+            Assert.Equal(ApprovalDecision.Pending,
+                (await store.GetApprovalAsync(approvalId, tenant, default))!.Decision);
+
+            // Once the runner parks the run, exactly one driver can claim it and the decision lands.
+            Assert.True(await store.TryMarkWaitingAsync(runId, tenant, AgentRunStatus.Running, 1,
+                now.AddSeconds(2), default));
+            Assert.True(await store.TryDecideApprovalAsync(approvalId, tenant, ApprovalDecision.Approved,
+                "admin", now.AddSeconds(3), "ok", "fp", default));
+            Assert.True(await store.TryResumeAsync(runId, tenant, now.AddSeconds(4), default));
+            Assert.False(await store.TryResumeAsync(runId, tenant, now.AddSeconds(5), default));
+            Assert.Equal(AgentRunStatus.Running, (await store.GetRunAsync(runId, tenant, default))!.Status);
+        }
+        finally
+        {
+            await CleanupAsync(connection, runId);
+        }
+    }
+
+    [Fact]
+    public async Task ConcurrentDecisionAndMarkWaitingKeepRunAndApprovalConsistentInPostgres()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        var tenant = $"tenant-pg-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var runIds = new List<Guid>();
+        try
+        {
+            for (var attempt = 0; attempt < 5; attempt++)
+            {
+                var runId = Guid.NewGuid();
+                var approvalId = Guid.NewGuid();
+                runIds.Add(runId);
+                await store.SaveRunAsync(new AgentRun(runId, tenant, "alice", "scale payments-api",
+                    AgentRunStatus.Running, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+                await store.SaveApprovalAsync(new ApprovalRequest(approvalId, runId, tenant,
+                    "scale_deployment", "hash", "{}", "alice", ApprovalDecision.Pending, now), default);
+
+                var decision = store.TryDecideApprovalAsync(approvalId, tenant, ApprovalDecision.Approved,
+                    "admin", now.AddSeconds(1), null, "fp", default);
+                var waiting = store.TryMarkWaitingAsync(runId, tenant, AgentRunStatus.Running, 1,
+                    now.AddSeconds(1), default);
+                await Task.WhenAll(decision, waiting);
+
+                Assert.True(await waiting);
+                var storedRun = await store.GetRunAsync(runId, tenant, default);
+                var storedApproval = await store.GetApprovalAsync(approvalId, tenant, default);
+                Assert.Equal(AgentRunStatus.WaitingForApproval, storedRun!.Status);
+                // Either the decision landed after the run parked, or it was refused while Running.
+                // Never an Approved approval on a run that was still Running at decision time.
+                if (await decision)
+                    Assert.Equal(ApprovalDecision.Approved, storedApproval!.Decision);
+                else
+                    Assert.Equal(ApprovalDecision.Pending, storedApproval!.Decision);
+            }
+        }
+        finally
+        {
+            await CleanupAsync(connection, [.. runIds]);
         }
     }
 

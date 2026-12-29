@@ -178,10 +178,14 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
     {
         lock (_gate)
         {
+            // A human decision is recorded only once the run is WaitingForApproval; the system
+            // Expired retirement can still race the resume path on any non-terminal run.
             var index = _approvals.FindIndex(entry =>
                 entry.Id == approvalId && entry.TenantId == tenantId && entry.Decision == ApprovalDecision.Pending &&
                 _runs.TryGetValue(entry.RunId, out var run) &&
-                run.Status is AgentRunStatus.Running or AgentRunStatus.WaitingForApproval or AgentRunStatus.Queued);
+                (decision == ApprovalDecision.Expired
+                    ? run.Status is AgentRunStatus.Running or AgentRunStatus.WaitingForApproval or AgentRunStatus.Queued
+                    : run.Status == AgentRunStatus.WaitingForApproval));
             if (index < 0) return Task.FromResult(false);
             _approvals[index] = _approvals[index] with
             {
@@ -231,7 +235,7 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         lock (_gate)
         {
             if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId ||
-                run.Status is not (AgentRunStatus.Running or AgentRunStatus.Queued or AgentRunStatus.WaitingForApproval))
+                run.Status is not (AgentRunStatus.Queued or AgentRunStatus.WaitingForApproval))
                 return Task.FromResult(false);
             _runs[id] = run with { Status = AgentRunStatus.Running, UpdatedAt = now };
             return Task.FromResult(true);

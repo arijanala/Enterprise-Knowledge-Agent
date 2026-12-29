@@ -418,7 +418,16 @@ public static class AgentEndpoints
                 var recorded = await runs.TryDecideApprovalAsync(decided.Id, tenant, decided.Decision,
                     subject, decided.DecidedAt!.Value, comment, fingerprint, ct);
                 if (!recorded)
-                    return Conflict("This approval has already been decided.", http);
+                {
+                    // Conditional write lost: either another administrator decided first, or the run
+                    // has not reached WaitingForApproval yet (still in the approval-creation window)
+                    // or was cancelled/recovered. Report which, so the caller can retry coherently.
+                    var latest = await runs.GetApprovalAsync(decided.Id, tenant, ct);
+                    if (latest is null || latest.RunId != runId) return Results.NotFound();
+                    if (latest.Decision != ApprovalDecision.Pending)
+                        return Conflict("This approval has already been decided.", http);
+                    return Conflict("The run is not waiting for approval yet. Refresh and try again.", http);
+                }
 
                 var decidedLabel = decided.Decision == ApprovalDecision.Approved ? "approved" : "rejected";
                 AgentTelemetry.ApprovalsDecided.Add(1,

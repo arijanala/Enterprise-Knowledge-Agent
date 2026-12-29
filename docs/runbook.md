@@ -78,31 +78,43 @@ docker compose --env-file infrastructure/.env.k8s-demo `
 ./scripts/k8s-demo.ps1 down     # delete only the demo cluster and generated credentials
 ```
 
-`up` creates the cluster, namespace, least-privilege service account, role, binding and sample
-deployment `payments-api`, then writes `infrastructure/.env.k8s-demo` (gitignored) with an 8-hour
-token and the cluster CA. The overlay enables Kubernetes and a `scale_deployment` rule limited to
+`up` creates the cluster, builds the tiny sample service image from
+`infrastructure/kubernetes/sample-service` (Python standard library only, local Docker build, no
+registry push), loads it into kind, applies the namespace, least-privilege service account, role,
+binding and sample deployment `payments-api`, then writes `infrastructure/.env.k8s-demo` (gitignored)
+with an 8-hour token and the cluster CA. The sample container serves `/healthz` (used by the
+readiness and liveness probes) and `/status` (version, pod/replica identity and the simulated
+degradation note). The overlay enables Kubernetes and a `scale_deployment` rule limited to
 `payments-api` in `knowledge-agent-demo`, with 1 to 4 replicas. Never commit the generated file.
 
 Demo goal (sign in as `alice`, approve as `admin` in another window):
 
-> Check the payments-api deployment with get_recent_deployments. If it has fewer than 3 replicas,
-> use scale_deployment to request 3 replicas for payments-api in the configured namespace, then
-> report what the API accepted.
+> The payments-api deployment is degraded under a simulated traffic burst. Check its deployment
+> and health with get_recent_deployments. If it has fewer desired replicas than 3, use
+> scale_deployment to request 3 replicas for payments-api in the configured namespace. Report what
+> the API accepted, and do not claim recovery until the deployment reports all replicas ready and
+> the health check passes.
 
 What to verify in the timeline and approval inbox:
 
-1. `get_recent_deployments` shows the deployment and its desired/ready replica counts from the demo
-   namespace. No other namespace is readable.
+1. `get_recent_deployments` shows the deployment, its image and its desired/ready replica counts
+   from the demo namespace. No other namespace is readable. You can inspect the sample endpoint
+   with `kubectl -n knowledge-agent-demo port-forward service/payments-api 8080:80` and open
+   `http://localhost:8080/status` or `/healthz`; the status endpoint explains the simulated traffic
+   degradation without injecting a real fault.
 2. `scale_deployment` parks the run in `WaitingForApproval`. The approval card shows the exact
    stored arguments (`service=payments-api`, `replicas=3`), the impact, the matched policy rule and
    the deployment observation. Nothing changes in the cluster yet.
 3. Approve as a different administrator. The stored call executes once. The observation says the
    Kubernetes API accepted the scale request and reports the desired replica count (`3`). It does
-   not claim that 3 replicas are ready: `status` or
-   `kubectl -n knowledge-agent-demo get deployment payments-api` shows ready replicas, which can lag.
+   **not** claim that 3 replicas are ready: `./scripts/k8s-demo.ps1 status` or
+   `kubectl -n knowledge-agent-demo get deployment payments-api` shows ready replicas, which catch
+   up only after the new pods pass the `/healthz` readiness probe. Do not claim recovery until the
+   deployment reports `3/3 ready` (Available) and the health check passes.
 4. A request above 4 replicas or for another deployment is denied by policy before any approval or
-   API call. Reject, expiry, policy change before execution and execute-once behavior are the same
-   as for every other privileged tool.
+   API call. Confirm no approval card appears and the deployment is unchanged. Reject, expiry,
+   policy change before execution and execute-once behavior are the same as for every other
+   privileged tool.
 
 Stop the app and return to the default offline configuration by recreating `api` and `worker`
 without the overlay (`./run.ps1`). `down` removes only the cluster `knowledge-agent-k8s-demo` and
@@ -115,8 +127,9 @@ Common issues:
 - Docker engine not running: start Docker Desktop with Linux containers.
 - Port `16443` already in use: stop the conflicting service; the demo cluster binds only loopback
   port `16443` and never takes Compose ports.
-- Deployment not ready after `up`: first pull of the node image and `pause` image needs internet;
-  check `kubectl -n knowledge-agent-demo get pods`.
+- Deployment not ready after `up`: the first pull of the kind node image and the
+  `python:3.12-alpine` base image for the sample service needs internet; check
+  `kubectl -n knowledge-agent-demo get pods` and `kubectl -n knowledge-agent-demo describe pod`.
 - `verify` reports a certificate or token error: rerun `./scripts/k8s-demo.ps1 up` to refresh the
   8-hour token and CA data, then recreate `api` and `worker` with the overlay.
 - API container cannot reach the cluster: confirm Docker Desktop resolves `host.docker.internal`

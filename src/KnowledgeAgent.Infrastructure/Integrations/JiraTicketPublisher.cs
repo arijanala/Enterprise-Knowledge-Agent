@@ -66,7 +66,8 @@ public sealed class JiraTicketPublisher(
             {
                 IntegrationObservability.LogFailure(
                     logger, "jira", "publish", IntegrationReasons.InvalidResponse);
-                return new TicketPublishResult(true, Reason: IntegrationReasons.InvalidResponse);
+                return TicketPublishResult.Failed("Jira returned an invalid response",
+                    IntegrationReasons.InvalidResponse);
             }
             return TicketPublishResult.Delivered(key);
         }

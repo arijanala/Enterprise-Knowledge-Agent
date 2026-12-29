@@ -149,13 +149,25 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
     {
         // Conditional update: the pending check in the endpoint happens before this write, so two
         // administrators can both pass it, and a cancel/recovery can terminate the run meanwhile.
-        // Only the update that still finds a pending row on a non-terminal run wins.
-        var affected = await db.AgentApprovals
-            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending &&
-                        db.AgentRuns.Any(r => r.Id == x.RunId &&
-                            (r.Status == AgentRunStatus.Running ||
-                             r.Status == AgentRunStatus.WaitingForApproval ||
-                             r.Status == AgentRunStatus.Queued)))
+        // A human decision is accepted only once the run has reached WaitingForApproval, so a click
+        // during the brief approval-creation window (run still Running) is refused instead of
+        // leaving a decided approval on a run that has not parked. The system Expired retirement is
+        // still allowed on a non-terminal run because it can race the resume path.
+        var candidates = db.AgentApprovals
+            .Where(x => x.Id == approvalId && x.TenantId == tenantId && x.Decision == ApprovalDecision.Pending);
+        if (decision == ApprovalDecision.Expired)
+        {
+            candidates = candidates.Where(x => db.AgentRuns.Any(r => r.Id == x.RunId &&
+                (r.Status == AgentRunStatus.Running ||
+                 r.Status == AgentRunStatus.WaitingForApproval ||
+                 r.Status == AgentRunStatus.Queued)));
+        }
+        else
+        {
+            candidates = candidates.Where(x => db.AgentRuns.Any(r => r.Id == x.RunId &&
+                r.Status == AgentRunStatus.WaitingForApproval));
+        }
+        var affected = await candidates
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Decision, decision)
                 .SetProperty(x => x.DecidedBy, decidedBy)
@@ -190,9 +202,12 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
 
     public async Task<bool> TryResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct)
     {
+        // Only WaitingForApproval or Queued transitions to Running. A Running row belongs to an
+        // active driver (the original runner or the worker after an atomic queue claim), so a
+        // second resume must never start another driver for it.
         var affected = await db.AgentRuns
             .Where(x => x.Id == id && x.TenantId == tenantId &&
-                        (x.Status == AgentRunStatus.Running || x.Status == AgentRunStatus.Queued ||
+                        (x.Status == AgentRunStatus.Queued ||
                          x.Status == AgentRunStatus.WaitingForApproval))
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, AgentRunStatus.Running)

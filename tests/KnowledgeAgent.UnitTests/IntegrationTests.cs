@@ -25,15 +25,7 @@ public sealed class IntegrationTests
     public async Task JiraPublisherPostsAnIssueAndReturnsItsKey()
     {
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.Created, """{"key":"OPS-42"}"""));
-        var publisher = new JiraTicketPublisher(new StubFactory(handler),
-            Options.Create(Settings(new JiraOptions
-            {
-                Enabled = true,
-                BaseUrl = "https://example.atlassian.net/",
-                ProjectKey = "OPS",
-                UserEmail = "bot@example.com",
-                ApiToken = "token"
-            })), NullLogger<JiraTicketPublisher>.Instance);
+        var publisher = JiraPublisher(handler);
 
         var result = await publisher.PublishAsync(Ticket(), default);
 
@@ -44,6 +36,73 @@ public sealed class IntegrationTests
         Assert.Equal("Basic", request.Authorization!.Scheme);
         var body = JsonDocument.Parse(request.Body!);
         Assert.Equal("OPS", body.RootElement.GetProperty("fields").GetProperty("project").GetProperty("key").GetString());
+    }
+
+    [Fact]
+    public async Task JiraPublisherRejectsASuccessStatusWithoutANonEmptyStringKey()
+    {
+        foreach (var body in new[]
+                 {
+                     "{}",
+                     """{"key":""}""",
+                     """{"key":null}""",
+                     """{"key":42}""",
+                     """{"key":{"value":"OPS-42"}}""",
+                     "[]"
+                 })
+        {
+            var handler = new RecordingHandler(_ => Json(HttpStatusCode.Created, body));
+            var result = await JiraPublisher(handler).PublishAsync(Ticket(), default);
+
+            Assert.False(result.Succeeded, body);
+            Assert.Null(result.Reference);
+            Assert.Equal(IntegrationReasons.InvalidResponse, result.Reason);
+            Assert.Single(handler.Requests);
+        }
+    }
+
+    [Fact]
+    public async Task TicketToolDoesNotReportJiraSyncedWhenJiraReturnsInvalidResponse()
+    {
+        var handler = new RecordingHandler(_ => Json(HttpStatusCode.Created, "{}"));
+        var tool = new CreateIncidentTicketTool(new StubTicketStore(),
+            new StubTicketCreator(false), [JiraPublisher(handler)], TimeProvider.System);
+        var outcomes = new List<(string Provider, string Outcome, string Reason)>();
+        using var listener = new System.Diagnostics.Metrics.MeterListener();
+        listener.InstrumentPublished = (instrument, current) =>
+        {
+            if (instrument.Meter == KnowledgeAgent.Application.Agent.AgentTelemetry.Meter &&
+                instrument.Name == "agent.integration.calls")
+                current.EnableMeasurementEvents(instrument);
+        };
+        listener.SetMeasurementEventCallback<long>((_, _, tags, _) =>
+        {
+            string? provider = null, outcome = null, reason = null;
+            foreach (var tag in tags)
+            {
+                if (tag.Key == "provider") provider = tag.Value?.ToString();
+                else if (tag.Key == "outcome") outcome = tag.Value?.ToString();
+                else if (tag.Key == "reason") reason = tag.Value?.ToString();
+            }
+            if (provider == "jira")
+                lock (outcomes) outcomes.Add((provider, outcome ?? "", reason ?? ""));
+        });
+        listener.Start();
+
+        var result = await tool.InvokeAsync(new Dictionary<string, string>
+        {
+            ["service"] = "payments-api",
+            ["summary"] = "503s for a subset of merchants",
+            ["severity"] = "SEV-2"
+        }, Context, default);
+
+        Assert.True(result.Succeeded);
+        Assert.Contains("Opened INC-1", result.Observation);
+        Assert.DoesNotContain("synced to jira", result.Observation);
+        Assert.Contains("jira sync failed", result.Observation);
+        Assert.Contains(outcomes, entry =>
+            entry.Outcome == "failed" && entry.Reason == IntegrationReasons.InvalidResponse);
+        Assert.DoesNotContain(outcomes, entry => entry.Outcome == "succeeded");
     }
 
     [Fact]
@@ -815,56 +874,16 @@ public sealed class IntegrationTests
     }
 
     [Fact]
-    public async Task EnabledIntegrationsReportUnavailableOnTimeoutMalformedAndOversizedWithoutLocalFallback()
+    public async Task IncidentContextReportsUnavailableForTicketingTelemetryLogsAndKubernetesOnTimeoutMalformedAndOversizedAndLabelsHealthCatalogFallback()
     {
         var now = DateTimeOffset.Parse("2026-12-28T09:30:00Z");
         var health = new ServiceHealth("tenant-a", "payments-api", "degraded", "Elevated 503 rate.", now);
         var local = new IncidentTicket(Guid.NewGuid(), "tenant-a", "INC-LOCAL", "payments-api", "SEV-2",
             "local seeded ticket must not appear", "open", "alice", now);
 
-        // Every enabled adapter must report unavailable/failed on a timeout instead of throwing or
-        // returning fabricated data.
-        var timeoutFactory = new StubFactory(new TimingOutHandler());
-        var timeoutTicketing = new HttpTicketClient(timeoutFactory,
-            Options.Create(Settings(ticketing: new TicketingOptions
-            {
-                Enabled = true, BaseUrl = "https://tickets.example.com/", TimeoutSeconds = 1
-            })), NullLogger<HttpTicketClient>.Instance);
-        var timeoutTelemetry = new HttpTelemetryReader(timeoutFactory,
-            Options.Create(Settings(telemetry: new TelemetryOptions
-            {
-                Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 1
-            })), NullLogger<HttpTelemetryReader>.Instance);
-        var timeoutLogs = new HttpLogReader(timeoutFactory,
-            Options.Create(Settings(logs: new LogsOptions
-            {
-                Enabled = true, BaseUrl = "https://logs.example.com/", TimeoutSeconds = 1
-            })), NullLogger<HttpLogReader>.Instance);
-        var timeoutHealth = new HttpServiceHealthProbe(timeoutFactory,
-            Options.Create(Settings(health: new HealthProbeOptions
-            {
-                Enabled = true, BaseUrl = "https://health.example.com/", TimeoutSeconds = 1
-            })), TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
-        var timeoutKubernetes = new KubernetesWorkloadClient(timeoutFactory,
-            Options.Create(Settings(kubernetes: new KubernetesOptions
-            {
-                Enabled = true, BaseUrl = "https://k8s.example.com/", Namespace = "ops",
-                Token = "k8s-token", TimeoutSeconds = 1
-            })), TimeProvider.System, NullLogger<KubernetesWorkloadClient>.Instance);
-
-        var timeoutTasks = new Task[]
-        {
-            AssertTimeoutAsync(timeoutTicketing.ListOpenAsync("tenant-a", "payments-api", default)),
-            AssertTimeoutAsync(timeoutTicketing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)),
-            AssertTimeoutAsync(timeoutTelemetry.ReadRecentAsync("tenant-a", "payments-api", default)),
-            AssertTimeoutAsync(timeoutLogs.ReadRecentAsync("tenant-a", "payments-api", default)),
-            AssertTimeoutAsync(timeoutHealth.ProbeAsync("tenant-a", "payments-api", default)),
-            AssertTimeoutAsync(timeoutKubernetes.ListRecentAsync("tenant-a", "payments-api", default))
-        };
-        await Task.WhenAll(timeoutTasks);
-
-        // Timeout, malformed JSON and oversized bodies all make the enabled sources unavailable in
-        // incident context rather than falling back to the local seeded ticket row.
+        // Per-adapter matrix. Timeout, malformed JSON and oversized bodies all make the enabled
+        // read adapters fail closed instead of throwing or returning fabricated data. Service health
+        // keeps its documented catalog fallback and the observation labels it as such.
         var modes = new (string Name, HttpMessageHandler Handler)[]
         {
             ("timeout", new TimingOutHandler()),
@@ -890,31 +909,67 @@ public sealed class IntegrationTests
                 {
                     Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 1
                 })), NullLogger<HttpTelemetryReader>.Instance);
+            var logs = new HttpLogReader(factory,
+                Options.Create(Settings(logs: new LogsOptions
+                {
+                    Enabled = true, BaseUrl = "https://logs.example.com/", TimeoutSeconds = 1
+                })), NullLogger<HttpLogReader>.Instance);
+            var probe = new HttpServiceHealthProbe(factory,
+                Options.Create(Settings(health: new HealthProbeOptions
+                {
+                    Enabled = true, BaseUrl = "https://health.example.com/", TimeoutSeconds = 1
+                })), TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
+            var kubernetes = new KubernetesWorkloadClient(factory,
+                Options.Create(Settings(kubernetes: new KubernetesOptions
+                {
+                    Enabled = true, BaseUrl = "https://k8s.example.com/", Namespace = "ops",
+                    Token = "k8s-token", TimeoutSeconds = 1
+                })), TimeProvider.System, NullLogger<KubernetesWorkloadClient>.Instance);
+            var jira = JiraPublisher(factory, mode.Handler);
+
+            // Direct adapter surfaces: every read returns null/failed, and ticketing create and Jira
+            // publish fail closed with a failed outcome.
+            Assert.Null(await ticketing.ListOpenAsync("tenant-a", "payments-api", default));
+            Assert.False((await ticketing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)).Succeeded);
+            Assert.Null(await telemetry.ReadRecentAsync("tenant-a", "payments-api", default));
+            Assert.Null(await logs.ReadRecentAsync("tenant-a", "payments-api", default));
+            Assert.Null(await probe.ProbeAsync("tenant-a", "payments-api", default));
+            Assert.Null(await kubernetes.ListRecentAsync("tenant-a", "payments-api", default));
+            Assert.False((await jira.PublishAsync(Ticket(), default)).Succeeded);
+
             var tool = new GetIncidentContextTool(
-                new StubServiceStore(health), new StubProbe(false), new StubTicketStore([local]),
-                ticketing, telemetry, new StubDeployments(false), new StubLogs(false));
+                new StubServiceStore(health), probe, new StubTicketStore([local]),
+                ticketing, telemetry, kubernetes, logs);
 
             var result = await tool.InvokeAsync(
                 new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
 
             Assert.True(result.Succeeded, mode.Name);
+            Assert.Contains("Health: payments-api: degraded", result.Observation);
+            Assert.Contains("catalog fallback", result.Observation);
             Assert.Contains("Open incidents: ticketing is unavailable", result.Observation);
             Assert.Contains("Telemetry: unavailable", result.Observation);
+            Assert.Contains("Recent deployments: unavailable.", result.Observation);
+            Assert.Contains("Recent logs: unavailable.", result.Observation);
             Assert.DoesNotContain("INC-LOCAL", result.Observation, StringComparison.Ordinal);
             Assert.DoesNotContain("local seeded ticket", result.Observation, StringComparison.Ordinal);
         }
     }
 
-    private static async Task AssertTimeoutAsync<T>(Task<T> task)
-    {
-        var result = await task;
-        if (typeof(T) == typeof(TicketCreateResult))
-        {
-            Assert.False(((TicketCreateResult)(object)result!).Succeeded);
-            return;
-        }
-        Assert.Null(result);
-    }
+    private static JiraTicketPublisher JiraPublisher(
+        IHttpClientFactory factory, HttpMessageHandler? _ = null) =>
+        new(factory,
+            Options.Create(Settings(jira: new JiraOptions
+            {
+                Enabled = true,
+                BaseUrl = "https://example.atlassian.net/",
+                ProjectKey = "OPS",
+                UserEmail = "bot@example.com",
+                ApiToken = "token"
+            })), NullLogger<JiraTicketPublisher>.Instance);
+
+    private static JiraTicketPublisher JiraPublisher(HttpMessageHandler handler) =>
+        JiraPublisher(new StubFactory(handler));
 
     [Fact]
     public async Task KubernetesReaderIgnoresMalformedItemsAndScalarSections()
