@@ -14,7 +14,7 @@
 {
     <section class="card">
         <h1>Run not found</h1>
-        <p class="muted">It may belong to another tenant or another user.</p>
+        <p class="muted">It may belong to another tenant or another user, or it was not shared with your team.</p>
         <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
     </section>
 }
@@ -28,6 +28,16 @@ else
                 Started by @run.CreatedBy · @run.StepsUsed of @run.MaxSteps steps ·
                 @run.CreatedAt.ToString("u")
             </p>
+            @if (Model.SharedGroups.Count > 0)
+            {
+                <p class="muted">
+                    Shared with:
+                    @foreach (var group in Model.SharedGroups)
+                    {
+                        <span class="badge">@group</span>
+                    }
+                </p>
+            }
         </div>
         <div>
             @if (Model.CanCancel)
@@ -57,6 +67,35 @@ else
             </div>
         }
     </section>
+
+    @if (Model.IsOwner)
+    {
+        <section class="card">
+            <h2>Team sharing</h2>
+            <p class="muted">
+                Share this run read-only with a team you belong to. Team members can read the
+                timeline, but they cannot cancel it or decide approvals.
+            </p>
+            @if (Model.MyGroups.Count == 0)
+            {
+                <p class="muted">You are not in a team, so there is no team to share with.</p>
+            }
+            else
+            {
+                <form method="post" asp-page-handler="Share" asp-route-id="@run.Id">
+                    @foreach (var group in Model.MyGroups)
+                    {
+                        <label class="inline-form">
+                            <input type="checkbox" name="groups" value="@group"
+                                   checked="@Model.SharedGroups.Contains(group)" />
+                            @group
+                        </label>
+                    }
+                    <button class="btn btn-quiet" type="submit">Save sharing</button>
+                </form>
+            }
+        </section>
+    }
 
     @if (Model.PendingApprovals.Count > 0)
     {

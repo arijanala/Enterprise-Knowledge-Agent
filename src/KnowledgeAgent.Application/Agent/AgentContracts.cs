@@ -90,7 +90,9 @@ public sealed record AgentRunQuery(
     DateTimeOffset? CreatedFrom = null,
     DateTimeOffset? CreatedBefore = null,
     int Take = 20,
-    int Skip = 0);
+    int Skip = 0,
+    /// <summary>When set, return only runs shared with at least one of these teams.</summary>
+    string[]? SharedWithGroups = null);
 
 public interface IAgentRunStore
 {
@@ -157,6 +159,14 @@ public interface IAgentRunStore
     /// Returns false when the run was cancelled or recovered elsewhere, which stops the loop.
     /// </summary>
     Task<bool> TouchRunningAsync(Guid id, string tenantId, DateTimeOffset updatedAt, CancellationToken ct);
+
+    /// <summary>
+    /// Replaces the teams a run is shared with. Only the owner may change it, so a caller who does
+    /// not own the run gets null, reported the same way as a missing run. An empty array makes the
+    /// run private again.
+    /// </summary>
+    Task<AgentRun?> SetSharedGroupsAsync(
+        Guid id, string tenantId, string createdBy, string[] groups, CancellationToken ct);
 
     /// <summary>
     /// Cancels a run that is running or waiting for approval. <paramref name="createdBy"/> restricts

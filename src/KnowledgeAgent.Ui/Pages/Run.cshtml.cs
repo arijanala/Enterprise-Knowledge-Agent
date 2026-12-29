@@ -16,15 +16,25 @@ public sealed class RunModel(ApiClient api) : PageModel
 
     public AgentRunDetailDto? Detail { get; private set; }
     public string? ErrorMessage { get; private set; }
+    public IReadOnlyList<string> MyGroups { get; private set; } = [];
     public bool IsAdministrator => User.IsInRole("administrator");
 
     public IReadOnlyList<ApprovalDto> PendingApprovals =>
         Detail?.Approvals.Where(approval => approval.Decision == "Pending").ToArray() ?? [];
 
-    public bool CanCancel => Detail?.Run.Status is "Running" or "WaitingForApproval" or "Queued";
+    public IReadOnlyList<string> SharedGroups => Detail?.Run.SharedGroups ?? [];
+
+    /// <summary>Runs record the owner's token subject, so the owner check is exact.</summary>
+    public bool IsOwner => Detail is not null &&
+        string.Equals(User.FindFirst("sub")?.Value, Detail.Run.CreatedBy, StringComparison.Ordinal);
+
+    public bool CanCancel =>
+        (IsOwner || IsAdministrator) &&
+        (Detail?.Run.Status is "Running" or "WaitingForApproval" or "Queued");
 
     public async Task<IActionResult> OnGetAsync(CancellationToken cancellationToken)
     {
+        MyGroups = ClaimGroups.Read(User);
         try
         {
             Detail = await api.GetRunAsync(Id, cancellationToken);
@@ -94,6 +104,33 @@ public sealed class RunModel(ApiClient api) : PageModel
         }
 
         Detail = await api.GetRunAsync(Id, cancellationToken);
+        return Detail is null ? NotFound() : Page();
+    }
+
+    public async Task<IActionResult> OnPostShareAsync(
+        string[]? groups, CancellationToken cancellationToken)
+    {
+        try
+        {
+            await api.ShareRunAsync(Id, groups ?? [], cancellationToken);
+            TempData["Message"] = groups is { Length: > 0 }
+                ? "The run is shared with the selected teams."
+                : "The run is private again.";
+            return RedirectToPage("/Run", new { id = Id });
+        }
+        catch (SessionExpiredException)
+        {
+            await SignOutAsync();
+            return RedirectToPage("/SignIn");
+        }
+        catch (ApiException ex)
+        {
+            ErrorMessage = ex.Message;
+        }
+
+        MyGroups = ClaimGroups.Read(User);
+        try { Detail = await api.GetRunAsync(Id, cancellationToken); }
+        catch (ApiException) { }
         return Detail is null ? NotFound() : Page();
     }
 

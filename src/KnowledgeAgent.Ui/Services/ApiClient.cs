@@ -25,25 +25,27 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
 
     public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(
         string? status = null, DateOnly? from = null, DateOnly? to = null, int take = 20, int skip = 0,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool shared = false)
     {
         var query = new List<string> { $"take={take}" };
         if (skip > 0) query.Add($"skip={skip}");
         if (!string.IsNullOrWhiteSpace(status)) query.Add($"status={Uri.EscapeDataString(status.Trim())}");
         if (from is not null) query.Add($"from={from.Value:yyyy-MM-dd}");
         if (to is not null) query.Add($"to={to.Value:yyyy-MM-dd}");
+        if (shared) query.Add("shared=true");
         return await SendListAsync<AgentRunDto>("api/agent/runs?" + string.Join('&', query), cancellationToken);
     }
 
     /// <summary>How many runs the same filters match, so the pager can show how many pages exist.</summary>
     public async Task<int> CountRunsAsync(
         string? status = null, DateOnly? from = null, DateOnly? to = null,
-        CancellationToken cancellationToken = default)
+        CancellationToken cancellationToken = default, bool shared = false)
     {
         var query = new List<string>();
         if (!string.IsNullOrWhiteSpace(status)) query.Add($"status={Uri.EscapeDataString(status.Trim())}");
         if (from is not null) query.Add($"from={from.Value:yyyy-MM-dd}");
         if (to is not null) query.Add($"to={to.Value:yyyy-MM-dd}");
+        if (shared) query.Add("shared=true");
         var path = query.Count == 0
             ? "api/agent/runs/count"
             : "api/agent/runs/count?" + string.Join('&', query);
@@ -69,6 +71,12 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
 
     public Task<AgentRunDto> CancelRunAsync(Guid runId, CancellationToken cancellationToken = default) =>
         SendAsync<AgentRunDto>(HttpMethod.Post, $"api/agent/runs/{runId}/cancel", content: null, cancellationToken);
+
+    /// <summary>Replaces the teams a run is shared with; an empty list makes it private again.</summary>
+    public Task<AgentRunDto> ShareRunAsync(
+        Guid runId, IReadOnlyList<string> groups, CancellationToken cancellationToken = default) =>
+        SendAsync<AgentRunDto>(HttpMethod.Put, $"api/agent/runs/{runId}/share",
+            JsonContent.Create(new { groups }, options: JsonOptions), cancellationToken);
 
     /// <summary>
     /// Opens the run's event stream. The caller owns and disposes the response; headers are read

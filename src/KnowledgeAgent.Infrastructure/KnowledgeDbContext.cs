@@ -84,6 +84,7 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.Property(x => x.ScopeUserIds).HasColumnType("text[]");
             e.Property(x => x.ScopeGroups).HasColumnType("text[]");
             e.Property(x => x.ScopeRoles).HasColumnType("text[]");
+            e.Property(x => x.SharedGroups).HasColumnType("text[]");
             e.HasIndex(x => new { x.TenantId, x.CreatedAt });
             e.HasIndex(x => new { x.TenantId, x.Status });
         });
@@ -218,6 +219,7 @@ public sealed class AgentRunRow
     public string[]? ScopeGroups { get; set; }
     public string[]? ScopeRoles { get; set; }
     public bool ScopeIsAdministrator { get; set; }
+    public string[]? SharedGroups { get; set; }
 }
 
 public sealed class AgentStepRow

@@ -65,6 +65,9 @@ namespace KnowledgeAgent.Infrastructure.Migrations
                     b.PrimitiveCollection<string[]>("ScopeUserIds")
                         .HasColumnType("text[]");
 
+                    b.PrimitiveCollection<string[]>("SharedGroups")
+                        .HasColumnType("text[]");
+
                     b.Property<int>("Status")
                         .HasColumnType("integer");
 

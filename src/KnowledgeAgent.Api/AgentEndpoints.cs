@@ -10,6 +10,7 @@ namespace KnowledgeAgent.Api;
 
 public sealed record StartRunRequest(string Goal);
 public sealed record DecideApprovalRequest(string Decision, string? Comment);
+public sealed record ShareRunRequest(string[]? Groups);
 
 public sealed record AgentRunResponse(
     Guid Id,
@@ -21,7 +22,8 @@ public sealed record AgentRunResponse(
     int MaxSteps,
     string CreatedBy,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt);
+    DateTimeOffset? CompletedAt,
+    string[] SharedGroups);
 
 public sealed record AgentStepResponse(
     Guid Id,
@@ -119,8 +121,10 @@ public static class AgentEndpoints
             }
         }).RequireRateLimiting("agent");
 
+        // shared=true switches the list to the team workspace: runs shared with any of the caller's
+        // teams instead of runs the caller started. Access still comes from the token's groups.
         api.MapGet("/runs", async (int? take, int? skip, string? status, DateOnly? from, DateOnly? to,
-            ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
+            bool? shared, ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
         {
             var filter = RunFilter.Parse(status, from, to);
             if (filter.Error is not null) return filter.Error;
@@ -128,6 +132,7 @@ public static class AgentEndpoints
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
             var recent = await runs.ListRunsAsync(scope.TenantId, filter.Query(scope, subject,
+                Shared: shared == true,
                 Take: Math.Clamp(take ?? 20, 1, 100),
                 Skip: Math.Clamp(skip ?? 0, 0, 100_000)), ct);
             return Results.Ok(recent.Select(ToResponse));
@@ -135,7 +140,7 @@ public static class AgentEndpoints
 
         // The pager needs the size of the filtered history, not only the page it is showing, so the
         // count is its own read with the same filters rather than a wider query on every page.
-        api.MapGet("/runs/count", async (string? status, DateOnly? from, DateOnly? to,
+        api.MapGet("/runs/count", async (string? status, DateOnly? from, DateOnly? to, bool? shared,
             ClaimsPrincipal user, IAgentRunStore runs, CancellationToken ct) =>
         {
             var filter = RunFilter.Parse(status, from, to);
@@ -143,7 +148,7 @@ public static class AgentEndpoints
 
             var scope = RequestScope.From(user);
             var total = await runs.CountRunsAsync(
-                scope.TenantId, filter.Query(scope, RequestScope.Subject(user)), ct);
+                scope.TenantId, filter.Query(scope, RequestScope.Subject(user), Shared: shared == true), ct);
             return Results.Ok(new RunCountResponse(total));
         });
 
@@ -152,9 +157,10 @@ public static class AgentEndpoints
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
             var run = await runs.GetRunAsync(id, scope.TenantId, ct);
-            // A run that belongs to another user is reported as missing rather than forbidden, so the
-            // response does not confirm that the id exists.
-            if (run is null || (!scope.IsAdministrator && run.CreatedBy != subject)) return Results.NotFound();
+            // A run that belongs to another user and is not shared with one of the caller's teams is
+            // reported as missing rather than forbidden, so the response does not confirm that the id
+            // exists.
+            if (run is null || !CanView(run, scope, subject)) return Results.NotFound();
 
             var steps = await runs.ListStepsAsync(run.Id, ct);
             var approvals = await runs.ListApprovalsAsync(run.Id, ct);
@@ -184,6 +190,45 @@ public static class AgentEndpoints
                 return Results.Ok(ToResponse(cancelled));
             });
 
+        // Team workspace: the owner shares a run read-only with teams they belong to. A shared
+        // viewer can read the trajectory and follow the stream, but cancel and approval decisions
+        // stay with the owner (and administrators for cancel/approvals as before).
+        api.MapPut("/runs/{id:guid}/share", async (Guid id, ShareRunRequest body, ClaimsPrincipal user,
+            IAgentRunStore runs, IAuditLog audit, HttpContext http, CancellationToken ct) =>
+        {
+            var scope = RequestScope.From(user);
+            var subject = RequestScope.Subject(user);
+            var run = await runs.GetRunAsync(id, scope.TenantId, ct);
+            // Only the owner changes sharing; another user's run is reported as missing.
+            if (run is null || run.CreatedBy != subject) return Results.NotFound();
+
+            var groups = (body.Groups ?? [])
+                .Where(group => !string.IsNullOrWhiteSpace(group))
+                .Select(group => group.Trim())
+                .Distinct(StringComparer.Ordinal)
+                .ToArray();
+            if (groups.Length > 20)
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["groups"] = ["A run can be shared with at most 20 teams."]
+                });
+            if (groups.Any(group => group.Length > 128 || !scope.Groups.Contains(group)))
+                return Results.ValidationProblem(new Dictionary<string, string[]>
+                {
+                    ["groups"] = ["Share a run only with a team you belong to."]
+                });
+
+            var updated = await runs.SetSharedGroupsAsync(id, scope.TenantId, subject, groups, ct);
+            if (updated is null) return Results.NotFound();
+
+            var detail = groups.Length == 0
+                ? "status=private"
+                : $"groups={string.Join(',', groups)};status=shared";
+            await audit.RecordAsync(scope.TenantId, subject, "agent.run.share", "agent-run", id.ToString(),
+                detail.Length > 1024 ? detail[..1024] : detail, http.TraceIdentifier, ct);
+            return Results.Ok(ToResponse(updated));
+        });
+
         // Server-sent events over the durable trajectory. Polling the store keeps the stream correct
         // across replicas. Reconnects resume from the browser's Last-Event-ID header, with ?after as
         // the fallback for clients that cannot replay it.
@@ -193,7 +238,7 @@ public static class AgentEndpoints
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
             var run = await runs.GetRunAsync(id, scope.TenantId, ct);
-            if (run is null || (!scope.IsAdministrator && run.CreatedBy != subject)) return Results.NotFound();
+            if (run is null || !CanView(run, scope, subject)) return Results.NotFound();
 
             http.Response.ContentType = "text/event-stream";
             http.Response.Headers.CacheControl = "no-cache";
@@ -433,10 +478,18 @@ public static class AgentEndpoints
                     : new DateTimeOffset(to.Value.AddDays(1).ToDateTime(TimeOnly.MinValue), TimeSpan.Zero));
         }
 
-        public AgentRunQuery Query(AccessScope scope, string subject, int Take = 20, int Skip = 0) =>
-            new(CreatedBy: scope.IsAdministrator ? null : subject, Status: Status,
-                CreatedFrom: CreatedFrom, CreatedBefore: CreatedBefore, Take: Take, Skip: Skip);
+        public AgentRunQuery Query(AccessScope scope, string subject, bool Shared = false, int Take = 20, int Skip = 0) =>
+            Shared
+                ? new(CreatedBy: null, Status: Status, CreatedFrom: CreatedFrom, CreatedBefore: CreatedBefore,
+                    Take: Take, Skip: Skip, SharedWithGroups: scope.Groups.ToArray())
+                : new(CreatedBy: scope.IsAdministrator ? null : subject, Status: Status,
+                    CreatedFrom: CreatedFrom, CreatedBefore: CreatedBefore, Take: Take, Skip: Skip);
     }
+
+    /// <summary>Owner, tenant administrator, or a member of a team the owner shared the run with.</summary>
+    private static bool CanView(AgentRun run, AccessScope scope, string subject) =>
+        scope.IsAdministrator || run.CreatedBy == subject ||
+        (run.SharedGroups is { Length: > 0 } shared && shared.Any(scope.Groups.Contains));
 
     private static IResult Conflict(string detail, HttpContext http) =>
         Results.Conflict(new ProblemDetails
@@ -449,7 +502,7 @@ public static class AgentEndpoints
 
     private static AgentRunResponse ToResponse(AgentRun run) => new(
         run.Id, run.Status.ToString(), run.Goal, run.Answer, run.FailureReason, run.StepsUsed, run.MaxSteps,
-        run.CreatedBy, run.CreatedAt, run.CompletedAt);
+        run.CreatedBy, run.CreatedAt, run.CompletedAt, run.SharedGroups ?? []);
 
     private static AgentStepResponse ToResponse(AgentStep step) => new(
         step.Id, step.Sequence, step.Kind.ToString(), step.Summary, step.ToolName, step.ToolArguments,

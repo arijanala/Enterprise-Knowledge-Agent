@@ -141,7 +141,10 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
         (string.IsNullOrWhiteSpace(query.CreatedBy) || run.CreatedBy == query.CreatedBy) &&
         (query.Status is null || run.Status == query.Status) &&
         (query.CreatedFrom is null || run.CreatedAt >= query.CreatedFrom) &&
-        (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore);
+        (query.CreatedBefore is null || run.CreatedAt < query.CreatedBefore) &&
+        (query.SharedWithGroups is null ||
+         (run.SharedGroups is { Length: > 0 } shared &&
+          shared.Any(group => query.SharedWithGroups.Contains(group))));
 
     public Task<IReadOnlyList<ApprovalRequest>> ListApprovalsAsync(Guid runId, CancellationToken ct)
     {
@@ -259,6 +262,19 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
             _runs[id] = cancelled;
             VoidPendingApprovals(id, now, "Run cancelled.");
             return Task.FromResult<AgentRun?>(cancelled);
+        }
+    }
+
+    public Task<AgentRun?> SetSharedGroupsAsync(
+        Guid id, string tenantId, string createdBy, string[] groups, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            if (!_runs.TryGetValue(id, out var run) || run.TenantId != tenantId || run.CreatedBy != createdBy)
+                return Task.FromResult<AgentRun?>(null);
+            var shared = run with { SharedGroups = groups.Length == 0 ? null : groups };
+            _runs[id] = shared;
+            return Task.FromResult<AgentRun?>(shared);
         }
     }
 

@@ -34,6 +34,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.ScopeGroups = run.ScopeGroups;
         row.ScopeRoles = run.ScopeRoles;
         row.ScopeIsAdministrator = run.ScopeIsAdministrator;
+        row.SharedGroups = run.SharedGroups;
         await db.SaveChangesAsync(ct);
     }
 
@@ -219,6 +220,8 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
             runs = runs.Where(x => x.CreatedAt >= from);
         if (query.CreatedBefore is { } before)
             runs = runs.Where(x => x.CreatedAt < before);
+        if (query.SharedWithGroups is { } groups)
+            runs = runs.Where(x => x.SharedGroups != null && x.SharedGroups.Any(group => groups.Contains(group)));
         return runs;
     }
 
@@ -320,6 +323,16 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
                 .SetProperty(a => a.DecidedAt, (DateTimeOffset?)now)
                 .SetProperty(a => a.Comment, "Run cancelled."), ct);
         return await GetRunAsync(id, tenantId, ct);
+    }
+
+    public async Task<AgentRun?> SetSharedGroupsAsync(
+        Guid id, string tenantId, string createdBy, string[] groups, CancellationToken ct)
+    {
+        var shared = groups.Length == 0 ? null : groups;
+        var affected = await db.AgentRuns
+            .Where(x => x.Id == id && x.TenantId == tenantId && x.CreatedBy == createdBy)
+            .ExecuteUpdateAsync(setters => setters.SetProperty(x => x.SharedGroups, shared), ct);
+        return affected == 0 ? null : await GetRunAsync(id, tenantId, ct);
     }
 
     public async Task<AgentRun?> TryClaimQueuedAsync(DateTimeOffset now, CancellationToken ct)
@@ -425,5 +438,5 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
     private static AgentRun Map(AgentRunRow row) => new(
         row.Id, row.TenantId, row.CreatedBy, row.Goal, row.Status, row.StepsUsed, row.MaxSteps,
         row.CreatedAt, row.UpdatedAt, row.CompletedAt, row.Answer, row.FailureReason,
-        row.ScopeUserIds, row.ScopeGroups, row.ScopeRoles, row.ScopeIsAdministrator);
+        row.ScopeUserIds, row.ScopeGroups, row.ScopeRoles, row.ScopeIsAdministrator, row.SharedGroups);
 }

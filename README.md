@@ -20,6 +20,7 @@ at a human approval gate before any privileged action.
 | Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
 | Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
 | Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
+| Team workspace: share a run read-only with your own teams (groups) | `agent_runs.SharedGroups`, `PUT /api/agent/runs/{id}/share`, UI `/Team` |
 | Guardrails against a confused or hostile model | unknown tool, allow-list, required args, step/time budgets, invalid JSON |
 | Tenant and per-user isolation of runs | claim-derived `AccessScope`, store queries |
 | Deterministic trajectory evaluation in CI | `tests/KnowledgeAgent.EvaluationTests` |
@@ -143,7 +144,8 @@ to a clean install.
 | Method | Route | Access |
 | --- | --- | --- |
 | `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user |
-| `GET` | `/api/agent/runs?status=&from=&to=&skip=` | Own runs; administrators see the tenant; filters by status and date, pages with `take` and `skip` |
+| `GET` | `/api/agent/runs?status=&from=&to=&skip=&shared=` | Own runs (or with `shared=true`, runs shared with your teams); administrators see the tenant; filters by status and date, pages with `take` and `skip` |
+| `PUT` | `/api/agent/runs/{id}/share` | Owner; share a run read-only with teams the caller belongs to, or clear to make it private |
 | `GET` | `/api/agent/runs/count?status=&from=&to=` | Own runs; administrators see the tenant; the filtered total behind the run-list pager |
 | `GET` | `/api/agent/runs/{id}` | Owner or tenant administrator |
 | `GET` | `/api/agent/runs/{id}/events` | Owner or tenant administrator; SSE step stream |
@@ -184,6 +186,8 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Parallel calls are read-only** — a batch containing a privileged tool is rejected before
   anything runs, so an approval cannot be merged into a batch.
 - **Specialists are read-only** — delegation only exposes tools that never require approval.
+- **Team sharing is read-only** — a member of a team a run is shared with can read the timeline,
+  but cannot cancel the run, change sharing or decide approvals.
 - **Queued runs keep the caller's scope** — the ACL snapshot is persisted with the run, so the
   background worker cannot widen or lose the caller's permissions.
 

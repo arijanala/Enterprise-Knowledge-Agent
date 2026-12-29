@@ -12,7 +12,8 @@ token, and every change writes an audit event.
 | Page | Route | Who can open it |
 | --- | --- | --- |
 | Workspace (run list + new run) | `/` | Everyone signed in; the run list is yours, or the whole tenant for administrators |
-| Run timeline | `/Run/{id}` | The run's owner, or a tenant administrator |
+| Team workspace | `/Team` | Everyone signed in; runs shared with the caller's teams |
+| Run timeline | `/Run/{id}` | The run's owner, a member of a team it is shared with, or a tenant administrator |
 | Incidents | `/Incidents` | Everyone signed in (resolve is administrator-only) |
 | Services | `/Services` | Everyone signed in |
 | Approval inbox | `/Approvals` | Administrators |
@@ -234,6 +235,17 @@ they search the tenant's history rather than the visible rows, and they reset pa
 Use it to answer "what happened overnight" before opening individual timelines, and to find runs
 failed with `run_interrupted`, `step_budget_exhausted`, `time_budget_exhausted`, `approval_expired`
 or `model_unavailable`.
+
+## Team workspace (`/Team`)
+
+The team workspace lists runs that teammates shared with one of your Keycloak groups, 20 at a time,
+newest first, with a status filter. It is read-only: you can read the timeline and watch a run, but
+you cannot cancel it or decide approvals.
+
+Open a run you own and use **Team sharing** to pick the teams to share it with (only teams you
+belong to appear). Clear every box and save to make the run private again. Each change writes an
+`agent.run.share` audit event. A viewer can open the run only while they still belong to a selected
+team; sharing never crosses tenants.
 
 ## API equivalents
 

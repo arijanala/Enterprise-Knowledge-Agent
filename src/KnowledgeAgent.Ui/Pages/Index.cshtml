@@ -103,10 +103,13 @@ else
                 roles <strong>@(string.Join(", ", User.FindAll("roles").Select(claim => claim.Value)))</strong>
             </p>
         </div>
-        @if (Model.IsAdministrator)
-        {
-            <a class="btn btn-quiet" asp-page="/Approvals">Approval inbox</a>
-        }
+        <div class="inline-form">
+            <a class="btn btn-quiet" asp-page="/Team">Team workspace</a>
+            @if (Model.IsAdministrator)
+            {
+                <a class="btn btn-quiet" asp-page="/Approvals">Approval inbox</a>
+            }
+        </div>
     </section>
 
     <section class="card">

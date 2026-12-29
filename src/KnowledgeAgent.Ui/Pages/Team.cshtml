@@ -1,0 +1,132 @@
+@page
+@model TeamModel
+@{
+    ViewData["Title"] = "Team workspace";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Shared with your teams</span>
+        <h1>Team workspace</h1>
+        <p class="muted">
+            Runs teammates shared with one of your teams. This view is read-only: you can read the
+            timeline, but only the run's owner can share or cancel it, and only an administrator can
+            decide approvals.
+        </p>
+    </div>
+    <a class="btn btn-quiet" asp-page="/Index">Your workspace</a>
+</section>
+
+<section class="card">
+    <div class="section-heading">
+        <div>
+            <h2>Shared runs</h2>
+            <p class="muted">
+                Your teams: @(Model.MyGroups.Count == 0 ? "none" : string.Join(", ", Model.MyGroups)).
+                @(string.IsNullOrWhiteSpace(Model.Status) ? "Newest first" : $"Status: {Model.Status}"), @TeamModel.PageSize per page.
+            </p>
+        </div>
+    </div>
+
+    @if (Model.MyGroups.Count == 0)
+    {
+        <p class="muted">You are not in a team, so no runs are shared with you.</p>
+    }
+    else
+    {
+        <form method="get" class="inline-form">
+            <label>
+                Status
+                <select name="status">
+                    <option value="">Any</option>
+                    @foreach (var status in TeamModel.Statuses)
+                    {
+                        if (string.Equals(status, Model.Status, StringComparison.OrdinalIgnoreCase))
+                        {
+                            <option value="@status" selected>@status</option>
+                        }
+                        else
+                        {
+                            <option value="@status">@status</option>
+                        }
+                    }
+                </select>
+            </label>
+            <button class="btn btn-quiet btn-small" type="submit">Filter</button>
+            @if (Model.HasStatus)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Team">Clear</a>
+            }
+        </form>
+
+        @if (Model.Runs.Count == 0)
+        {
+            <p class="muted">
+                @(Model.PageIndex > 1
+                    ? "No runs on this page."
+                    : Model.HasStatus
+                        ? "No shared runs match this status. Clear the filter to see all shared runs."
+                        : "No runs have been shared with your teams yet.")
+            </p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Started</th>
+                            <th>Started by</th>
+                            <th>Shared with</th>
+                            <th>Goal</th>
+                            <th>Status</th>
+                            <th>Steps</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var run in Model.Runs)
+                        {
+                            <tr>
+                                <td>@run.CreatedAt.ToString("u")</td>
+                                <td><code>@run.CreatedBy</code></td>
+                                <td>
+                                    @foreach (var group in run.SharedGroups ?? Array.Empty<string>())
+                                    {
+                                        <span class="badge">@group</span>
+                                    }
+                                </td>
+                                <td>@run.Goal</td>
+                                <td>@run.Status</td>
+                                <td>@run.StepsUsed / @run.MaxSteps</td>
+                                <td><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+
+        <div class="inline-form">
+            @if (Model.HasNewer)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Team" asp-route-pageNumber="@(Model.PageIndex - 1)"
+                   asp-route-status="@Model.Status">← Newer runs</a>
+            }
+            @if (Model.PageIndex <= Model.PageCount)
+            {
+                <span class="muted">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
+            }
+            @if (Model.HasOlder)
+            {
+                <a class="btn btn-quiet btn-small" asp-page="/Team" asp-route-pageNumber="@(Model.PageIndex + 1)"
+                   asp-route-status="@Model.Status">Older runs →</a>
+            }
+        </div>
+    }
+</section>

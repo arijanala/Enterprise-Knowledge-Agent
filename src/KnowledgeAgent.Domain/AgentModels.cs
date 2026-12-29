@@ -35,7 +35,12 @@ public sealed record AgentRun(
     string[]? ScopeUserIds = null,
     string[]? ScopeGroups = null,
     string[]? ScopeRoles = null,
-    bool ScopeIsAdministrator = false);
+    bool ScopeIsAdministrator = false,
+    /// <summary>
+    /// Teams (token groups) the owner shared this run with. Members of those groups in the same
+    /// tenant may read the run and its trajectory; they cannot cancel it or decide approvals.
+    /// </summary>
+    string[]? SharedGroups = null);
 
 public static class AgentRunScope
 {

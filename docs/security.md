@@ -13,6 +13,11 @@ and a run belonging to another tenant is reported as **404**, not 403, so ids do
 ## Run visibility
 
 - Employees see and read only runs they started.
+- A run owner can share a run read-only with teams (token groups) they belong to. Members of those
+  groups in the same tenant can read the run and follow its events, but cannot cancel it, change
+  sharing or decide approvals. Sharing is validated against the caller's own groups, so a user
+  cannot publish a run to a team they are not in, and each change writes an `agent.run.share` audit
+  event. Clearing the shared groups makes the run private again.
 - Administrators see and read every run in their tenant.
 - Approvals are listed and decided by administrators only.
 - The approval must belong to the tenant **and** to the run in the URL; a mismatched pair is 404.

@@ -10,7 +10,8 @@ public sealed record AgentRunDto(
     int MaxSteps,
     string CreatedBy,
     DateTimeOffset CreatedAt,
-    DateTimeOffset? CompletedAt);
+    DateTimeOffset? CompletedAt,
+    IReadOnlyList<string>? SharedGroups = null);
 
 public sealed record AgentStepDto(
     Guid Id,

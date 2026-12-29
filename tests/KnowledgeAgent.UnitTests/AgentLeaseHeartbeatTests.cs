@@ -118,6 +118,9 @@ public sealed class AgentLeaseHeartbeatTests
                 policyFingerprint, ct);
         public Task<bool> TryRequeueForResumeAsync(Guid id, string tenantId, DateTimeOffset now, CancellationToken ct) =>
             _inner.TryRequeueForResumeAsync(id, tenantId, now, ct);
+        public Task<AgentRun?> SetSharedGroupsAsync(
+            Guid id, string tenantId, string createdBy, string[] groups, CancellationToken ct) =>
+            _inner.SetSharedGroupsAsync(id, tenantId, createdBy, groups, ct);
         public Task<IReadOnlyList<AgentRun>> FailStaleRunningAsync(
             DateTimeOffset staleBefore, string failureReason, DateTimeOffset now, CancellationToken ct) =>
             _inner.FailStaleRunningAsync(staleBefore, failureReason, now, ct);

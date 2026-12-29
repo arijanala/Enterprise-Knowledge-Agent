@@ -126,7 +126,7 @@ Every tool receives a `ToolInvocationContext` built from the validated token: te
 
 | Table | Purpose |
 | --- | --- |
-| `agent_runs` | Goal, status, step budget, answer or failure reason, timestamps, queued ACL snapshot. |
+| `agent_runs` | Goal, status, step budget, answer or failure reason, timestamps, queued ACL snapshot, teams the owner shared the run with. |
 | `agent_steps` | Dense per-run sequence: thought, tool call, observation, answer, guardrail, approval. |
 | `agent_approvals` | Tool, arguments JSON, arguments hash, requester, decision, decider, `ExecutedAt`. |
 | `service_health` | Demo service catalog with status, summary and last restart. |
