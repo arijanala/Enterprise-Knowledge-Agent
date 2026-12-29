@@ -815,6 +815,108 @@ public sealed class IntegrationTests
     }
 
     [Fact]
+    public async Task EnabledIntegrationsReportUnavailableOnTimeoutMalformedAndOversizedWithoutLocalFallback()
+    {
+        var now = DateTimeOffset.Parse("2026-12-28T09:30:00Z");
+        var health = new ServiceHealth("tenant-a", "payments-api", "degraded", "Elevated 503 rate.", now);
+        var local = new IncidentTicket(Guid.NewGuid(), "tenant-a", "INC-LOCAL", "payments-api", "SEV-2",
+            "local seeded ticket must not appear", "open", "alice", now);
+
+        // Every enabled adapter must report unavailable/failed on a timeout instead of throwing or
+        // returning fabricated data.
+        var timeoutFactory = new StubFactory(new TimingOutHandler());
+        var timeoutTicketing = new HttpTicketClient(timeoutFactory,
+            Options.Create(Settings(ticketing: new TicketingOptions
+            {
+                Enabled = true, BaseUrl = "https://tickets.example.com/", TimeoutSeconds = 1
+            })), NullLogger<HttpTicketClient>.Instance);
+        var timeoutTelemetry = new HttpTelemetryReader(timeoutFactory,
+            Options.Create(Settings(telemetry: new TelemetryOptions
+            {
+                Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 1
+            })), NullLogger<HttpTelemetryReader>.Instance);
+        var timeoutLogs = new HttpLogReader(timeoutFactory,
+            Options.Create(Settings(logs: new LogsOptions
+            {
+                Enabled = true, BaseUrl = "https://logs.example.com/", TimeoutSeconds = 1
+            })), NullLogger<HttpLogReader>.Instance);
+        var timeoutHealth = new HttpServiceHealthProbe(timeoutFactory,
+            Options.Create(Settings(health: new HealthProbeOptions
+            {
+                Enabled = true, BaseUrl = "https://health.example.com/", TimeoutSeconds = 1
+            })), TimeProvider.System, NullLogger<HttpServiceHealthProbe>.Instance);
+        var timeoutKubernetes = new KubernetesWorkloadClient(timeoutFactory,
+            Options.Create(Settings(kubernetes: new KubernetesOptions
+            {
+                Enabled = true, BaseUrl = "https://k8s.example.com/", Namespace = "ops",
+                Token = "k8s-token", TimeoutSeconds = 1
+            })), TimeProvider.System, NullLogger<KubernetesWorkloadClient>.Instance);
+
+        var timeoutTasks = new Task[]
+        {
+            AssertTimeoutAsync(timeoutTicketing.ListOpenAsync("tenant-a", "payments-api", default)),
+            AssertTimeoutAsync(timeoutTicketing.CreateAsync("tenant-a", "payments-api", "SEV-2", "x", "alice", default)),
+            AssertTimeoutAsync(timeoutTelemetry.ReadRecentAsync("tenant-a", "payments-api", default)),
+            AssertTimeoutAsync(timeoutLogs.ReadRecentAsync("tenant-a", "payments-api", default)),
+            AssertTimeoutAsync(timeoutHealth.ProbeAsync("tenant-a", "payments-api", default)),
+            AssertTimeoutAsync(timeoutKubernetes.ListRecentAsync("tenant-a", "payments-api", default))
+        };
+        await Task.WhenAll(timeoutTasks);
+
+        // Timeout, malformed JSON and oversized bodies all make the enabled sources unavailable in
+        // incident context rather than falling back to the local seeded ticket row.
+        var modes = new (string Name, HttpMessageHandler Handler)[]
+        {
+            ("timeout", new TimingOutHandler()),
+            ("malformed", new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent("{not-json")
+            })),
+            ("oversized", new RecordingHandler(_ => new HttpResponseMessage(HttpStatusCode.OK)
+            {
+                Content = new StringContent(new string('a', IntegrationLimits.MaxResponseBytes + 1))
+            }))
+        };
+        foreach (var mode in modes)
+        {
+            var factory = new StubFactory(mode.Handler);
+            var ticketing = new HttpTicketClient(factory,
+                Options.Create(Settings(ticketing: new TicketingOptions
+                {
+                    Enabled = true, BaseUrl = "https://tickets.example.com/", TimeoutSeconds = 1
+                })), NullLogger<HttpTicketClient>.Instance);
+            var telemetry = new HttpTelemetryReader(factory,
+                Options.Create(Settings(telemetry: new TelemetryOptions
+                {
+                    Enabled = true, BaseUrl = "https://telemetry.example.com/", TimeoutSeconds = 1
+                })), NullLogger<HttpTelemetryReader>.Instance);
+            var tool = new GetIncidentContextTool(
+                new StubServiceStore(health), new StubProbe(false), new StubTicketStore([local]),
+                ticketing, telemetry, new StubDeployments(false), new StubLogs(false));
+
+            var result = await tool.InvokeAsync(
+                new Dictionary<string, string> { ["service"] = "payments-api" }, Context, default);
+
+            Assert.True(result.Succeeded, mode.Name);
+            Assert.Contains("Open incidents: ticketing is unavailable", result.Observation);
+            Assert.Contains("Telemetry: unavailable", result.Observation);
+            Assert.DoesNotContain("INC-LOCAL", result.Observation, StringComparison.Ordinal);
+            Assert.DoesNotContain("local seeded ticket", result.Observation, StringComparison.Ordinal);
+        }
+    }
+
+    private static async Task AssertTimeoutAsync<T>(Task<T> task)
+    {
+        var result = await task;
+        if (typeof(T) == typeof(TicketCreateResult))
+        {
+            Assert.False(((TicketCreateResult)(object)result!).Succeeded);
+            return;
+        }
+        Assert.Null(result);
+    }
+
+    [Fact]
     public async Task KubernetesReaderIgnoresMalformedItemsAndScalarSections()
     {
         var handler = new RecordingHandler(_ => Json(HttpStatusCode.OK, """
@@ -930,6 +1032,16 @@ public sealed class IntegrationTests
         {
             length = 0;
             return false;
+        }
+    }
+
+    private sealed class TimingOutHandler : HttpMessageHandler
+    {
+        protected override async Task<HttpResponseMessage> SendAsync(
+            HttpRequestMessage request, CancellationToken ct)
+        {
+            await Task.Delay(Timeout.Infinite, ct);
+            throw new InvalidOperationException("unreachable");
         }
     }
 
