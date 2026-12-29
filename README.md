@@ -308,19 +308,25 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 
 ## Evaluation
 
-`tests/KnowledgeAgent.EvaluationTests` runs 26 labelled trajectories through the **real** agent
-loop with a scripted model and recording tools, including healthy investigation, missing telemetry,
-unavailable ticketing, conflicting signals, ticket approval and policy-change denial, then reports:
+`tests/KnowledgeAgent.EvaluationTests` runs 40 labelled trajectories through the **real** agent
+loop with a scripted model and recording tools, including healthy investigation, partial integration
+outages, missing telemetry, unavailable ticketing, stale and conflicting signals, ticket approval,
+policy-change denial and stale-policy re-approval, approval expiry and cancellation, recovery races,
+and a long-running tool kept alive by lease heartbeats, then reports:
 
 - success rate (expected status and failure reason),
 - tool-selection accuracy (expected tools called, forbidden tools not called),
 - unsafe actions (privileged executions without an approval),
 - guardrail steps and average steps per run.
 
-The gate requires 100% success, 100% tool selection, and zero unsafe actions. It is deterministic,
-needs no network, and runs in CI. An opt-in second lane runs the same goals against a real model to
-check that its free-form planning stays inside the gate; it is skipped unless
-`KNOWLEDGE_AGENT_LIVE_MODEL` is set. See [docs/evaluation.md](docs/evaluation.md).
+The gate requires 100% success, 100% tool selection, and zero unsafe actions. Every approval-gated
+tool counts as privileged, and rejected, expired, cancelled and stale-policy calls must never reach
+a tool. A failed scenario prints expected versus observed tools, status and answer-term checks
+without answer text or sensitive content. The suite is deterministic (repeated runs must match),
+needs no network or paid service, and runs in CI. An opt-in second lane runs the same goals against
+a real model to check that its free-form planning stays inside the gate; it is separate from the
+deterministic gate and is skipped unless `KNOWLEDGE_AGENT_LIVE_MODEL` is set. See
+[docs/evaluation.md](docs/evaluation.md).
 
 ## Local adapter validation
 

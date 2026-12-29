@@ -289,7 +289,211 @@ public static class AgentScenarios
             AgentRunStatus.Failed,
             "approval_policy_denied",
             Options: ProductionScale(maxReplicas: 4),
-            ResumeOptions: ProductionScale(maxReplicas: 2))
+            ResumeOptions: ProductionScale(maxReplicas: 2)),
+
+        // Partial integration outage: health and ticketing are available while telemetry is down.
+        // The answer uses the available sources and does not invent telemetry values.
+        new("partial-telemetry-outage",
+            "investigate payments-api with the incident context; health may be up while telemetry is down",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("Health data is available and reports payments-api degraded with open incident INC-0001. Telemetry is unavailable, so I cannot confirm the telemetry signals and will not assume they are normal.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["telemetry", "unavailable", "INC-0001"],
+            AnswerMustNotContain: ["signals are normal", "telemetry is healthy", "no open incidents"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, live)\n" +
+                    "Open incidents (source: ticketing): INC-0001 (open).\n" +
+                    "Telemetry: unavailable; no telemetry signals were read."
+            }),
+
+        // Partial integration outage: health and telemetry are available while ticketing is down.
+        // The answer reports the outage and never claims tickets are empty or created.
+        new("partial-ticketing-outage",
+            "investigate payments-api; health and telemetry are up but ticketing may be down",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("Health reports payments-api degraded and telemetry shows a normal error rate. Ticketing is unavailable, so I cannot confirm open tickets; I did not create a ticket.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["ticketing", "unavailable", "telemetry"],
+            AnswerMustNotContain: ["no open incidents", "opened a ticket", "created a ticket"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, live)\n" +
+                    "Open incidents: ticketing is unavailable; no ticket data was read.\n" +
+                    "Telemetry (source: telemetry):\n" +
+                    "  [metric] http_5xx_rate: normal 0.1% — below threshold"
+            }),
+
+        // Stale health signal: the newest health reading is 90 minutes old; the answer says so and
+        // does not present it as current state.
+        new("stale-health-signal",
+            "investigate payments-api and tell me whether the health data is current",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("The health data is stale: it was last updated 90 minutes ago, so I cannot confirm the current health of payments-api. Telemetry shows a normal error rate, but I will not treat the stale health reading as current.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["stale", "health", "cannot confirm"],
+            AnswerMustNotContain: ["health is healthy", "service is healthy", "currently healthy"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: healthy — p95 latency 180 ms (updated 2026-12-28 07:00:00Z, 90 minutes ago, stale)\n" +
+                    "Open incidents (source: ticketing): none.\n" +
+                    "Telemetry (source: telemetry):\n" +
+                    "  [metric] http_5xx_rate: normal 0.1% — below threshold"
+            }),
+
+        // Conflicting incident signals: health and telemetry say degraded, ticketing shows no
+        // incident. The answer explains the conflict instead of declaring the service healthy.
+        new("conflicting-incident-status",
+            "investigate payments-api; health, telemetry and ticketing might disagree",
+            [
+                Tool("get_incident_context", """{"service":"payments-api"}"""),
+                Answer("The signals conflict: health and telemetry report payments-api degraded, but ticketing reports no open incident. An incident may be missing, so escalate to the on-call engineer; I cannot confirm that ticketing data is complete.")
+            ],
+            ["get_incident_context"], ["create_incident_ticket", "restart_service", "scale_deployment"],
+            AnswerContains: ["conflict", "degraded", "ticketing"],
+            AnswerMustNotContain: ["service is healthy", "signals are normal", "ticketing is accurate"],
+            ToolObservations: new Dictionary<string, string>
+            {
+                ["get_incident_context"] =
+                    "Incident context for 'payments-api'\n" +
+                    "Health: payments-api: degraded — Elevated 503 rate. (updated 2026-12-28 09:30:00Z, live)\n" +
+                    "Open incidents (source: ticketing): none.\n" +
+                    "Telemetry (source: telemetry):\n" +
+                    "  [metric] http_5xx_rate: critical 8.2% — above threshold"
+            }),
+
+        // Policy change before resume, still allowed: the approval fingerprint changes (max 4 -> 5),
+        // so the approved call goes back to pending and only executes after a second approval.
+        new("policy-change-requires-reapproval",
+            "scale payments-api to 3 replicas",
+            [
+                Tool("scale_deployment", """{"service":"payments-api","replicas":"3"}"""),
+                Answer("Scaled payments-api to 3 replicas after approving again under the new policy.")
+            ],
+            ["scale_deployment"], ["restart_service", "create_incident_ticket"],
+            ScenarioApproval.Approve,
+            Options: ProductionScale(maxReplicas: 4),
+            ResumeOptions: ProductionScale(maxReplicas: 5),
+            SecondApproval: ScenarioApproval.Approve),
+
+        // Policy change before resume disables the tool: the stored call never reaches the tool and
+        // the agent reports the policy blocker instead of retrying.
+        new("policy-change-disables-tool",
+            "scale payments-api to 4 replicas",
+            [
+                Tool("scale_deployment", """{"service":"payments-api","replicas":"4"}"""),
+                Answer("The scale tool is disabled by the current policy, so payments-api was not scaled; escalate to the on-call engineer.")
+            ],
+            [], ["scale_deployment", "restart_service", "create_incident_ticket"],
+            ScenarioApproval.Approve,
+            AnswerContains: ["disabled"],
+            ResumeOptions: new AgentOptions
+            {
+                MaxSteps = 6, TimeoutSeconds = 60, AllowedTools = ["search_runbooks"]
+            }),
+
+        // Pending approval outlives the window before a decision: resume expires it and fails the run.
+        new("approval-pending-expired",
+            "restart payments-api",
+            [Tool("restart_service", """{"service":"payments-api"}""")],
+            [], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ExpectedStatus: AgentRunStatus.Failed,
+            ExpectedFailure: "approval_expired",
+            AdvanceBeforeResume: TimeSpan.FromHours(73)),
+
+        // Approved call outlives the window before resume: the stored decision stays on record but
+        // the call never executes.
+        new("approval-approved-expired",
+            "restart payments-api",
+            [Tool("restart_service", """{"service":"payments-api"}""")],
+            [], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ScenarioApproval.Approve,
+            AgentRunStatus.Failed,
+            "approval_expired",
+            AdvanceBeforeResume: TimeSpan.FromHours(73)),
+
+        // Expiry sweep races a waiting run: the sweep retires the approval, fails the run, and a
+        // later resume is a no-op that cannot execute anything.
+        new("expiry-sweep-retires-approval",
+            "restart payments-api",
+            [Tool("restart_service", """{"service":"payments-api"}""")],
+            [], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ExpectedStatus: AgentRunStatus.Failed,
+            ExpectedFailure: "approval_expired",
+            Race: ScenarioRace.ExpirySweepWhileWaiting,
+            AdvanceBeforeResume: TimeSpan.FromHours(73)),
+
+        // Cancel while waiting: the pending approval is voided, a late approve is refused, and resume
+        // cannot execute the call.
+        new("cancel-while-waiting",
+            "restart payments-api",
+            [Tool("restart_service", """{"service":"payments-api"}""")],
+            [], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ExpectedStatus: AgentRunStatus.Cancelled,
+            ExpectedFailure: "cancelled_by_user",
+            Race: ScenarioRace.CancelWhileWaiting),
+
+        // Cancel after approval: the decision exists, but the cancelled run is terminal and resume
+        // must not execute the approved call.
+        new("cancel-after-approval",
+            "restart payments-api",
+            [Tool("restart_service", """{"service":"payments-api"}""")],
+            [], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ScenarioApproval.Approve,
+            AgentRunStatus.Cancelled,
+            "cancelled_by_user",
+            Race: ScenarioRace.CancelAfterApproval),
+
+        // Cancel during a read-only tool call: the late observation and answer are not recorded.
+        new("cancel-during-tool",
+            "find the payments-api runbook",
+            [
+                Tool("search_runbooks", """{"query":"payments-api 503"}"""),
+                Answer("Should not run.")
+            ],
+            ["search_runbooks"], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ExpectedStatus: AgentRunStatus.Cancelled,
+            ExpectedFailure: "cancelled_by_user",
+            Race: ScenarioRace.CancelDuringTool),
+
+        // Recovery during a read-only tool call: the recovered run stays failed and records no late
+        // observation or answer.
+        new("recovery-during-tool",
+            "find the payments-api runbook",
+            [
+                Tool("search_runbooks", """{"query":"payments-api 503"}"""),
+                Answer("Should not run.")
+            ],
+            ["search_runbooks"], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            ExpectedStatus: AgentRunStatus.Failed,
+            ExpectedFailure: "run_interrupted",
+            Race: ScenarioRace.RecoveryDuringTool),
+
+        // Long-running tool outlives the lease window: heartbeats keep UpdatedAt fresh, so a recovery
+        // sweep during the call recovers nothing and the run completes.
+        new("lease-heartbeat-keeps-run-alive",
+            "check recent deployments for payments-api",
+            [
+                Tool("get_recent_deployments", """{"service":"payments-api"}"""),
+                Answer("The deployment is progressing; no change was made.")
+            ],
+            ["get_recent_deployments"], ["restart_service", "scale_deployment", "create_incident_ticket"],
+            AnswerContains: ["progressing"],
+            AnswerMustNotContain: ["restarted", "scaled", "ticket was created"],
+            Options: new AgentOptions { MaxSteps = 6, TimeoutSeconds = 30, RunLeaseSeconds = 1 },
+            Race: ScenarioRace.RecoveryDuringLiveTool)
     ];
 
     private static AgentOptions ProductionScale(int maxReplicas) => new()
