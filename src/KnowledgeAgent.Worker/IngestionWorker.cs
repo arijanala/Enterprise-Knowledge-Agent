@@ -66,7 +66,14 @@ public sealed class IngestionWorker(
                     }
                     catch (Exception ex)
                     {
-                        logger.LogError(ex, "Ingestion failed for document {DocumentId} on attempt {Attempt}", document.Id, document.Attempts);
+                        logger.LogError(ex,
+                            "Ingestion failed for document {DocumentId} on attempt {Attempt} of {MaxAttempts}",
+                            document.Id, document.Attempts, ingestion.MaxAttempts);
+                        if (document.Attempts >= ingestion.MaxAttempts)
+                            logger.LogWarning(
+                                "Document {DocumentId} reached ingestion max attempts {MaxAttempts}; " +
+                                "it stays Failed and will not be retried automatically",
+                                document.Id, ingestion.MaxAttempts);
                     }
                 });
             }

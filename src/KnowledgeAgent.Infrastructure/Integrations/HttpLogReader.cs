@@ -1,7 +1,5 @@
-using System.Diagnostics;
 using System.Text.Json;
 using KnowledgeAgent.Application;
-using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -36,9 +34,9 @@ public sealed class HttpLogReader(
             using var response = await client.GetAsync(url, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Log read for {Service} failed with status {StatusCode}",
-                    service, (int)response.StatusCode);
-                Record(false);
+                IntegrationObservability.LogFailure(
+                    logger, "logs", "read", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("logs", "read", false, IntegrationReasons.HttpError);
                 return null;
             }
 
@@ -48,35 +46,40 @@ public sealed class HttpLogReader(
                 !document.RootElement.TryGetProperty("lines", out var lines) ||
                 lines.ValueKind != JsonValueKind.Array)
             {
-                Record(false);
+                IntegrationObservability.LogFailure(
+                    logger, "logs", "read", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("logs", "read", false, IntegrationReasons.InvalidResponse);
                 return null;
             }
 
             var result = new List<string>();
+            var truncated = false;
             foreach (var line in lines.EnumerateArray())
             {
                 if (line.ValueKind != JsonValueKind.String) continue;
                 var text = line.GetString();
-                if (!string.IsNullOrWhiteSpace(text)) result.Add(text.Trim());
-                if (result.Count >= settings.MaxLines) break;
+                if (string.IsNullOrWhiteSpace(text)) continue;
+                if (result.Count >= settings.MaxLines)
+                {
+                    truncated = true;
+                    break;
+                }
+                result.Add(text.Trim());
             }
 
-            Record(true);
+            if (truncated)
+                IntegrationObservability.LogLimit(logger, "logs", "read", "MaxLines", settings.MaxLines);
+            IntegrationObservability.Record(
+                "logs", "read", true, truncated ? IntegrationReasons.LimitReached : IntegrationReasons.Ok);
             return result;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Log read for {Service} failed: {ErrorType}", service, ex.GetType().Name);
-            Record(false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "logs", "read", reason);
+            IntegrationObservability.Record("logs", "read", false, reason);
             return null;
         }
     }
 
-    private static void Record(bool succeeded) =>
-        AgentTelemetry.IntegrationCalls.Add(1, new TagList
-        {
-            { "provider", "logs" },
-            { "operation", "read" },
-            { "outcome", succeeded ? "succeeded" : "failed" }
-        });
 }

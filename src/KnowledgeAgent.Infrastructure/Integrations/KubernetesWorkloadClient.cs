@@ -1,10 +1,8 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text;
 using System.Text.Json;
 using KnowledgeAgent.Application;
-using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -43,9 +41,9 @@ public sealed class KubernetesWorkloadClient(
             using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Kubernetes deployment list failed with status {StatusCode}",
-                    (int)response.StatusCode);
-                Record("list", false);
+                IntegrationObservability.LogFailure(
+                    logger, "kubernetes", "list", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("kubernetes", "list", false, IntegrationReasons.HttpError);
                 return null;
             }
 
@@ -54,7 +52,12 @@ public sealed class KubernetesWorkloadClient(
             if (document.RootElement.ValueKind != JsonValueKind.Object ||
                 !document.RootElement.TryGetProperty("items", out var items) ||
                 items.ValueKind != JsonValueKind.Array)
+            {
+                IntegrationObservability.LogFailure(
+                    logger, "kubernetes", "list", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("kubernetes", "list", false, IntegrationReasons.InvalidResponse);
                 return null;
+            }
 
             var deployments = new List<DeploymentInfo>();
             foreach (var item in items.EnumerateArray())
@@ -65,7 +68,12 @@ public sealed class KubernetesWorkloadClient(
                 deployments.Add(info);
             }
 
-            Record("list", true);
+            var truncated = deployments.Count > settings.MaxDeployments;
+            if (truncated)
+                IntegrationObservability.LogLimit(
+                    logger, "kubernetes", "list", "MaxDeployments", settings.MaxDeployments);
+            IntegrationObservability.Record(
+                "kubernetes", "list", true, truncated ? IntegrationReasons.LimitReached : IntegrationReasons.Ok);
             return deployments
                 .OrderByDescending(deployment => deployment.UpdatedAt ?? DateTimeOffset.MinValue)
                 .Take(settings.MaxDeployments)
@@ -73,8 +81,9 @@ public sealed class KubernetesWorkloadClient(
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Kubernetes deployment list failed: {ErrorType}", ex.GetType().Name);
-            Record("list", false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "kubernetes", "list", reason);
+            IntegrationObservability.Record("kubernetes", "list", false, reason);
             return null;
         }
     }
@@ -90,8 +99,13 @@ public sealed class KubernetesWorkloadClient(
             return DeploymentScaleResult.Failed(
                 "The service name is not a valid Kubernetes deployment name.");
         if (replicas < 1 || replicas > settings.MaxReplicas)
+        {
+            if (replicas > settings.MaxReplicas)
+                IntegrationObservability.LogLimit(
+                    logger, "kubernetes", "scale", "MaxReplicas", settings.MaxReplicas);
             return DeploymentScaleResult.Failed(
                 $"Replicas must be between 1 and {settings.MaxReplicas}.");
+        }
 
         var client = clients.CreateClient(JiraTicketPublisher.HttpClientName);
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(ct);
@@ -112,13 +126,13 @@ public sealed class KubernetesWorkloadClient(
             using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Kubernetes scale for {Service} failed with status {StatusCode}",
-                    name, (int)response.StatusCode);
-                Record("scale", false);
+                IntegrationObservability.LogFailure(
+                    logger, "kubernetes", "scale", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("kubernetes", "scale", false, IntegrationReasons.HttpError);
                 return DeploymentScaleResult.Failed($"The Kubernetes API returned {(int)response.StatusCode}.");
             }
 
-            Record("scale", true);
+            IntegrationObservability.Record("kubernetes", "scale", true, IntegrationReasons.Ok);
             var observed = await TryReadObservedReplicasAsync(response, name, timeout.Token);
             var acceptedAt = clock.GetUtcNow();
             var message = observed is { } observedReplicas
@@ -130,9 +144,9 @@ public sealed class KubernetesWorkloadClient(
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            logger.LogWarning("Kubernetes scale for {Service} failed: {ErrorType}",
-                name, ex.GetType().Name);
-            Record("scale", false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "kubernetes", "scale", reason);
+            IntegrationObservability.Record("kubernetes", "scale", false, reason);
             return DeploymentScaleResult.Failed("The Kubernetes API is unavailable.");
         }
     }
@@ -162,8 +176,9 @@ public sealed class KubernetesWorkloadClient(
         }
         catch (Exception ex) when (ex is JsonException or ResponseTooLargeException or HttpRequestException or TaskCanceledException)
         {
-            logger.LogDebug("Kubernetes scale for {Service} returned an unreadable response: {ErrorType}",
-                name, ex.GetType().Name);
+            logger.LogWarning(
+                "Kubernetes scale response could not be verified: {Reason}",
+                IntegrationObservability.Classify(ex));
             return null;
         }
     }
@@ -265,11 +280,4 @@ public sealed class KubernetesWorkloadClient(
         name[^1] != '-' && name[^1] != '.' &&
         name.All(c => char.IsAsciiLetterLower(c) || char.IsAsciiDigit(c) || c is '-' or '.');
 
-    private static void Record(string operation, bool succeeded) =>
-        AgentTelemetry.IntegrationCalls.Add(1, new TagList
-        {
-            { "provider", "kubernetes" },
-            { "operation", operation },
-            { "outcome", succeeded ? "succeeded" : "failed" }
-        });
 }

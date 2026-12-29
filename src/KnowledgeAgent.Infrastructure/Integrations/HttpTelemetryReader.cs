@@ -1,9 +1,7 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Text.Json;
 using KnowledgeAgent.Application;
-using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -44,9 +42,9 @@ public sealed class HttpTelemetryReader(
             using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Telemetry read for {Service} failed with status {StatusCode}",
-                    service, (int)response.StatusCode);
-                Record(false);
+                IntegrationObservability.LogFailure(
+                    logger, "telemetry", "read", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("telemetry", "read", false, IntegrationReasons.HttpError);
                 return null;
             }
 
@@ -56,14 +54,21 @@ public sealed class HttpTelemetryReader(
                 !document.RootElement.TryGetProperty("signals", out var signals) ||
                 signals.ValueKind != JsonValueKind.Array)
             {
-                Record(false);
+                IntegrationObservability.LogFailure(
+                    logger, "telemetry", "read", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("telemetry", "read", false, IntegrationReasons.InvalidResponse);
                 return null;
             }
 
             var results = new List<TelemetrySignal>();
+            var truncated = false;
             foreach (var item in signals.EnumerateArray())
             {
-                if (results.Count >= settings.MaxSignals) break;
+                if (results.Count >= settings.MaxSignals)
+                {
+                    truncated = true;
+                    break;
+                }
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var name = ReadString(item, "name");
                 var status = ReadString(item, "status");
@@ -78,13 +83,17 @@ public sealed class HttpTelemetryReader(
                     ParseDate(ReadString(item, "observedAt"))));
             }
 
-            Record(true);
+            if (truncated)
+                IntegrationObservability.LogLimit(logger, "telemetry", "read", "MaxSignals", settings.MaxSignals);
+            IntegrationObservability.Record(
+                "telemetry", "read", true, truncated ? IntegrationReasons.LimitReached : IntegrationReasons.Ok);
             return results;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Telemetry read for {Service} failed: {ErrorType}", service, ex.GetType().Name);
-            Record(false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "telemetry", "read", reason);
+            IntegrationObservability.Record("telemetry", "read", false, reason);
             return null;
         }
     }
@@ -105,11 +114,4 @@ public sealed class HttpTelemetryReader(
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max] + "…";
 
-    private static void Record(bool succeeded) =>
-        AgentTelemetry.IntegrationCalls.Add(1, new TagList
-        {
-            { "provider", "telemetry" },
-            { "operation", "read" },
-            { "outcome", succeeded ? "succeeded" : "failed" }
-        });
 }

@@ -44,13 +44,16 @@ public sealed class WebhookTicketPublisher(
         {
             using var response = await client.SendAsync(request, ct);
             if (response.IsSuccessStatusCode) return TicketPublishResult.Delivered();
-            logger.LogWarning("Ticket webhook failed with status {StatusCode}", (int)response.StatusCode);
-            return TicketPublishResult.Failed($"Webhook returned {(int)response.StatusCode}");
+            IntegrationObservability.LogFailure(
+                logger, "webhook", "publish", IntegrationReasons.HttpError, (int)response.StatusCode);
+            return TicketPublishResult.Failed(
+                $"Webhook returned {(int)response.StatusCode}", IntegrationReasons.HttpError);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            logger.LogWarning("Ticket webhook failed: {ErrorType}", ex.GetType().Name);
-            return TicketPublishResult.Failed("Webhook is unavailable");
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "webhook", "publish", reason);
+            return TicketPublishResult.Failed("Webhook is unavailable", reason);
         }
     }
 }

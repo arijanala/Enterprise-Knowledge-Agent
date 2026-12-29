@@ -1,8 +1,10 @@
 using System.Diagnostics.Metrics;
 using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
+using KnowledgeAgent.Application.Integrations;
 using KnowledgeAgent.Domain;
 using KnowledgeAgent.Infrastructure;
+using KnowledgeAgent.Infrastructure.Integrations;
 using Microsoft.Extensions.Logging.Abstractions;
 using Microsoft.Extensions.Options;
 
@@ -71,6 +73,43 @@ public sealed class AgentTelemetryTests
         await runner.StartAsync(new StartAgentRun("do something unsafe"), "alice", Scope, default);
 
         Assert.True(capture.Contains("agent.guardrails", ("reason", "unknown_tool")));
+    }
+
+    [Fact]
+    public void IntegrationObservabilityRecordsReasonAndPublishesEnabledState()
+    {
+        using var capture = new MetricCapture();
+        IntegrationObservability.Record(
+            "ticketing", "list", false, IntegrationReasons.InvalidResponse);
+
+        Assert.True(capture.Contains("agent.integration.calls",
+            ("provider", "ticketing"), ("operation", "list"),
+            ("outcome", "failed"), ("reason", "invalid_response")));
+        Assert.Equal(IntegrationReasons.InvalidResponse,
+            IntegrationObservability.Classify(new System.Text.Json.JsonException()));
+        Assert.Equal(IntegrationReasons.Timeout,
+            IntegrationObservability.Classify(new TaskCanceledException()));
+        Assert.Equal(IntegrationReasons.Unavailable,
+            IntegrationObservability.Classify(new HttpRequestException()));
+        Assert.Equal(IntegrationReasons.Error,
+            IntegrationObservability.Classify(new InvalidOperationException()));
+
+        var options = new IntegrationOptions();
+        options.Jira.Enabled = true;
+        options.Kubernetes.Enabled = true;
+        IntegrationObservability.ReportConfiguration(NullLogger.Instance, options);
+        var snapshot = AgentTelemetry.Integrations.Snapshot().ToArray();
+        Assert.Contains(snapshot, m => Tag(m, "provider") == "jira" && m.Value == 1);
+        Assert.Contains(snapshot, m => Tag(m, "provider") == "kubernetes" && m.Value == 1);
+        Assert.Contains(snapshot, m => Tag(m, "provider") == "ticketing" && m.Value == 0);
+        Assert.Contains(snapshot, m => Tag(m, "provider") == "external_tools" && m.Value == 0);
+    }
+
+    private static string Tag(Measurement<long> measurement, string key)
+    {
+        foreach (var tag in measurement.Tags)
+            if (tag.Key == key) return tag.Value?.ToString() ?? string.Empty;
+        return string.Empty;
     }
 
     private static AgentRunner CreateRunner(

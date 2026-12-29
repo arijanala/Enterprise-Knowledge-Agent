@@ -1,10 +1,8 @@
-using System.Diagnostics;
 using System.Globalization;
 using System.Net.Http.Headers;
 using System.Net.Http.Json;
 using System.Text.Json;
 using KnowledgeAgent.Application;
-using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
@@ -44,8 +42,9 @@ public sealed class HttpTicketClient(
             using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Ticket list failed with status {StatusCode}", (int)response.StatusCode);
-                Record("list", false);
+                IntegrationObservability.LogFailure(
+                    logger, "ticketing", "list", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("ticketing", "list", false, IntegrationReasons.HttpError);
                 return null;
             }
 
@@ -55,14 +54,21 @@ public sealed class HttpTicketClient(
                 !document.RootElement.TryGetProperty("tickets", out var tickets) ||
                 tickets.ValueKind != JsonValueKind.Array)
             {
-                Record("list", false);
+                IntegrationObservability.LogFailure(
+                    logger, "ticketing", "list", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("ticketing", "list", false, IntegrationReasons.InvalidResponse);
                 return null;
             }
 
             var results = new List<TicketSummary>();
+            var truncated = false;
             foreach (var item in tickets.EnumerateArray())
             {
-                if (results.Count >= settings.MaxTickets) break;
+                if (results.Count >= settings.MaxTickets)
+                {
+                    truncated = true;
+                    break;
+                }
                 if (item.ValueKind != JsonValueKind.Object) continue;
                 var reference = ReadString(item, "reference");
                 var summary = ReadString(item, "summary");
@@ -78,13 +84,17 @@ public sealed class HttpTicketClient(
                     ParseDate(ReadString(item, "createdAt"))));
             }
 
-            Record("list", true);
+            if (truncated)
+                IntegrationObservability.LogLimit(logger, "ticketing", "list", "MaxTickets", settings.MaxTickets);
+            IntegrationObservability.Record(
+                "ticketing", "list", true, truncated ? IntegrationReasons.LimitReached : IntegrationReasons.Ok);
             return results;
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Ticket list failed: {ErrorType}", ex.GetType().Name);
-            Record("list", false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "ticketing", "list", reason);
+            IntegrationObservability.Record("ticketing", "list", false, reason);
             return null;
         }
     }
@@ -116,8 +126,9 @@ public sealed class HttpTicketClient(
             using var response = await client.SendAsync(request, timeout.Token);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Ticket creation failed with status {StatusCode}", (int)response.StatusCode);
-                Record("create", false);
+                IntegrationObservability.LogFailure(
+                    logger, "ticketing", "create", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("ticketing", "create", false, IntegrationReasons.HttpError);
                 return TicketCreateResult.Failed(
                     $"The ticketing API returned {(int)response.StatusCode}; no ticket was created.");
             }
@@ -129,18 +140,21 @@ public sealed class HttpTicketClient(
                 : null;
             if (string.IsNullOrWhiteSpace(reference))
             {
-                Record("create", false);
+                IntegrationObservability.LogFailure(
+                    logger, "ticketing", "create", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("ticketing", "create", false, IntegrationReasons.InvalidResponse);
                 return TicketCreateResult.Failed(
                     "The ticketing API did not return a ticket reference; treat the ticket as not created.");
             }
 
-            Record("create", true);
+            IntegrationObservability.Record("ticketing", "create", true, IntegrationReasons.Ok);
             return TicketCreateResult.Created(Truncate(reference, 64));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Ticket creation failed: {ErrorType}", ex.GetType().Name);
-            Record("create", false);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "ticketing", "create", reason);
+            IntegrationObservability.Record("ticketing", "create", false, reason);
             return TicketCreateResult.Failed("The ticketing system is unavailable; no ticket was created.");
         }
     }
@@ -164,11 +178,4 @@ public sealed class HttpTicketClient(
     private static string Truncate(string value, int max) =>
         value.Length <= max ? value : value[..max] + "…";
 
-    private static void Record(string operation, bool succeeded) =>
-        AgentTelemetry.IntegrationCalls.Add(1, new TagList
-        {
-            { "provider", "ticketing" },
-            { "operation", operation },
-            { "outcome", succeeded ? "succeeded" : "failed" }
-        });
 }

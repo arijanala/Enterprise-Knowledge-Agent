@@ -49,8 +49,10 @@ public sealed class JiraTicketPublisher(
             using var response = await client.SendAsync(request, ct);
             if (!response.IsSuccessStatusCode)
             {
-                logger.LogWarning("Jira ticket publishing failed with status {StatusCode}", (int)response.StatusCode);
-                return TicketPublishResult.Failed($"Jira returned {(int)response.StatusCode}");
+                IntegrationObservability.LogFailure(
+                    logger, "jira", "publish", IntegrationReasons.HttpError, (int)response.StatusCode);
+                return TicketPublishResult.Failed(
+                    $"Jira returned {(int)response.StatusCode}", IntegrationReasons.HttpError);
             }
 
             using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
@@ -60,12 +62,19 @@ public sealed class JiraTicketPublisher(
                       value.ValueKind == JsonValueKind.String
                 ? value.GetString()
                 : null;
+            if (string.IsNullOrWhiteSpace(key))
+            {
+                IntegrationObservability.LogFailure(
+                    logger, "jira", "publish", IntegrationReasons.InvalidResponse);
+                return new TicketPublishResult(true, Reason: IntegrationReasons.InvalidResponse);
+            }
             return TicketPublishResult.Delivered(key);
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogWarning("Jira ticket publishing failed: {ErrorType}", ex.GetType().Name);
-            return TicketPublishResult.Failed("Jira is unavailable");
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "jira", "publish", reason);
+            return TicketPublishResult.Failed("Jira is unavailable", reason);
         }
     }
 

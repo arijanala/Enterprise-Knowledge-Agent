@@ -20,8 +20,9 @@ and a run belonging to another tenant is reported as **404**, not 403, so ids do
   event. Clearing the shared groups makes the run private again.
   Sharing exposes the **full transcript by design**: the goal, answer, tool calls and tool
   observations, including runbook passages and incident context the agent read. Stored observations
-  are returned as recorded and are not re-filtered against the viewer's document grants. The
-  owner-facing sharing panel states this before saving.
+  are returned as recorded and are not re-filtered against the viewer's document grants. Both the
+  owner-facing sharing panel and the Team workspace page state this. Hiding or showing UI controls is
+  not a security boundary; the API enforces authorization for every read and action.
 - Administrators see and read every run in their tenant.
 - Approvals are listed and decided by administrators only.
 - The approval must belong to the tenant **and** to the run in the URL; a mismatched pair is 404.
@@ -191,9 +192,14 @@ retrieval still passes the PostgreSQL ACL recheck. Model behavior is never the l
 ## Data handling and logging
 
 No goal text, observation, prompt, answer, token or credential is logged. Logs carry run ids, tenant
-ids, tool names, status codes, durations and error types. Audit details contain identifiers,
-outcomes and counts only. Agent metrics use outcome, failure reason, tool name, guardrail reason and
-decision labels; tenant, user, goal, arguments and observations are never metric labels.
+ids, tool names, status codes, durations and error types. Outbound integration logs add provider,
+operation, failure reason and HTTP status only; they do not include URLs, tokens, response bodies,
+document content, goals or tool arguments. Worker failure logs carry document/message ids, message
+type, attempt counts and next retry time, never document contents or outbox payloads. Audit details
+contain identifiers, outcomes and counts only. Agent metrics use outcome, failure reason, tool name,
+guardrail reason and decision labels; integration metrics add provider, operation and reason, and
+ingestion/outbox metrics add outcome and outbox message type. Tenant, user, goal, arguments and
+observations are never metric labels.
 
 ## Audit and retention
 
@@ -201,10 +207,18 @@ Run starts, approval decisions, policy evaluations and runbook searches append t
 to `audit_events` through `IAuditLog`. Each policy evaluation records `agent.approval.policy` with
 the actor, tenant, run id, tool, environment, matched rule and decision; approval outcome events
 carry the same policy fields. Audit details contain no tokens, URLs, credentials or arguments. The
-worker's `RetentionWorker` purges audit rows older than
-`Retention:AuditDays` (365 by default). Finished runs, their steps and their approvals are purged
-when older than `Retention:RunDays` (30 by default; 0 disables). Runs that are still running or
-waiting for approval are never purged.
+worker's `RetentionWorker` purges audit rows older than `Retention:AuditDays` (365 by default; `0`
+disables). Finished runs, their steps and their approvals are purged when `CompletedAt` is older
+than `Retention:RunDays` (30 by default; `0` disables); PostgreSQL cascades steps and approvals. Runs
+that are still running or waiting for approval have no `CompletedAt` and are never purged. Stale
+running runs are failed as `run_interrupted`; pending approvals expire after
+`Agent:ApprovalExpiryHours` (72 by default; `0` disables) and fail their waiting run as
+`approval_expired`. Document retention is not automatic: documents, grants, stored files and vectors
+remain until manual deletion, which removes the row, cascades grants, removes the stored file best
+effort and queues vector deletion through the outbox. Failed outbox messages retry with backoff and,
+after `Worker:OutboxMaxAttempts`, continue hourly indefinitely; processed outbox rows are not purged.
+Legal holds, archival, scheduled document retention, dead-letter handling and outbox-row retention
+are not implemented; purges select by age only and cannot exempt a tenant, run or document.
 
 ## Rate limits
 

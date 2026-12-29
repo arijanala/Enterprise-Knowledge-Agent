@@ -13,10 +13,11 @@ public interface ITicketPublisher
     Task<TicketPublishResult> PublishAsync(IncidentTicket ticket, CancellationToken ct);
 }
 
-public sealed record TicketPublishResult(bool Succeeded, string? Reference = null, string? Error = null)
+public sealed record TicketPublishResult(
+    bool Succeeded, string? Reference = null, string? Error = null, string? Reason = null)
 {
-    public static TicketPublishResult Delivered(string? reference = null) => new(true, reference);
-    public static TicketPublishResult Failed(string error) => new(false, Error: error);
+    public static TicketPublishResult Delivered(string? reference = null) => new(true, reference, Reason: "ok");
+    public static TicketPublishResult Failed(string error, string? reason = null) => new(false, Error: error, Reason: reason);
 }
 
 /// <summary>

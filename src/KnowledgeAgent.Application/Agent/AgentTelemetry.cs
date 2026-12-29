@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.Diagnostics;
 using System.Diagnostics.Metrics;
 
@@ -58,7 +59,13 @@ public static class AgentTelemetry
         "agent.delegations", description: "Read-only specialist delegations by specialist");
 
     public static readonly Counter<long> IntegrationCalls = Meter.CreateCounter<long>(
-        "agent.integration.calls", description: "Outbound integration attempts by provider and outcome");
+        "agent.integration.calls", description: "Outbound integration attempts by provider, operation, outcome and reason");
+
+    public static IntegrationEnabledState Integrations { get; } = new();
+
+    public static readonly ObservableGauge<long> IntegrationEnabled = Meter.CreateObservableGauge(
+        "agent.integration.enabled", () => Integrations.Snapshot(),
+        description: "Configured optional integrations by provider: 1 enabled, 0 disabled");
 
     public static readonly ActivitySource ActivitySource = new("KnowledgeAgent.Agent", "1.0.0");
 
@@ -79,6 +86,18 @@ public static class AgentTelemetry
     public static readonly ObservableGauge<double> OldestPendingApprovalAge = Meter.CreateObservableGauge(
         "agent.approvals.pending.age", () => Backlog.OldestPendingApprovalAgeSeconds, "s",
         "Age of the pending approval that has waited longest");
+}
+
+/// <summary>Thread-safe enabled/disabled state for optional integrations, published at startup.</summary>
+public sealed class IntegrationEnabledState
+{
+    private readonly ConcurrentDictionary<string, long> _values = new(StringComparer.Ordinal);
+
+    public void Set(string provider, bool enabled) => _values[provider] = enabled ? 1 : 0;
+
+    public IEnumerable<Measurement<long>> Snapshot() =>
+        _values.Select(pair => new Measurement<long>(
+            pair.Value, new KeyValuePair<string, object?>("provider", pair.Key))).ToArray();
 }
 
 /// <summary>Thread-safe snapshot behind the observable gauges; updated by the API backlog worker.</summary>

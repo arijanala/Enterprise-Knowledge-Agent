@@ -1,4 +1,3 @@
-using System.Diagnostics;
 using System.Text;
 using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
@@ -70,55 +69,40 @@ public sealed class ConfigurableHttpTool : IAgentTool
             if (response.Headers.Location is not null ||
                 ((int)response.StatusCode is >= 300 and < 400))
             {
-                _logger.LogWarning("External tool {Tool} returned a redirect; it was not followed", _options.Name);
-                AgentTelemetry.IntegrationCalls.Add(1, new TagList
-                {
-                    { "provider", _options.Name },
-                    { "outcome", "failed" }
-                });
+                IntegrationObservability.LogFailure(
+                    _logger, _options.Name, "read", IntegrationReasons.Redirect);
+                IntegrationObservability.Record(_options.Name, "read", false, IntegrationReasons.Redirect);
                 return ToolResult.Fail("The external API returned a redirect, which is not followed.");
             }
 
             if (!response.IsSuccessStatusCode)
             {
-                AgentTelemetry.IntegrationCalls.Add(1, new TagList
-                {
-                    { "provider", _options.Name },
-                    { "outcome", "failed" }
-                });
+                IntegrationObservability.LogFailure(_logger, _options.Name, "read",
+                    IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record(_options.Name, "read", false, IntegrationReasons.HttpError);
                 return ToolResult.Fail($"The external API returned {(int)response.StatusCode}.");
             }
 
             var body = await BoundedResponse.ReadStringAsync(
                 response, IntegrationLimits.MaxResponseBytes, ct);
 
-            AgentTelemetry.IntegrationCalls.Add(1, new TagList
-            {
-                { "provider", _options.Name },
-                { "outcome", "succeeded" }
-            });
+            IntegrationObservability.Record(_options.Name, "read", true, IntegrationReasons.Ok);
             var text = new StringBuilder(body.Length <= MaxObservationChars ? body : body[..MaxObservationChars]);
             if (body.Length > MaxObservationChars) text.Append("…");
             return ToolResult.Ok(text.ToString());
         }
         catch (ResponseTooLargeException)
         {
-            _logger.LogWarning("External tool {Tool} returned a response larger than the byte limit", _options.Name);
-            AgentTelemetry.IntegrationCalls.Add(1, new TagList
-            {
-                { "provider", _options.Name },
-                { "outcome", "failed" }
-            });
+            IntegrationObservability.LogFailure(
+                _logger, _options.Name, "read", IntegrationReasons.ResponseTooLarge);
+            IntegrationObservability.Record(_options.Name, "read", false, IntegrationReasons.ResponseTooLarge);
             return ToolResult.Fail("The external API response was too large.");
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException)
         {
-            _logger.LogWarning("External tool {Tool} failed: {ErrorType}", _options.Name, ex.GetType().Name);
-            AgentTelemetry.IntegrationCalls.Add(1, new TagList
-            {
-                { "provider", _options.Name },
-                { "outcome", "failed" }
-            });
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(_logger, _options.Name, "read", reason);
+            IntegrationObservability.Record(_options.Name, "read", false, reason);
             return ToolResult.Fail("The external API is unavailable.");
         }
     }

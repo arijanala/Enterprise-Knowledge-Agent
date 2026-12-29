@@ -105,10 +105,12 @@ but no search can return it.
 values in the three fields unless you intend to remove them. A document with no grants is
 administrators-only.
 
-**Delete** asks for confirmation, marks the document `deleting`, removes the row and enqueues the
-vector deletion through the outbox. Deletion is refused with a conflict while ingestion is in
-`Processing` (let it finish) and while a deletion is already in flight. A stored file that cannot be
-removed is logged as a warning and does not resurrect the row.
+**Delete** asks for confirmation, marks the document `deleting`, removes the row (cascading its
+grants), removes the stored file best effort and enqueues the vector deletion through the outbox.
+Deletion is refused with a conflict while ingestion is in `Processing` (let it finish) and while a
+deletion is already in flight. A stored file that cannot be removed is logged as a warning and does
+not resurrect the row. Vector removal is asynchronous; a failed vector delete is retried by the
+outbox worker, not by the API.
 
 ## Document detail (`/Document/{id}`)
 
@@ -122,9 +124,11 @@ The ingestion diagnosis page, reachable from the document name in the corpus tab
 | Access | the grants, plus **Check access** and **Manage documents** |
 
 A document is retrievable only in `Ready`. `Failed` shows the failure reason in a red banner; repeat
-attempts above 1 mean the worker requeued it until the configured attempt limit. A document stuck in
-`Processing` past the lease is a worker problem, not an ACL problem — check the worker's health and
-ingestion metrics, not the grants.
+attempts above 1 mean the worker requeued it until `Ingestion:MaxAttempts` (5 by default). Once that
+limit is reached the document stays `Failed` and is not retried automatically; the worker logs a
+warning with the document id. A document stuck in `Processing` past the lease (`900` seconds by
+default) is a worker problem, not an ACL problem — check the worker's health and ingestion metrics,
+not the grants.
 
 ## Access check (`/DocumentAccess/{id}`)
 
@@ -192,8 +196,9 @@ recoveries.
 
 - **Show** loads 50, 100 or 200 rows; the default is 100.
 - The **filter** is a case-insensitive substring over action, actor, resource type, resource id,
-  detail and trace id, applied to the rows already loaded on the page. It does not query the archive,
-  so widen `Show` before concluding an event is missing.
+  detail and trace id, applied to the rows already loaded on the page. It does not search older
+  rows outside the loaded set (there is no archive feature), so widen `Show` before concluding an
+  event is missing.
 - `Actor` is a Keycloak subject id; `system` marks a sweep rather than a person.
 - `Trace` is the API trace id, the same value in the API's logs — quote it in an escalation.
 
@@ -214,6 +219,40 @@ Actions to look for while triaging:
 
 Entries are identifiers only — actor, action, resource, trace — never document text, goals or tool
 arguments, and retention purges them after `Retention:AuditDays` (365 by default).
+
+## Retention, recovery and retries
+
+Use this summary for administrator questions; exact behavior and settings are in
+[Operations](operations.md#retention-recovery-and-cleanup).
+
+| Data / process | Default | What happens |
+| --- | --- | --- |
+| Audit events | 365 days (`Retention:AuditDays`) | Worker deletes rows older than the cutoff; `0` disables. |
+| Finished runs | 30 days (`Retention:RunDays`) | Worker deletes runs with `CompletedAt` older than the cutoff; steps and approvals cascade. `0` disables. Runs without `CompletedAt` are never purged. |
+| Documents, files and vectors | No automatic retention | Kept until an administrator deletes the document. Delete removes the row and grants, removes the stored file best effort, and queues vector removal through the outbox. |
+| Stale running runs | 300 s lease, 30 s sweep | API recovery sweep fails a stale `Running` run as `run_interrupted`, rejects its pending approvals (`Run interrupted.`), audits `agent.run.recovered` and logs a warning. The run is not resumed. |
+| Pending approvals | 72 h (`Agent:ApprovalExpiryHours`; `0` disables) | Recovery sweep marks expired approvals `Expired`, fails waiting runs as `approval_expired`, records a guardrail step, audits `agent.approval.expired` and logs a warning. |
+| Outbox retries | 10 attempts (`Worker:OutboxMaxAttempts`) | Exponential backoff with jitter while below max attempts; at/after max attempts the message retries every hour forever. No dead-letter queue. |
+| Ingestion retries | 5 attempts (`Ingestion:MaxAttempts`), 30 s retry delay, 900 s lease | Stale `Processing` rows are requeued; `Failed` rows retry below the limit. At the limit the document stays `Failed`. Vector cleanup is queued to the outbox and retried there. |
+
+Processed and failed `outbox_messages` rows are not purged by any worker. `RetentionWorker` does not
+touch `incident_tickets`, `service_health` or document storage. The worker sweep runs every 60
+minutes by default (minimum 5); the first sweep is about one minute after worker startup. If the
+worker is down, retention/outbox/ingestion stop; if the API is down, stale-run recovery and approval
+expiry stop. Prometheus alerts exist for the recovery sweep and outbox failures, but there is no
+max-attempt exhaustion alert or dedicated retention-purge alert.
+
+**Unsupported governance features:** legal holds/retention exceptions, archival/export-before-purge,
+scheduled document retention, dead-letter queues and automatic outbox-row cleanup are not implemented.
+Age-based purges apply globally and cannot exempt a tenant, document or run. Do not promise these
+controls to auditors or operators. Do not test retention by deleting production rows; use the test
+suites or a disposable environment.
+
+To inspect stuck work without changing it: check `agent_integration_enabled` and
+`agent_integration_calls_total{outcome="failed"}` on `/metrics`, worker logs for
+`Integration … failed`, `Outbox message … failed`, `reached max attempts` and `Ingestion failed`,
+and (for an operator with database access) `outbox_messages` where `ProcessedAt` is null, including
+`Attempts`, `LastError` and `NextAttemptAt`.
 
 ## Incidents (`/Incidents`)
 
@@ -303,7 +342,9 @@ team; sharing never crosses tenants.
 Sharing exposes the run's full transcript by design: the goal, answer, tool calls and observations,
 including runbook passages and incident context the agent read. Observations are returned as stored
 and are not re-filtered against the viewer's document grants, so share only with a team that may
-read that material. The sharing panel on the run page states this before you save.
+read that material. Both the owner sharing panel on the run page and the Team workspace page state
+this; hiding or showing UI controls is not the security boundary because the API authorizes every
+read and action.
 
 ## API equivalents
 
@@ -345,7 +386,7 @@ The explainer takes at most 50 groups and roles, each up to 256 characters, and 
 - Matching is exact and case-sensitive on subject ids, group names and role names.
 - The known-principals list is derived from grants, capped at the first 100 in the page, and never
   exposes a principal the corpus does not already mention.
-- The audit filter narrows loaded rows; it is not a search of the archive.
+- The audit filter narrows loaded rows; it is not a search of all retained rows or an archive.
 - Document grants are replaced wholesale; 100 grants per document at most.
 - Delete is refused while a document is processing; deletion is asynchronous through the outbox.
 - Every one of these pages and endpoints is tenant-scoped from the token. There is no administrator
@@ -362,6 +403,11 @@ When a support case does not resolve on the pages above, collect these before es
    ingestion metrics, and whether the query itself returns anything for a known-good reader.
 5. For stuck approvals: the approval's expiry, whether the recovery sweep is running (backlog and
    oldest-pending gauges), and whether the requester is also the only administrator.
+6. For failed integrations: the provider's `agent_integration_enabled` value (0 = disabled), any
+   `agent_integration_calls_total` failure reason and the matching worker/API warning log. For
+   repeated outbox failures: message id, type, attempt count, `LastError` and `NextAttemptAt`; for
+   failed ingestion: document id, attempt count against `Ingestion:MaxAttempts` and whether vector
+   cleanup is pending.
 
 Related reading: [Operations](operations.md) for the stack and settings,
 [Security model](security.md) for how claims, tenants and the ACL boundary are enforced.

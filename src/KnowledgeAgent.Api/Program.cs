@@ -4,12 +4,15 @@ using System.Text.Json;
 using System.Threading.RateLimiting;
 using KnowledgeAgent.Api;
 using KnowledgeAgent.Api.RateLimiting;
+using KnowledgeAgent.Application;
 using KnowledgeAgent.Infrastructure;
+using KnowledgeAgent.Infrastructure.Integrations;
 using Microsoft.AspNetCore.Authentication.JwtBearer;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.RateLimiting;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 using Microsoft.IdentityModel.Tokens;
 using OpenTelemetry.Metrics;
 using Serilog;
@@ -166,6 +169,8 @@ builder.Services.AddRateLimiter(options =>
 var app = builder.Build();
 
 app.Logger.LogInformation("KnowledgeAgent API starting; content root {ContentRoot}", app.Environment.ContentRootPath);
+IntegrationObservability.ReportConfiguration(
+    app.Logger, app.Services.GetRequiredService<IOptions<IntegrationOptions>>().Value);
 
 if (app.Configuration.GetValue("Database:AutoMigrate", false))
 {

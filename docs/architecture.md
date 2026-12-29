@@ -191,8 +191,14 @@ latency, guardrail steps by reason, approvals requested and decided, and approva
 Traces cover one `agent.run` span with child `agent.model` and `agent.tool` spans, carrying only the
 run id, outcome, step count, prompt version, model name and tool name. Gauges expose the
 cross-tenant pending approval count, running run count and age of the oldest running run.
-`agent.delegations` and `agent.integration.calls` cover specialists and outbound integrations; the
-integration metric carries `provider="ticketing"` (`list`/`create`) and `provider="telemetry"` (`read`).
+`agent.delegations` covers specialists and `agent.integration.calls` covers outbound integrations,
+carrying `provider`, `operation`, `outcome` and a low-cardinality `reason` (`ok`, `http_error`,
+`timeout`, `unavailable`, `invalid_response`, `response_too_large`, `limit_reached`, `redirect` or
+`error`). `agent.integration.enabled{provider}` is `1` for configured-enabled optional integrations
+and `0` for disabled ones, so disabled is distinguishable from enabled-but-unavailable. The
+knowledge worker's `outbox.messages` counter adds the `type` label (`DocumentAclUpdated`,
+`DocumentDeleted`, `DocumentVectorsCleanup`) alongside `outcome`. Integration logs carry provider,
+operation, reason and status only; no URLs, tokens, payloads, goals or tool arguments.
 
 ## Prompts
 
@@ -204,7 +210,9 @@ version, so a trajectory or evaluation run can be tied to the instructions that 
 
 `Integrations` can enable a Jira publisher, a ticket webhook, a live service-health probe, a
 read-only log reader and read-only HTTP tools declared in configuration. Local rows stay authoritative: a tracker outage
-costs a reference, not the ticket. HTTP tools escape their parameters, enforce a host allow-list,
+costs a reference, not the ticket. Optional integrations do not gate readiness; enabled/disabled state
+is logged at startup and exported as `agent.integration.enabled`, and failed calls record a classified
+reason. HTTP tools escape their parameters, enforce a host allow-list,
 never follow redirects, read response bodies with a 1 MiB byte cap before parsing and truncate the
 response before it reaches the model. Everything is disabled by default.
 

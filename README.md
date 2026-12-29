@@ -301,8 +301,8 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 - **Team sharing is read-only** — a member of a team a run is shared with can read the full
   timeline, including the goal, tool observations, runbook passages and incident context the agent
   saw, but cannot cancel the run, change sharing or decide approvals. Stored observations are not
-  re-filtered against the viewer's document grants, so the sharing panel warns the owner before
-  saving.
+  re-filtered against the viewer's document grants, so the sharing panel and Team workspace page
+  both say so before sharing.
 - **Queued runs keep the caller's scope** — the ACL snapshot is persisted with the run, so the
   background worker cannot widen or lose the caller's permissions.
 

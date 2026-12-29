@@ -1,8 +1,11 @@
+using KnowledgeAgent.Application;
 using KnowledgeAgent.Infrastructure;
+using KnowledgeAgent.Infrastructure.Integrations;
 using KnowledgeAgent.Worker;
 using Microsoft.AspNetCore.Diagnostics.HealthChecks;
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Diagnostics.HealthChecks;
+using Microsoft.Extensions.Options;
 using Serilog;
 using Serilog.Formatting.Compact;
 
@@ -31,6 +34,8 @@ builder.Services.AddHostedService<DemoDataSeeder>();
 var app = builder.Build();
 
 app.Logger.LogInformation("KnowledgeAgent Worker starting; content root {ContentRoot}", app.Environment.ContentRootPath);
+IntegrationObservability.ReportConfiguration(
+    app.Logger, app.Services.GetRequiredService<IOptions<IntegrationOptions>>().Value);
 
 if (app.Configuration.GetValue("Database:AutoMigrate", false))
 {

@@ -51,7 +51,9 @@ public sealed class OutboxWorker(
                     {
                         await dispatcher.DispatchAsync(message, stoppingToken);
                         await store.MarkProcessedAsync(message.Id, stoppingToken);
-                        RagTelemetry.OutboxMessages.Add(1, new KeyValuePair<string, object?>("outcome", "processed"));
+                        RagTelemetry.OutboxMessages.Add(1,
+                            new KeyValuePair<string, object?>("outcome", "processed"),
+                            new KeyValuePair<string, object?>("type", message.Type.ToString()));
                     }
                     catch (OperationCanceledException) when (stoppingToken.IsCancellationRequested)
                     {
@@ -64,9 +66,19 @@ public sealed class OutboxWorker(
                             ? TimeSpan.FromHours(1)
                             : TimeSpan.FromSeconds(Math.Min(300, Math.Pow(2, Math.Min(attempt, 8)))) + TimeSpan.FromMilliseconds(Random.Shared.Next(0, 1000));
                         var error = $"{ex.GetType().Name}: {ex.Message}";
-                        await store.MarkFailedAsync(message.Id, error, clock.GetUtcNow() + delay, stoppingToken);
-                        RagTelemetry.OutboxMessages.Add(1, new KeyValuePair<string, object?>("outcome", "failed"));
-                        logger.LogError(ex, "Outbox message {MessageId} failed on attempt {Attempt}; next retry at {NextAttemptAt}", message.Id, attempt, clock.GetUtcNow() + delay);
+                        var nextAttemptAt = clock.GetUtcNow() + delay;
+                        await store.MarkFailedAsync(message.Id, error, nextAttemptAt, stoppingToken);
+                        RagTelemetry.OutboxMessages.Add(1,
+                            new KeyValuePair<string, object?>("outcome", "failed"),
+                            new KeyValuePair<string, object?>("type", message.Type.ToString()));
+                        if (attempt >= maxAttempts)
+                            logger.LogWarning(
+                                "Outbox message {MessageId} ({MessageType}) reached max attempts {MaxAttempts}; " +
+                                "no dead-letter queue is configured, so it keeps retrying hourly",
+                                message.Id, message.Type, maxAttempts);
+                        logger.LogError(ex,
+                            "Outbox message {MessageId} ({MessageType}) failed on attempt {Attempt}; next retry at {NextAttemptAt}",
+                            message.Id, message.Type, attempt, nextAttemptAt);
                     }
                 }
             }

@@ -147,6 +147,13 @@ The worker never calls the model, so it does not depend on OpenCode. Readiness t
 (PostgreSQL/Qdrant/OpenCode 5s, embeddings 15s). A missing TEI or OpenCode makes the API unready but
 does not stop it from serving `/health/live` or rejecting anonymous requests.
 
+Optional integrations are not part of `/health/ready`: a disabled integration is a configuration choice,
+not an outage, and an unavailable integration must not make the core API or worker unready. Each host
+logs an `Optional integrations: Jira=…, TicketWebhook=…, Health=…, Logs=…, Ticketing=…, Telemetry=…, Kubernetes=…, ExternalTools=…` line at startup and publishes
+`agent_integration_enabled{provider="…"}` (`1` enabled, `0` disabled) on `/metrics`. A disabled provider
+is reported as not enabled in incident context; an enabled provider that fails is recorded as a call
+failure with a reason (see [Outbound integration status](#outbound-integration-status)).
+
 Healthchecks must probe the container port, not a published one. The API, worker and UI listen on
 `8080` inside their containers (`6224`, `6225` and `3101` are host ports), so the Compose
 `healthcheck` entries and the Dockerfile `HEALTHCHECK` lines call
@@ -180,6 +187,14 @@ consumed, tool calls and latency, guardrail reasons, planning-model latency, app
 decision latency, live backlog gauges, recovered runs, specialist delegations and outbound
 integration calls.
 
+Outbound integration calls use `agent_integration_calls_total{provider,operation,outcome,reason}`.
+`outcome` is `succeeded` or `failed`; `reason` is one of `ok`, `http_error`, `timeout`, `unavailable`,
+`invalid_response`, `response_too_large`, `limit_reached`, `redirect` or `error`. A read that succeeds
+but reaches a configured row/field limit records `outcome="succeeded"`, `reason="limit_reached"` and a
+warning log. `agent_integration_enabled{provider}` is `1` when enabled and `0` when disabled. Outbox
+attempts use `outbox_messages_total{outcome,type}` and ingestion attempts use
+`ingestion_documents_total{outcome}`.
+
 Agent metrics are aggregate. Labels carry outcome, failure reason, tool, guardrail reason and
 decision only; tenant, user, goal, tool arguments and observations are never labels. Backlog gauges
 report pending approvals, running runs and the age of the oldest running run across all tenants;
@@ -193,37 +208,141 @@ approval inbox backlog, stale pending approvals (oldest pending age above 24 hou
 integration failures and recovery-sweep spikes. Tune thresholds to
 the tenant SLO; the file is a starting point, not a paging policy.
 
-## Retention
+## Retention, recovery and cleanup
 
-The worker runs `RetentionWorker` on `Retention:PurgeIntervalMinutes`:
+### Retention defaults and what is purged
 
-| Setting | Default | Scope |
+The worker runs `RetentionWorker`. `Retention:PurgeIntervalMinutes` defaults to `60` (minimum `5`);
+the first sweep runs about one minute after worker startup.
+
+| Setting | Default | Behavior |
 | --- | --- | --- |
-| `Retention:AuditDays` | 365 | `audit_events` |
-| `Retention:RunDays` | 30 | finished agent runs, steps and approvals |
+| `Retention:AuditDays` | 365 | Deletes `audit_events` rows older than the cutoff. `0` disables the audit purge. |
+| `Retention:RunDays` | 30 | Deletes `agent_runs` rows whose `CompletedAt` is older than the cutoff. `0` disables the run purge. |
+| `Retention:PurgeIntervalMinutes` | 60 | How often the worker sweeps; values below 5 are raised to 5. |
 
-A value of `0` disables that purge. Runs that are still running or waiting for approval are never
-purged. Document storage is untouched by this worker. An approval that expires is retired and its
-waiting run is failed, which gives the run a `CompletedAt`; `Retention:RunDays` then applies to it.
-Without expiry a waiting run would never be collected.
+Deleting an `agent_runs` row cascades to its `agent_steps` and `agent_approvals` in PostgreSQL (the
+in-memory store removes the matching steps and approvals). Audit events are a separate table and
+are retained by `Retention:AuditDays` only. Runs without `CompletedAt` (`Queued`, `Running` or
+`WaitingForApproval`) are never purged. A finished run's deletion does not delete its incident
+tickets or audit rows.
+
+There is **no automatic document retention**. Documents, their grants, stored files and Qdrant
+vectors remain until an administrator deletes the document. `RetentionWorker` does not purge
+`incident_tickets`, `service_health`, document grants (except the cascade when a document row is
+deleted) or `outbox_messages`; processed outbox rows remain in PostgreSQL until manually removed
+outside the application. Setting `Retention:RunDays` lower does not shorten the life of queued,
+running or waiting runs.
+
+### Document deletion and vector cleanup
+
+Document deletion in the API marks the document `deleting`, removes its row (cascading its grants),
+removes the stored file best effort and enqueues a `DocumentDeleted` outbox message in the same
+transaction. A stored-file removal failure is logged as a warning and does not restore the row.
+Vector removal is asynchronous: the worker's `OutboxWorker` processes `DocumentDeleted` and calls
+Qdrant; a failed vector delete is retried under the outbox rules below. Deletion is refused while
+ingestion is `Processing`.
+
+If ingestion fails after starting a vector write, the handler enqueues a `DocumentVectorsCleanup`
+outbox message. Dispatch skips deletion when the document exists and is `Ready`, and otherwise
+deletes the document's vectors. Because cleanup is an outbox message, repeated vector-cleanup failures
+follow the same backoff and hourly retry behavior as other outbox messages; there is no separate
+cleanup queue.
+
+### Stale-run recovery
+
+The API hosts `AgentRunRecoveryWorker`; retention does not run in the API and recovery/expiry do not
+run in the worker. The sweep interval is `Agent:RecoveryIntervalSeconds` (default `30`, allowed
+`5..3600`), with the first sweep about 10 seconds after API startup. A `Running` run whose lease is
+older than `Agent:RunLeaseSeconds` (default `300`) is failed as `run_interrupted` with `CompletedAt`
+set; pending approvals for that run are rejected with the comment `Run interrupted.`, an
+`agent.run.recovered` audit event is written and `agent_runs_recovered_total` is incremented. The
+worker logs each recovery. A recovered run is failed, not resumed, so an unexecuted approved action
+is never executed twice. The lease must exceed `Agent:TimeoutSeconds`; startup validation rejects a
+lease at or below the timeout. `Queued` runs and `WaitingForApproval` runs are not stale-run
+recovered; the approval expiry sweep handles waiting runs.
+
+### Approval expiry
+
+`Agent:ApprovalExpiryHours` defaults to `72`; `0` disables expiry. On the same recovery sweep, up to
+500 pending approvals past the window are marked `Expired`; each waiting run is failed as
+`approval_expired` with `CompletedAt` set and a guardrail step is recorded. Each expiry writes one
+`agent.approval.expired` audit event and increments `agent_approvals_expired_total`. Expired
+approvals cannot be decided. When expiry is disabled, waiting runs can remain `WaitingForApproval`
+indefinitely and are not selected by `Retention:RunDays` because they have no `CompletedAt`.
+
+### Outbox retries
+
+`Worker` settings control the outbox worker: `OutboxBatchSize` (default `20`), `PollIntervalSeconds`
+(default `5`) and `OutboxMaxAttempts` (default `10`). Claimed messages have a five-minute lease. On
+failure the worker increments `Attempts`, stores `LastError` (truncated to 1024 characters) and sets
+`NextAttemptAt`. While `attempt < OutboxMaxAttempts` the delay is
+`min(300, 2^min(attempt, 8))` seconds plus up to one second of jitter. Once `attempt >= OutboxMaxAttempts`
+the delay becomes a fixed one hour and the message **continues retrying hourly forever**. There is no
+dead-letter queue, no automatic abandonment and no max-attempt alert; an administrator must find
+stuck rows by querying `outbox_messages` where `ProcessedAt` is null and inspect `Attempts`,
+`LastError` and `NextAttemptAt`. Processed rows are marked with `ProcessedAt` and are not deleted.
+
+Each failure logs the message id, type, attempt and next retry time without its payload, and emits
+`outbox_messages_total{outcome="failed",type="…"}`; a warning log is added once max attempts are
+reached. The existing `OutboxDispatchFailures` alert fires on failed dispatches in its window; it is
+not a dead-letter or max-attempt alert.
+
+### Ingestion retries and failure state
+
+`Ingestion:MaxAttempts` defaults to `5`, `RetryDelaySeconds` to `30` and `ProcessingLeaseSeconds` to
+`900`. The worker requeues `Processing` rows older than the processing lease and retries `Failed`
+rows while `Attempts < MaxAttempts`. After `Attempts >= MaxAttempts` the document stays `Failed`;
+no further automatic retry occurs. The failure log carries the document id and attempt count, a
+warning is logged when the limit is reached, and `ingestion_documents_total{outcome="failed"}` counts
+failures. Vector cleanup for a failed ingestion is enqueued as described above and retries under
+the outbox rules (hourly after max attempts).
+
+### Settings by environment
+
+Retention, recovery, expiry, outbox, ingestion and integration settings are server-side configuration
+(appsettings or environment variables, for example `Retention__RunDays` or
+`Integrations__Jira__Enabled`). They apply to the whole host/tenant deployment and cannot be set per
+tenant from the UI. Startup validation rejects invalid values for the relevant options. The
+retention defaults above are unchanged by this phase.
+
+### Unsupported governance features
+
+The following are **not implemented** and must not be represented as available:
+
+- **Legal hold / retention exceptions** — purges select by age only; there is no hold flag or
+  exclusion list for specific audit events, runs, documents or tenants.
+- **Archival** — there is no archive tier or export-before-purge workflow. Purged rows are deleted.
+  (`/Audit` filters only rows loaded on the page; it does not query an archive.)
+- **Document retention** — no scheduled document deletion or lifecycle policy exists; only manual
+  document deletion removes stored files and vectors.
+- **Dead-letter handling** — no outbox dead-letter queue, dead-letter table, discard rule or
+  max-attempt alert exists. Failed outbox messages retry hourly indefinitely after max attempts.
+- **Outbox row retention** — processed and failed outbox rows are not purged by any worker.
 
 ### Open operational decisions
 
-These policies are intentionally left for operators or product owners; the defaults above are
-unchanged:
+These policies are intentionally left for operators or product owners:
 
-- **Legal hold and retention exceptions.** Purges select by age only. Exempting specific audit
-events, documents or finished runs requires a durable hold flag and a matching purge filter;
-  there is no legal-hold feature today.
-- **Outbox dead-lettering.** Outbox messages are retried with backoff and attempts are counted, but
-  there is no automatic dead-letter queue or alert threshold. Operators should monitor outbox age
-  and attempt counts.
 - **Production `AllowedHosts`.** The shipped configuration keeps host filtering open for local
   development; restrict `AllowedHosts` in production configuration or at the ingress/reverse
-  proxy. Configurable external tools are separate: they now require a non-empty
+  proxy. Configurable external tools are separate: they require a non-empty
   `Integrations:ExternalTools:*:AllowedHosts` list.
 - **CSP hardening.** The UI policy still allows `style-src 'unsafe-inline'`; `object-src` and CSP
   reporting are not configured. Tighten these only after confirming rendered pages still work.
+
+### Verifying retention safely
+
+Do not test retention against production data. Use the unit/integration tests for purge, recovery
+and expiry behavior, or an isolated disposable environment. On a running stack, inspect worker logs
+for `Retention purge completed`/failure messages and query counts rather than deleting rows by hand:
+
+```sql
+SELECT count(*) FROM audit_events WHERE "CreatedAt" < now() - interval '365 days';
+SELECT count(*) FROM agent_runs WHERE "CompletedAt" IS NOT NULL AND "CompletedAt" < now() - interval '30 days';
+```
+
+Those counts show what the next sweep is eligible to delete; they do not change data.
 
 ## Resilience
 
@@ -244,12 +363,14 @@ Set `Agent:QueueRuns=false` for inline execution (tests and small single-replica
 ## Interrupted runs
 
 A host that dies mid-run would otherwise leave the row `Running` forever. The API hosts
-`AgentRunRecoveryWorker`, which sweeps every `Agent:RecoveryIntervalSeconds` and fails runs whose
-last save is older than `Agent:RunLeaseSeconds` as `run_interrupted`. The runner refreshes the run
+`AgentRunRecoveryWorker`, which sweeps every `Agent:RecoveryIntervalSeconds` (default `30`, first
+sweep about 10 seconds after startup) and fails runs whose last save is older than
+`Agent:RunLeaseSeconds` (default `300`) as `run_interrupted`. The runner refreshes the run
 lease periodically during long model and tool calls as well as before each call, so a live run is
-never mistaken for an abandoned one. Each recovered run
-gets one `agent.run.recovered` audit event (actor `system`, identifiers only) and is counted in
-`agent_runs_recovered_total`.
+never mistaken for an abandoned one. Each recovered run is logged as a warning, gets one
+`agent.run.recovered` audit event (actor `system`, identifiers only) and is counted in
+`agent_runs_recovered_total`. Pending approvals on the recovered run are rejected with `Run interrupted.`; a
+recovered run is not resumed.
 
 The lease must exceed `Agent:TimeoutSeconds` plus one model or tool turn; startup validation rejects
 a lease at or below the timeout. The sweep runs on every API replica, and the store transition is
@@ -350,6 +471,10 @@ as `approval_expired`, and one `agent.approval.expired` audit event is written p
 store transition is conditional, so replicas cannot retire the same approval twice, and the runner
 re-checks expiry on resume, so a decision that races the sweep still cannot execute.
 
+The sweep retires up to 500 expired approvals per pass. If `Agent:ApprovalExpiryHours=0`, expiry is
+disabled and no approval is retired automatically; waiting runs keep `CompletedAt = null` and are not
+collected by run retention. Expiry writes a warning log for each retired approval.
+
 `agent_approvals_pending_age_seconds` is the age of the oldest pending approval. Two alerts read it,
 because a backlog and a broken sweep look different: `AgentApprovalPendingForADay` is a warning above
 24 hours (the approval is still actionable, so approvers are not deciding or the notification path is
@@ -386,9 +511,42 @@ The `Integrations` section is disabled by default. When enabled:
 | `Integrations:ExternalTools` | Registers read-only GET tools; each tool requires a non-empty `AllowedHosts` list and declared arguments |
 
 Outbound calls are not retried by the resilience pipeline (a retried POST would duplicate a ticket);
-failures are recorded in `agent_integration_calls_total{outcome="failed"}` and do not fail the run.
-The shared client disables automatic redirects (and cookies), so a 3xx response fails the call
-instead of following it to another host. Response bodies are read with the shared 1 MiB cap.
+failures do not fail the run unless the caller reports the result as unavailable. The shared client
+disables automatic redirects (and cookies), so a 3xx response fails the call instead of following it
+to another host. Response bodies are read with the shared 1 MiB cap.
+
+### Outbound integration status
+
+Administrators can distinguish disabled from enabled-but-unavailable from existing surfaces:
+
+- **Disabled:** the startup log shows `Jira=False`, `TicketWebhook=False`, etc., and
+  `agent_integration_enabled{provider="…"}` is `0` on `/metrics`. Disabled providers report
+  "not enabled" in incident context; they do not log failed calls and are not part of readiness.
+- **Enabled but failing:** `agent_integration_enabled{provider="…"}` is `1` and
+  `agent_integration_calls_total{provider,operation,outcome="failed",reason="…"}` or a warning log
+  shows the cause:
+  - `http_error` — non-success HTTP status (the status code is in the warning log);
+  - `timeout` — the configured per-call timeout expired;
+  - `unavailable` — connection failure or DNS/transport error;
+  - `invalid_response` — malformed JSON or missing required response shape;
+  - `response_too_large` — body exceeded the shared 1 MiB cap;
+  - `redirect` — a 3xx response was refused and not followed;
+  - `limit_reached` — a configured list limit truncated the result. Successful reads keep
+    `outcome="succeeded"` with this reason and log `reached configured limit`;
+  - `error` — other publisher failures.
+
+Provider values for call metrics are `jira`, `webhook`, `health`, `logs`, `ticketing`, `telemetry`,
+`kubernetes`, and each configured external tool's `Name` (operation `read`). `agent_integration_enabled`
+uses `external_tools` for the external-tool set instead of individual tool names. Warning logs carry
+provider, operation, reason and status only; they do not contain URLs, tokens, response bodies,
+goals or tool arguments. List limit warnings name the setting: `MaxTickets`, `MaxSignals`, `MaxLines`
+or `MaxDeployments`; `kubernetes` scale ready checks also warn `MaxReplicas` when a requested count is
+rejected before any call.
+
+For Jira/webhook publishing, the call metric's `reason` is the publisher's classified result (`ok`,
+`http_error`, `timeout`, `unavailable`, `invalid_response`, `response_too_large`, or `error`), and
+the publisher warning log carries the same reason. The health probe now logs failures as warnings
+and records failed calls; a failed live probe falls back to the service catalog as before.
 
 ### Kubernetes adapter
 
@@ -405,8 +563,11 @@ instead of following it to another host. Response bodies are read with the share
 Set `BaseUrl`, `Namespace`, optional bearer `Token`, `TimeoutSeconds`, `MaxReplicas` and
 `MaxDeployments`. Startup validation rejects an enabled adapter without an absolute URL, a valid
 namespace, timeout or bounds. When the API is unavailable, the tools return a failed result
-instead of inventing deployment state, and the metric tag `provider="kubernetes"` carries the
-`list` or `scale` operation.
+instead of inventing deployment state, and `agent_integration_calls_total{provider="kubernetes"}`
+carries the `list` or `scale` operation, `outcome` and `reason`. `get_recent_deployments` also warns
+when `MaxDeployments` truncates the result; `scale_deployment` warns when `MaxReplicas` rejects a
+request before a call. An accepted scale response whose replica count cannot be read is warned as
+`could not be verified` while the call remains successful.
 
 ### Log reader and incident context
 
@@ -422,9 +583,10 @@ model.
 `TimeoutSeconds` and `MaxLines` (30 by default); each line is trimmed and the count is bounded.
 The response body is read with a shared 1 MiB byte cap before parsing; an oversized body is treated
 as unavailable. When the endpoint fails, times out, returns an oversized body or returns another
-shape, the section reports logs as unavailable and the metric `provider="logs"` records the failed
-read. The reader is read-only, is
-not retried, and registers no extra tool.
+shape, the section reports logs as unavailable and `agent_integration_calls_total{provider="logs",operation="read"}`
+records the failed read with `reason` (`http_error`, `timeout`, `unavailable`, `invalid_response` or
+`response_too_large`). Reaching `MaxLines` logs a limit warning and records `limit_reached`. The reader
+is read-only, is not retried, and registers no extra tool.
 
 ### Ticketing and telemetry adapters
 
@@ -534,7 +696,8 @@ retried by the resilience pipeline.
   malformed JSON or missing reference is treated as unavailable. `get_incident_context` prints `Open incidents: ticketing is unavailable; no ticket
   data was read.` and never falls back to local rows. A failed create returns a failed tool result
   with no local ticket and no invented reference. Metrics record `provider="ticketing"` with
-  `operation="list"` or `operation="create"` and outcome.
+  `operation="list"` or `operation="create"`, `outcome` and `reason`; reaching `MaxTickets` logs a
+  limit warning and records `limit_reached` with `outcome="succeeded"`.
 
 `create_incident_ticket` always requires human approval, independent of ticketing configuration. A
 policy rule can set `Action: "disable"` for `create_incident_ticket` in stricter environments; there
@@ -597,7 +760,8 @@ section as `Telemetry (source: telemetry):` with one line per signal, or
 oversized body (over the shared 1 MiB response cap), malformed response or missing `signals` array. An empty array is reported as `none reported`, not as
 healthy. The token needs read-only access to the metrics, alerts or events endpoint. When disabled,
 the section says `Telemetry: telemetry collection is not enabled.` Metrics record
-`provider="telemetry"`, `operation="read"` and outcome.
+`provider="telemetry"`, `operation="read"`, `outcome` and `reason`; reaching `MaxSignals` logs a limit
+warning and records `limit_reached` with `outcome="succeeded"`.
 
 The whole incident context observation is capped before it reaches the model, so large ticket or
 signal responses cannot exceed the `Agent:MaxObservationChars` budget.

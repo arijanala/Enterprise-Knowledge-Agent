@@ -34,24 +34,38 @@ public sealed class HttpServiceHealthProbe(
         {
             var url = $"{settings.BaseUrl.TrimEnd('/')}/{Uri.EscapeDataString(service)}";
             using var response = await client.GetAsync(url, timeout.Token);
-            if (!response.IsSuccessStatusCode) return null;
+            if (!response.IsSuccessStatusCode)
+            {
+                IntegrationObservability.LogFailure(
+                    logger, "health", "probe", IntegrationReasons.HttpError, (int)response.StatusCode);
+                IntegrationObservability.Record("health", "probe", false, IntegrationReasons.HttpError);
+                return null;
+            }
 
             using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
                 response, IntegrationLimits.MaxResponseBytes, timeout.Token));
             var root = document.RootElement;
             if (root.ValueKind != JsonValueKind.Object ||
                 !root.TryGetProperty("status", out var status) || status.ValueKind != JsonValueKind.String)
+            {
+                IntegrationObservability.LogFailure(
+                    logger, "health", "probe", IntegrationReasons.InvalidResponse);
+                IntegrationObservability.Record("health", "probe", false, IntegrationReasons.InvalidResponse);
                 return null;
+            }
 
             var summary = root.TryGetProperty("summary", out var value) && value.ValueKind == JsonValueKind.String
                 ? value.GetString() ?? ""
                 : "";
+            IntegrationObservability.Record("health", "probe", true, IntegrationReasons.Ok);
             return new ServiceHealth(tenantId, service, status.GetString() ?? "unknown",
                 summary, clock.GetUtcNow(), Dependencies: ReadDependencies(root));
         }
         catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or JsonException or ResponseTooLargeException)
         {
-            logger.LogDebug("Health probe for {Service} unavailable: {ErrorType}", service, ex.GetType().Name);
+            var reason = IntegrationObservability.Classify(ex);
+            IntegrationObservability.LogFailure(logger, "health", "probe", reason);
+            IntegrationObservability.Record("health", "probe", false, reason);
             return null;
         }
     }

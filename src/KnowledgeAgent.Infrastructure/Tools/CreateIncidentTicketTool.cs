@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using System.Text;
 using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Application.Integrations;
+using KnowledgeAgent.Infrastructure.Integrations;
 
 namespace KnowledgeAgent.Infrastructure.Tools;
 
@@ -74,16 +74,15 @@ public sealed class CreateIncidentTicketTool(
             {
                 throw;
             }
-            catch (Exception)
+            catch (Exception ex)
             {
-                published = TicketPublishResult.Failed("publisher failed");
+                published = TicketPublishResult.Failed(
+                    "publisher failed", IntegrationObservability.Classify(ex));
             }
 
-            AgentTelemetry.IntegrationCalls.Add(1, new TagList
-            {
-                { "provider", publisher.Name },
-                { "outcome", published.Succeeded ? "succeeded" : "failed" }
-            });
+            IntegrationObservability.Record(
+                publisher.Name, "publish", published.Succeeded,
+                published.Reason ?? (published.Succeeded ? IntegrationReasons.Ok : IntegrationReasons.Error));
             builder.Append(published.Succeeded
                 ? published.Reference is null
                     ? $"; synced to {publisher.Name}"
