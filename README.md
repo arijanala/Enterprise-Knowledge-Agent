@@ -9,37 +9,128 @@ at a human approval gate before any privileged action.
 > Reference implementation for a portfolio, not a production deployment. The privileged actions are
 > simulated; see [What is simulated](#what-is-simulated).
 
-## What it demonstrates
+The default demo runs the UI, API, worker and infrastructure in Docker. The API container runs the
+OpenCode CLI, which calls a free hosted model over the internet; the provider can rate-limit or
+change its free-model availability. For development, the API, UI and worker can run on the host
+while their dependencies stay in Docker. The optional kind demo runs its Kubernetes node in Docker.
 
-| Capability | Where |
+## Quick start
+
+Requires Docker with Docker Compose v2. The default container demo uses the free
+`opencode/big-pickle` model already configured in Compose, so no account, API key, paid plan or
+.NET SDK is needed for it. It is hosted and needs internet access; free-model availability and
+provider rate limits can change.
+
+From the repository root:
+
+```powershell
+.\run.ps1
+```
+
+On macOS or Linux, or without PowerShell, run the same stack with Compose:
+
+```bash
+docker compose -f infrastructure/docker-compose.yml --profile app up -d --build
+```
+
+| Service | URL |
 | --- | --- |
-| Bounded plan → act → observe loop | `Application/Agent/AgentRunner.cs` |
-| Tool calling with a validated registry | `Application/Agent/ToolRegistry.cs`, `Infrastructure/Tools/` |
-| Durable trajectory (run + ordered steps) | `agent_runs`, `agent_steps` |
-| Human-in-the-loop approval for privileged tools | `agent_approvals`, `POST /api/agent/runs/{id}/approvals/{approvalId}` |
-| Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
-| Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
-| Configurable approval rules by tool and environment (disable, replica, scale-up and deployment limits) | `Application/Agent/ApprovalRules.cs`, `Agent:ApprovalRules`, `Agent:ApprovalEnvironment` |
-| Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
-| Team workspace: share a run read-only with your own teams (groups) | `agent_runs.SharedGroups`, `PUT /api/agent/runs/{id}/share`, UI `/Team` |
-| Guardrails against a confused or hostile model | unknown tool, allow-list, required args, step/time budgets, invalid JSON |
-| Tenant and per-user isolation of runs | claim-derived `AccessScope`, store queries |
-| Deterministic trajectory evaluation in CI | `tests/KnowledgeAgent.EvaluationTests` |
-| Agent metrics, backlog gauges and run/tool spans | `Application/Agent/AgentTelemetry.cs`, Grafana dashboard `knowledge-agent-agent` |
-| Optional Microsoft Agent Framework planning runtime | `Infrastructure/AgentFramework/`, `Agent:UseAgentFramework` |
-| Read-only specialists and parallel read-only tool calls | `Application/Agent/SubAgentCatalog.cs`, `AgentRunner` |
-| Durable run queue and server-sent timeline | `IAgentRunQueue`, `QueuedAgentRunWorker`, `GET /api/agent/runs/{id}/events` |
-| Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
-| Incident queue visible outside a run transcript | local `incident_tickets` or external ticketing, `GET /api/incidents` (explicit source and status), UI `/Incidents` |
-| Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
-| Outbound integrations: Jira, webhook, live health probe, log reader, ticketing, telemetry, configured HTTP tools | `Infrastructure/Integrations/` |
-| Incident context snapshot: health with dependencies, open tickets, telemetry signals, deployments and logs | `Infrastructure/Tools/GetIncidentContextTool.cs`, `Infrastructure/Integrations/HttpLogReader.cs` |
-| Real ticketing adapter: read open tickets for context and create one only after approval | `Infrastructure/Integrations/HttpTicketClient.cs`, `Integrations:Ticketing` |
-| Read-only telemetry signals (metrics, alerts, events) with explicit source and availability | `Infrastructure/Integrations/HttpTelemetryReader.cs`, `Integrations:Telemetry` |
-| Real read-only Kubernetes deployment lookup and one bounded scale action behind approval | `Infrastructure/Integrations/KubernetesWorkloadClient.cs`, tools `get_recent_deployments` / `scale_deployment` |
-| Live sample-service health and deployment context with source, freshness and explicit degraded/stale/unavailable states | `Infrastructure/Integrations/HttpServiceHealthProbe.cs`, tools `get_service_health` / `get_incident_context` |
-| Bounded model recovery and explicit action outcome on failure | `Application/Agent/AgentRunner.cs`, `ActionOutcome` steps, `model_unavailable` / `model_invalid_response` |
-| Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
+| UI | `http://localhost:3101` |
+| API | `http://localhost:6224` (Swagger in Development) |
+| Worker | `http://localhost:6225` (health and metrics only) |
+| Keycloak | `http://localhost:8180` (realm `knowledge-agent`) |
+| PostgreSQL | `localhost:5433` |
+| Qdrant | `http://localhost:6433` |
+| Embeddings (TEI) | `http://localhost:8097` |
+| Prometheus / Grafana | `http://localhost:9190` / `http://localhost:3100` |
+
+Check the stack after starting (the first run builds images and fetches the embedding model; the
+four seeded runbooks become `Ready` on `/Documents` shortly after the worker starts):
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app ps
+curl.exe -s http://localhost:6224/health/ready
+curl.exe -s http://localhost:6225/health/ready
+curl.exe -s http://localhost:3101/health/live
+```
+
+Expect the API to report `postgres`, `qdrant`, `embedding` and `opencode` Healthy; the worker to
+report `postgres`, `qdrant` and `embedding` Healthy; and the UI to report `Healthy`. The Keycloak
+discovery document at `http://localhost:8180/realms/knowledge-agent/.well-known/openid-configuration`
+also confirms Keycloak is ready.
+
+Demo users (passwords equal usernames, development only): `alice` (employee, engineering),
+`bob` (employee, hr), `admin` (administrator), `tenant-b-alice` (employee in `tenant-b`).
+
+Two different accounts are both named `admin`; they are not interchangeable:
+
+| Where | Username | Password |
+| --- | --- | --- |
+| Keycloak admin console, `http://localhost:8180/admin/master/console/` (`master` realm) | `admin` | `local-development-only` |
+| Application sign-in through the UI, `http://localhost:3101` (`knowledge-agent` realm) | `admin` | `admin` |
+
+The console account is the bootstrap admin and is created as a *temporary* admin, so its first login
+asks for a new password. That change lives in the `keycloak-data` volume and therefore survives
+restarts; the application users are imported from the realm file and have no such step.
+
+Host mode (requires the .NET 10 SDK and the OpenCode CLI installed locally; the helper resolves
+`opencode` on `PATH` or `-OpenCodeExecutable`):
+
+```powershell
+.\run.ps1 -Local -OpenCodeModel "opencode/big-pickle"
+```
+
+### Model choice
+
+The API image includes the pinned OpenCode CLI. Compose sets `OPENCODE_MODEL` to
+`opencode/big-pickle` by default; it is a built-in free model and needs no account, key or paid plan,
+only outbound network access. To list the free models this CLI build offers:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app exec api opencode models
+```
+
+Select a different model in one of these ways:
+
+- With the helper script, pass `-OpenCodeModel`, or set `OPENCODE_MODEL` in your shell:
+
+  ```powershell
+  .\run.ps1 -SkipBuild -OpenCodeModel "opencode/deepseek-v4.1-flash-free"
+  ```
+- With Docker Compose directly, copy `infrastructure/.env.example` to `infrastructure/.env` and set
+  `OPENCODE_MODEL` there, then run `docker compose -f infrastructure/docker-compose.yml --profile app up -d`.
+- Host mode uses `OpenCode__Model` (or the same `-OpenCodeModel` parameter).
+
+The built-in free models are hosted, so they need internet access. For fully offline inference,
+configure a local provider in OpenCode (its configuration lives in the `opencode-config` volume)
+and set the model id to that provider/model. `/health/ready` checks that the OpenCode CLI starts and
+a model is configured, not that the provider answers. A provider failure is retried with a bounded
+number of attempts (`Agent:MaxModelCallAttempts`, default 2) and then fails the run as
+`model_unavailable`; malformed model output gets a bounded number of correction turns
+(`Agent:MaxMalformedResponseRetries`, default 2) and then fails as `model_invalid_response`. A
+failure never retries an approved action.
+
+Healthchecks probe the *container* port. The API, worker and UI listen on `8080` inside their
+containers, while `6224`, `6225` and `3101` are published host ports, so the probes and the Dockerfile
+`HEALTHCHECK` lines use `http://localhost:8080/health/live`; `8180` is Keycloak's published port and
+answers nothing inside the application containers. A healthcheck aimed at the wrong port marks a
+healthy API `unhealthy`, and because the worker and UI wait for `service_healthy` the stack aborts
+with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
+`docker compose -f infrastructure/docker-compose.yml --profile app ps`.
+
+### Stop and reset
+
+State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Redis, Grafana,
+Prometheus, OpenCode and Keycloak.
+
+| Action | Helper script | What happens to data |
+| --- | --- | --- |
+| Stop, keep data | `.\run.ps1 -Stop` | Containers and network are removed; all volumes stay. Runs, uploaded documents, the realm and any console password change are still there on the next start. |
+| Reset to clean install | `.\run.ps1 -Stop -RemoveVolumes` | Containers and every stack volume are deleted. The next start migrates, re-seeds the runbooks and re-imports the realm with the credentials above. |
+
+Manual Compose equivalents: `docker compose -f infrastructure/docker-compose.yml --profile app down`
+stops and keeps volumes; add `--volumes` to delete them. `--volumes` permanently removes the demo
+data, so use it only when you want a clean install.
 
 ## The scenario
 
@@ -80,6 +171,95 @@ the run timeline.
 Optional integrations (Jira, webhooks, Kubernetes, ticketing, telemetry, logs and live health
 probes) stay disabled by default, so this flow uses only the local services and the local ticket
 store.
+
+## How a run works
+
+```mermaid
+sequenceDiagram
+    actor Engineer
+    participant UI
+    participant API
+    participant Agent
+    participant Model as OpenCode CLI
+    participant Admin
+    participant Store as PostgreSQL
+
+    Engineer->>UI: Submit an operations goal
+    UI->>API: Start run
+    API->>Store: Persist queued run and caller scope
+    API->>Agent: Plan and execute read-only calls
+    Agent->>Model: Request one structured decision
+    Model-->>Agent: Tool call or answer
+    Agent->>Store: Persist steps and observations
+    Agent-->>API: Privileged action needs approval
+    API-->>UI: WaitingForApproval with exact call and evidence
+    Admin->>UI: Approve or reject as a different user
+    UI->>API: Record decision
+    API->>Store: Re-check current policy and queue resume
+    API->>Agent: Resume approved call once
+    Agent->>Store: Persist action outcome and final run state
+    UI->>API: Replay durable timeline
+```
+
+The API enforces the approval gate and current policy. The timeline records what the agent
+observed, what the administrator decided, and whether an action executed.
+## Architecture
+
+```mermaid
+flowchart LR
+    Browser[Browser] -->|Cookie session| UI[Razor Pages UI]
+    UI -->|Bearer JWT| API[ASP.NET Core API]
+    API --> Runner[Agent runner]
+    Runner -->|Subprocess in API container| CLI[OpenCode CLI]
+    CLI -->|Internet: free hosted model| Model[OpenCode model]
+    Runner --> Tools[Validated tools]
+    Tools --> PG[(PostgreSQL)]
+    Tools --> Qdrant[(Qdrant: tenant and ACL filtered)]
+    Tools --> K8s[Optional local kind API]
+    Worker[Background worker] --> PG
+    Worker --> Qdrant
+    Worker --> TEI[Embeddings service]
+    API --> TEI
+    K8s -. optional overlay .-> API
+```
+
+The model boundary is **text only**. The loop asks for one JSON action per turn and parses it
+locally. The OpenCode CLI runs inside the API container in the Docker setup; inference uses a free
+hosted model and needs internet access. The host-development setup runs the API, UI, and worker
+locally while their infrastructure dependencies stay in Docker. The optional kind cluster also
+runs on Docker and is enabled through its overlay.
+
+## What it demonstrates
+
+| Capability | Where |
+| --- | --- |
+| Bounded plan → act → observe loop | `Application/Agent/AgentRunner.cs` |
+| Tool calling with a validated registry | `Application/Agent/ToolRegistry.cs`, `Infrastructure/Tools/` |
+| Durable trajectory (run + ordered steps) | `agent_runs`, `agent_steps` |
+| Human-in-the-loop approval for privileged tools | `agent_approvals`, `POST /api/agent/runs/{id}/approvals/{approvalId}` |
+| Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
+| Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
+| Configurable approval rules by tool and environment (disable, replica, scale-up and deployment limits) | `Application/Agent/ApprovalRules.cs`, `Agent:ApprovalRules`, `Agent:ApprovalEnvironment` |
+| Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
+| Team workspace: share a run read-only with your own teams (groups) | `agent_runs.SharedGroups`, `PUT /api/agent/runs/{id}/share`, UI `/Team` |
+| Guardrails against a confused or hostile model | unknown tool, allow-list, required args, step/time budgets, invalid JSON |
+| Tenant and per-user isolation of runs | claim-derived `AccessScope`, store queries |
+| Deterministic trajectory evaluation in CI | `tests/KnowledgeAgent.EvaluationTests` |
+| Agent metrics, backlog gauges and run/tool spans | `Application/Agent/AgentTelemetry.cs`, Grafana dashboard `knowledge-agent-agent` |
+| Optional Microsoft Agent Framework planning runtime | `Infrastructure/AgentFramework/`, `Agent:UseAgentFramework` |
+| Read-only specialists and parallel read-only tool calls | `Application/Agent/SubAgentCatalog.cs`, `AgentRunner` |
+| Durable run queue and server-sent timeline | `IAgentRunQueue`, `QueuedAgentRunWorker`, `GET /api/agent/runs/{id}/events` |
+| Document management: upload, grants, delete | `/api/admin/documents`, UI `/Documents` |
+| Incident queue visible outside a run transcript | local `incident_tickets` or external ticketing, `GET /api/incidents` (explicit source and status), UI `/Incidents` |
+| Service catalog with status and last restart | `service_health`, `GET /api/services`, UI `/Services` |
+| Outbound integrations: Jira, webhook, live health probe, log reader, ticketing, telemetry, configured HTTP tools | `Infrastructure/Integrations/` |
+| Incident context snapshot: health with dependencies, open tickets, telemetry signals, deployments and logs | `Infrastructure/Tools/GetIncidentContextTool.cs`, `Infrastructure/Integrations/HttpLogReader.cs` |
+| Real ticketing adapter: read open tickets for context and create one only after approval | `Infrastructure/Integrations/HttpTicketClient.cs`, `Integrations:Ticketing` |
+| Read-only telemetry signals (metrics, alerts, events) with explicit source and availability | `Infrastructure/Integrations/HttpTelemetryReader.cs`, `Integrations:Telemetry` |
+| Real read-only Kubernetes deployment lookup and one bounded scale action behind approval | `Infrastructure/Integrations/KubernetesWorkloadClient.cs`, tools `get_recent_deployments` / `scale_deployment` |
+| Live sample-service health and deployment context with source, freshness and explicit degraded/stale/unavailable states | `Infrastructure/Integrations/HttpServiceHealthProbe.cs`, tools `get_service_health` / `get_incident_context` |
+| Bounded model recovery and explicit action outcome on failure | `Application/Agent/AgentRunner.cs`, `ActionOutcome` steps, `model_unavailable` / `model_invalid_response` |
+| Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
 ## Optional local Kubernetes demo
 
@@ -198,29 +378,6 @@ next step —
 a rejection or a policy change before execution leaves no ticket behind. See
 [docs/runbook.md](docs/runbook.md) for the walkthrough.
 
-## Architecture
-
-```
-Browser ──cookie──> UI (Razor Pages) ──Bearer JWT──> API (ASP.NET Core)
-                                                      │
-                                                      ├──> AgentRunner ──> IAgentModel (OpenCode CLI / any text model)
-                                                      │        │
-                                                      │        └──> tools ──> runbook search, service health,
-                                                      │                       incident tickets, restart (approval)
-                                                      │
-                                                      ├──> PostgreSQL  (runs, steps, approvals, services, tickets,
-                                                      │                 documents, grants, audit)
-                                                      ├──> Qdrant      (runbook chunks, tenant + ACL filtered)
-                                                      └──> TEI/BGE     (embeddings)
-
-Worker ──> PostgreSQL (ingestion queue, outbox, retention)
-```
-
-The model boundary is **text only**. The loop asks for one JSON action per turn and parses it
-locally, so the same code works with the OpenCode CLI, a local OpenAI-compatible server, or a
-scripted model in tests. The native loop is the default and stays inspectable; Microsoft Agent
-Framework can be enabled as the planning runtime without moving the approval gate out of the runner.
-
 ## Projects
 
 | Project | Responsibility |
@@ -231,123 +388,6 @@ Framework can be enabled as the planning runtime without moving the approval gat
 | `KnowledgeAgent.Api` | JWT auth, claim-derived scope, agent/runbook/admin endpoints, rate limits, health, metrics. |
 | `KnowledgeAgent.Worker` | Ingestion and outbox workers, retention. |
 | `KnowledgeAgent.Ui` | Razor Pages: workspace, run timeline, approval inbox, OIDC sign-in. |
-
-## Quick start
-
-Requires Docker with Docker Compose v2. The default container demo uses the free
-`opencode/big-pickle` model already configured in Compose, so no account, API key, paid plan or
-.NET SDK is needed for it.
-
-From the repository root:
-
-```powershell
-.\run.ps1
-```
-
-On macOS or Linux, or without PowerShell, run the same stack with Compose:
-
-```bash
-docker compose -f infrastructure/docker-compose.yml --profile app up -d --build
-```
-
-| Service | URL |
-| --- | --- |
-| UI | `http://localhost:3101` |
-| API | `http://localhost:6224` (Swagger in Development) |
-| Worker | `http://localhost:6225` (health and metrics only) |
-| Keycloak | `http://localhost:8180` (realm `knowledge-agent`) |
-| PostgreSQL | `localhost:5433` |
-| Qdrant | `http://localhost:6433` |
-| Embeddings (TEI) | `http://localhost:8097` |
-| Prometheus / Grafana | `http://localhost:9190` / `http://localhost:3100` |
-
-Check the stack after starting (the first run builds images and fetches the embedding model; the
-four seeded runbooks become `Ready` on `/Documents` shortly after the worker starts):
-
-```powershell
-docker compose -f infrastructure/docker-compose.yml --profile app ps
-curl.exe -s http://localhost:6224/health/ready
-curl.exe -s http://localhost:6225/health/ready
-curl.exe -s http://localhost:3101/health/live
-```
-
-Expect the API to report `postgres`, `qdrant`, `embedding` and `opencode` Healthy; the worker to
-report `postgres`, `qdrant` and `embedding` Healthy; and the UI to report `Healthy`. The Keycloak
-discovery document at `http://localhost:8180/realms/knowledge-agent/.well-known/openid-configuration`
-also confirms Keycloak is ready.
-
-Demo users (passwords equal usernames, development only): `alice` (employee, engineering),
-`bob` (employee, hr), `admin` (administrator), `tenant-b-alice` (employee in `tenant-b`).
-
-Two different accounts are both named `admin`; they are not interchangeable:
-
-| Where | Username | Password |
-| --- | --- | --- |
-| Keycloak admin console, `http://localhost:8180/admin/master/console/` (`master` realm) | `admin` | `local-development-only` |
-| Application sign-in through the UI, `http://localhost:3101` (`knowledge-agent` realm) | `admin` | `admin` |
-
-The console account is the bootstrap admin and is created as a *temporary* admin, so its first login
-asks for a new password. That change lives in the `keycloak-data` volume and therefore survives
-restarts; the application users are imported from the realm file and have no such step.
-
-Host mode (requires the .NET 10 SDK and the OpenCode CLI installed locally; the helper resolves
-`opencode` on `PATH` or `-OpenCodeExecutable`):
-
-```powershell
-.\run.ps1 -Local -OpenCodeModel "opencode/big-pickle"
-```
-
-### Model choice
-
-The API image includes the pinned OpenCode CLI. Compose sets `OPENCODE_MODEL` to
-`opencode/big-pickle` by default; it is a built-in free model and needs no account, key or paid plan,
-only outbound network access. To list the free models this CLI build offers:
-
-```powershell
-docker compose -f infrastructure/docker-compose.yml --profile app exec api opencode models
-```
-
-Select a different model in one of these ways:
-
-- With the helper script, pass `-OpenCodeModel`, or set `OPENCODE_MODEL` in your shell:
-
-  ```powershell
-  .\run.ps1 -SkipBuild -OpenCodeModel "opencode/deepseek-v4.1-flash-free"
-  ```
-- With Docker Compose directly, copy `infrastructure/.env.example` to `infrastructure/.env` and set
-  `OPENCODE_MODEL` there, then run `docker compose -f infrastructure/docker-compose.yml --profile app up -d`.
-- Host mode uses `OpenCode__Model` (or the same `-OpenCodeModel` parameter).
-
-The built-in free models are hosted, so they need internet access. For fully offline inference,
-configure a local provider in OpenCode (its configuration lives in the `opencode-config` volume)
-and set the model id to that provider/model. `/health/ready` checks that the OpenCode CLI starts and
-a model is configured, not that the provider answers. A provider failure is retried with a bounded
-number of attempts (`Agent:MaxModelCallAttempts`, default 2) and then fails the run as
-`model_unavailable`; malformed model output gets a bounded number of correction turns
-(`Agent:MaxMalformedResponseRetries`, default 2) and then fails as `model_invalid_response`. A
-failure never retries an approved action.
-
-Healthchecks probe the *container* port. The API, worker and UI listen on `8080` inside their
-containers, while `6224`, `6225` and `3101` are published host ports, so the probes and the Dockerfile
-`HEALTHCHECK` lines use `http://localhost:8080/health/live`; `8180` is Keycloak's published port and
-answers nothing inside the application containers. A healthcheck aimed at the wrong port marks a
-healthy API `unhealthy`, and because the worker and UI wait for `service_healthy` the stack aborts
-with `dependency failed to start: container knowledge-agent-api-1 is unhealthy`. Check the state with
-`docker compose -f infrastructure/docker-compose.yml --profile app ps`.
-
-### Stop and reset
-
-State is kept in named Docker volumes: PostgreSQL, Qdrant, uploaded documents, Redis, Grafana,
-Prometheus, OpenCode and Keycloak.
-
-| Action | Helper script | What happens to data |
-| --- | --- | --- |
-| Stop, keep data | `.\run.ps1 -Stop` | Containers and network are removed; all volumes stay. Runs, uploaded documents, the realm and any console password change are still there on the next start. |
-| Reset to clean install | `.\run.ps1 -Stop -RemoveVolumes` | Containers and every stack volume are deleted. The next start migrates, re-seeds the runbooks and re-imports the realm with the credentials above. |
-
-Manual Compose equivalents: `docker compose -f infrastructure/docker-compose.yml --profile app down`
-stops and keeps volumes; add `--volumes` to delete them. `--volumes` permanently removes the demo
-data, so use it only when you want a clean install.
 
 ## API
 
