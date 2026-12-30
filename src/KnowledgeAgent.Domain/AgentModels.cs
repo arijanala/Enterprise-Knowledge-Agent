@@ -10,6 +10,18 @@ public enum AgentStepKind { Thought, ToolCall, Observation, Answer, Guardrail, A
 // Expired and Denied are terminal and, like Rejected, are never executed.
 public enum ApprovalDecision { Pending, Approved, Rejected, Expired, Denied }
 
+// Values are persisted as integers, so new states are appended rather than inserted.
+// DispatchStarted is never reset to ApprovedNotStarted: a crash after dispatch keeps the operation
+// claimed, and recovery can only conclude it as ConfirmedSuccess, KnownFailure or OutcomeUnknown.
+public enum ActionExecutionState
+{
+    ApprovedNotStarted,
+    DispatchStarted,
+    ConfirmedSuccess,
+    KnownFailure,
+    OutcomeUnknown
+}
+
 /// <summary>
 /// One bounded attempt to reach a goal. A run is tenant-scoped and always attributable to the user
 /// who started it; steps and approvals hang off it and are deleted with it.
@@ -89,6 +101,46 @@ public sealed record ApprovalRequest(
     /// executed while the tool still has the same name, approval requirement and allow-list state.
     /// </summary>
     string? PolicyFingerprint = null);
+
+/// <summary>
+/// Read-only evidence collected after an ambiguous write. StateObserved means the target state
+/// could be read; RequestedStateObserved means the requested desired state was seen, which does
+/// not by itself prove the original call succeeded. Ready state stays separate from desired state.
+/// </summary>
+public sealed record ActionReconciliationEvidence(
+    bool StateObserved,
+    bool? RequestedStateObserved,
+    string Summary,
+    string Source,
+    DateTimeOffset ObservedAt,
+    int? DesiredReplicas = null,
+    int? ReadyReplicas = null);
+
+/// <summary>
+/// Durable record of one approved privileged operation. Its Id is the stable operation ID and is
+/// bound to the run, approval, tool, exact arguments/hash and policy fingerprint. It is created
+/// before dispatch, claimed atomically, and never returned to ApprovedNotStarted after dispatch.
+/// </summary>
+public sealed record ActionRecord(
+    Guid Id,
+    Guid RunId,
+    string TenantId,
+    Guid ApprovalId,
+    string ToolName,
+    string Arguments,
+    string ArgumentsHash,
+    string PolicyFingerprint,
+    ActionExecutionState State,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? UpdatedAt = null,
+    DateTimeOffset? DispatchStartedAt = null,
+    DateTimeOffset? CompletedAt = null,
+    string? ResultSummary = null,
+    ActionReconciliationEvidence? Reconciliation = null)
+{
+    /// <summary>Stable operation identifier used for idempotency headers when a target supports them.</summary>
+    public string OperationId => Id.ToString("D");
+}
 
 public sealed record ServiceHealth(
     string TenantId,

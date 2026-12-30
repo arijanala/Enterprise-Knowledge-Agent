@@ -393,6 +393,161 @@ public sealed class PostgresAgentRunStoreTests
         }
     }
 
+    [Fact]
+    public async Task DurableActionIntentIsClaimedOnceAndNeverResetAfterDispatchInPostgres()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        var tenant = $"tenant-pg-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var runId = Guid.NewGuid();
+        var approvalId = Guid.NewGuid();
+        var actionId = Guid.NewGuid();
+        const string fingerprint = "fp-pg-action";
+        const string arguments = """{"replicas":"3","service":"payments-api"}""";
+        try
+        {
+            await store.SaveRunAsync(new AgentRun(runId, tenant, "alice", "scale payments-api",
+                AgentRunStatus.WaitingForApproval, StepsUsed: 1, MaxSteps: 8, CreatedAt: now, UpdatedAt: now), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(approvalId, runId, tenant,
+                "scale_deployment", "hash", arguments, "alice", ApprovalDecision.Pending, now), default);
+            Assert.True(await store.TryDecideApprovalAsync(approvalId, tenant, ApprovalDecision.Approved,
+                "admin", now.AddSeconds(1), "ok", fingerprint, default));
+
+            var intent = new ActionRecord(actionId, runId, tenant, approvalId, "scale_deployment", arguments,
+                "hash", fingerprint, ActionExecutionState.ApprovedNotStarted, now.AddSeconds(2),
+                UpdatedAt: now.AddSeconds(2));
+            Assert.Equal(actionId, (await store.EnsureActionAsync(intent, default)).Id);
+            var duplicate = await new FreshStore(connection).EnsureActionAsync(
+                intent with { Id = Guid.NewGuid(), CreatedAt = now.AddSeconds(2) }, default);
+            Assert.Equal(actionId, duplicate.Id);
+
+            // Concurrent workers race to claim one approved operation. Exactly one may dispatch.
+            var attempts = Enumerable.Range(0, 8)
+                .Select(_ => new FreshStore(connection).TryClaimActionAsync(
+                    actionId, tenant, fingerprint, now.AddSeconds(3), default))
+                .ToArray();
+            var claims = await Task.WhenAll(attempts);
+            Assert.Equal(1, claims.Count(claim => claim is not null));
+
+            var stored = Assert.Single(await store.ListActionsAsync(runId, default));
+            Assert.Equal(ActionExecutionState.DispatchStarted, stored.State);
+            Assert.NotNull(stored.DispatchStartedAt);
+            var approval = await store.GetApprovalAsync(approvalId, tenant, default);
+            Assert.NotNull(approval!.ExecutedAt);
+
+            // A late claim loses. Re-ensuring the intent returns the durable claimed record and
+            // never writes ApprovedNotStarted back; closing an unstarted action also loses.
+            Assert.Null(await store.TryClaimActionAsync(actionId, tenant, fingerprint, now.AddSeconds(4), default));
+            var lateIntent = await store.EnsureActionAsync(
+                intent with { Id = Guid.NewGuid(), CreatedAt = now.AddSeconds(5) }, default);
+            Assert.Equal(actionId, lateIntent.Id);
+            Assert.Equal(ActionExecutionState.DispatchStarted, lateIntent.State);
+            Assert.False(await store.TryCloseUnstartedActionAsync(
+                actionId, tenant, "must not close a dispatch", now.AddSeconds(6), default));
+
+            Assert.True(await store.TryCompleteActionAsync(actionId, tenant,
+                ActionExecutionState.OutcomeUnknown, "The response was lost after dispatch.",
+                new ActionReconciliationEvidence(true, true, "Deployment reports desired=3 and ready=2.",
+                    "Kubernetes deployment read (read-only)", now.AddSeconds(7), 3, 2),
+                now.AddSeconds(7), default));
+            Assert.False(await store.TryCompleteActionAsync(actionId, tenant,
+                ActionExecutionState.ConfirmedSuccess, "duplicate writer", null, now.AddSeconds(8), default));
+            Assert.Null(await store.TryClaimActionAsync(actionId, tenant, fingerprint, now.AddSeconds(9), default));
+            var terminal = Assert.Single(await store.ListActionsAsync(runId, default));
+            Assert.Equal(ActionExecutionState.OutcomeUnknown, terminal.State);
+            Assert.True(terminal.Reconciliation!.RequestedStateObserved);
+            Assert.Equal(3, terminal.Reconciliation.DesiredReplicas);
+            Assert.Equal(2, terminal.Reconciliation.ReadyReplicas);
+        }
+        finally
+        {
+            await CleanupAsync(connection, runId);
+        }
+    }
+
+    [Fact]
+    public async Task RecoveryRaceAfterDispatchReconcilesWithoutRedispatchingInPostgres()
+    {
+        var connection = Connection;
+        if (string.IsNullOrWhiteSpace(connection)) return;
+        await ReadyAsync(connection);
+        var store = new FreshStore(connection);
+        var tenant = $"tenant-pg-{Guid.NewGuid():N}";
+        var now = DateTimeOffset.UtcNow;
+        var runId = Guid.NewGuid();
+        var approvalId = Guid.NewGuid();
+        var actionId = Guid.NewGuid();
+        const string fingerprint = "fp-pg-recovery";
+        const string arguments = """{"replicas":"3","service":"payments-api"}""";
+        var tool = new ReconcileOnlyTool(now);
+        var audit = new SharedAuditLog();
+        var options = Options.Create(new AgentOptions { RunLeaseSeconds = 300 });
+        var recoveryOne = new AgentRunRecovery(new FreshStore(connection), audit, options,
+            new FixedClock(now), NullLogger<AgentRunRecovery>.Instance, new ToolRegistry([tool]));
+        var recoveryTwo = new AgentRunRecovery(new FreshStore(connection), audit, options,
+            new FixedClock(now), NullLogger<AgentRunRecovery>.Instance, new ToolRegistry([tool]));
+        try
+        {
+            await store.SaveRunAsync(new AgentRun(runId, tenant, "alice", "scale payments-api",
+                AgentRunStatus.WaitingForApproval, StepsUsed: 2, MaxSteps: 8,
+                CreatedAt: now.AddMinutes(-30), UpdatedAt: now.AddMinutes(-20)), default);
+            await store.SaveApprovalAsync(new ApprovalRequest(approvalId, runId, tenant,
+                "scale_deployment", "hash", arguments, "alice", ApprovalDecision.Pending,
+                now.AddMinutes(-25)), default);
+            Assert.True(await store.TryDecideApprovalAsync(approvalId, tenant, ApprovalDecision.Approved,
+                "admin", now.AddMinutes(-24), "ok", fingerprint, default));
+            var intent = await store.EnsureActionAsync(new ActionRecord(actionId, runId, tenant, approvalId,
+                "scale_deployment", arguments, "hash", fingerprint,
+                ActionExecutionState.ApprovedNotStarted, now.AddMinutes(-23), UpdatedAt: now.AddMinutes(-23)), default);
+            Assert.NotNull(await store.TryClaimActionAsync(
+                intent.Id, tenant, fingerprint, now.AddMinutes(-22), default));
+
+            // The run was left Running and stale by a crashed worker after dispatch started. The
+            // target state was changed before the crash, but no result was persisted.
+            await store.SaveRunAsync(new AgentRun(runId, tenant, "alice", "scale payments-api",
+                AgentRunStatus.Running, StepsUsed: 2, MaxSteps: 8,
+                CreatedAt: now.AddMinutes(-30), UpdatedAt: now.AddMinutes(-10),
+                ScopeUserIds: ["alice"]), default);
+
+            var counts = await Task.WhenAll(
+                recoveryOne.RecoverStaleAsync(default), recoveryTwo.RecoverStaleAsync(default));
+
+            Assert.Equal(1, counts.Sum());
+            Assert.Equal(0, tool.Writes);
+            Assert.True(tool.Reconciliations >= 1);
+            var failed = await store.GetRunAsync(runId, tenant, default);
+            Assert.Equal(AgentRunStatus.Failed, failed!.Status);
+            Assert.Equal(AgentRunRecovery.InterruptedFailureReason, failed.FailureReason);
+            var action = Assert.Single(await store.ListActionsAsync(runId, default));
+            Assert.Equal(ActionExecutionState.OutcomeUnknown, action.State);
+            Assert.True(action.Reconciliation!.StateObserved);
+            Assert.True(action.Reconciliation.RequestedStateObserved);
+            Assert.Equal(3, action.Reconciliation.DesiredReplicas);
+            Assert.Equal(2, action.Reconciliation.ReadyReplicas);
+            var steps = await store.ListStepsAsync(runId, default);
+            var outcome = Assert.Single(steps, step => step.Kind == AgentStepKind.ActionOutcome);
+            Assert.Contains("Outcome unknown", outcome.Summary);
+            Assert.Contains("Recovery did not resend the write", outcome.Summary, StringComparison.OrdinalIgnoreCase);
+            Assert.Contains(audit.Entries, entry => entry.Action == "agent.action.recovered");
+
+            var reconciliations = tool.Reconciliations;
+            var audits = audit.Entries.Count;
+            Assert.Equal(0, await recoveryOne.RecoverStaleAsync(default));
+            Assert.Equal(reconciliations, tool.Reconciliations);
+            Assert.Equal(audits, audit.Entries.Count);
+            Assert.Equal(0, tool.Writes);
+            Assert.Single(await store.ListStepsAsync(runId, default),
+                step => step.Kind == AgentStepKind.ActionOutcome);
+        }
+        finally
+        {
+            await CleanupAsync(connection, runId);
+        }
+    }
+
     private static AgentRunner CreateRunner(
         IAgentRunStore store, IAgentTool[] tools, IAgentModel model) =>
         new(store, new ToolRegistry(tools), model,
@@ -414,6 +569,7 @@ public sealed class PostgresAgentRunStoreTests
         if (runIds.Length == 0) return;
         await using var db = new KnowledgeDbContext(Db(connection));
         await db.AgentSteps.Where(x => runIds.Contains(x.RunId)).ExecuteDeleteAsync();
+        await db.AgentActions.Where(x => runIds.Contains(x.RunId)).ExecuteDeleteAsync();
         await db.AgentApprovals.Where(x => runIds.Contains(x.RunId)).ExecuteDeleteAsync();
         await db.AgentRuns.Where(x => runIds.Contains(x.Id)).ExecuteDeleteAsync();
     }
@@ -421,6 +577,66 @@ public sealed class PostgresAgentRunStoreTests
     private sealed class FixedClock(DateTimeOffset now) : TimeProvider
     {
         public override DateTimeOffset GetUtcNow() => now;
+    }
+
+    private sealed class ReconcileOnlyTool(DateTimeOffset now) : IAgentTool, IActionReconciler
+    {
+        private int _writes;
+        private int _reconciliations;
+        public int Writes => Volatile.Read(ref _writes);
+        public int Reconciliations => Volatile.Read(ref _reconciliations);
+
+        public ToolDescriptor Descriptor { get; } = new(
+            "scale_deployment", "Scale one deployment.",
+            [
+                new ToolParameter("service", "string", "Deployment name."),
+                new ToolParameter("replicas", "string", "Desired replicas.")
+            ],
+            RequiresApproval: true);
+
+        public Task<ToolResult> InvokeAsync(
+            IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _writes);
+            return Task.FromResult(ToolResult.Unknown("Recovery must never invoke the write tool."));
+        }
+
+        public Task<ActionReconciliationEvidence> ReconcileAsync(
+            IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct)
+        {
+            Interlocked.Increment(ref _reconciliations);
+            return Task.FromResult(new ActionReconciliationEvidence(
+                true, true,
+                "Deployment 'payments-api' reports desired=3 and ready=2 after the ambiguous result.",
+                "Kubernetes deployment read (read-only)", now, 3, 2));
+        }
+    }
+
+    private sealed class SharedAuditLog : IAuditLog
+    {
+        private readonly object _gate = new();
+        private readonly List<AuditEntry> _entries = [];
+
+        public IReadOnlyList<AuditEntry> Entries
+        {
+            get { lock (_gate) return _entries.ToArray(); }
+        }
+
+        public Task RecordAsync(string tenantId, string actorId, string action, string resourceType,
+            string? resourceId, string? detail, string? correlationId, CancellationToken ct)
+        {
+            lock (_gate)
+            {
+                _entries.Add(new AuditEntry(Guid.NewGuid(), actorId, action, resourceType, resourceId,
+                    detail, correlationId, DateTimeOffset.UtcNow));
+            }
+            return Task.CompletedTask;
+        }
+
+        public Task<IReadOnlyList<AuditEntry>> ListAsync(string tenantId, int take, CancellationToken ct) =>
+            Task.FromResult<IReadOnlyList<AuditEntry>>(Entries.Take(take).ToArray());
+
+        public Task PurgeAsync(DateTimeOffset olderThan, CancellationToken ct) => Task.CompletedTask;
     }
 
     private sealed class ScriptedModel(params string[] responses) : IAgentModel
@@ -491,6 +707,23 @@ public sealed class PostgresAgentRunStoreTests
             Use(store => store.ListStepsAsync(runId, ct));
         public Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct) =>
             Use(store => store.ListStepsAfterAsync(runId, afterSequence, ct));
+        public Task<ActionRecord> EnsureActionAsync(ActionRecord action, CancellationToken ct) =>
+            Use(store => store.EnsureActionAsync(action, ct));
+        public Task<ActionRecord?> GetLatestActionAsync(Guid approvalId, string tenantId, CancellationToken ct) =>
+            Use(store => store.GetLatestActionAsync(approvalId, tenantId, ct));
+        public Task<IReadOnlyList<ActionRecord>> ListActionsAsync(Guid runId, CancellationToken ct) =>
+            Use(store => store.ListActionsAsync(runId, ct));
+        public Task<ActionRecord?> TryClaimActionAsync(Guid actionId, string tenantId, string expectedPolicyFingerprint,
+            DateTimeOffset now, CancellationToken ct) =>
+            Use(store => store.TryClaimActionAsync(actionId, tenantId, expectedPolicyFingerprint, now, ct));
+        public Task<bool> TryCompleteActionAsync(Guid actionId, string tenantId, ActionExecutionState state,
+            string resultSummary, ActionReconciliationEvidence? reconciliation, DateTimeOffset now, CancellationToken ct) =>
+            Use(store => store.TryCompleteActionAsync(actionId, tenantId, state, resultSummary, reconciliation, now, ct));
+        public Task<bool> TryCloseUnstartedActionAsync(Guid actionId, string tenantId, string reason,
+            DateTimeOffset now, CancellationToken ct) =>
+            Use(store => store.TryCloseUnstartedActionAsync(actionId, tenantId, reason, now, ct));
+        public Task<IReadOnlyList<ActionRecord>> ListOrphanedDispatchedActionsAsync(int take, CancellationToken ct) =>
+            Use(store => store.ListOrphanedDispatchedActionsAsync(take, ct));
         public Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct) =>
             Use(store => store.SaveApprovalAsync(request, ct));
         public Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct) =>

@@ -13,6 +13,7 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
     private readonly Dictionary<Guid, AgentRun> _runs = [];
     private readonly List<AgentStep> _steps = [];
     private readonly List<ApprovalRequest> _approvals = [];
+    private readonly List<ActionRecord> _actions = [];
 
     public Task SaveRunAsync(AgentRun run, CancellationToken ct)
     {
@@ -74,6 +75,133 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
             return Task.FromResult<IReadOnlyList<AgentStep>>(_steps
                 .Where(step => step.RunId == runId && step.Sequence > afterSequence)
                 .OrderBy(step => step.Sequence)
+                .ToArray());
+    }
+
+    public Task<ActionRecord> EnsureActionAsync(ActionRecord action, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var existing = _actions.FirstOrDefault(entry =>
+                entry.ApprovalId == action.ApprovalId &&
+                string.Equals(entry.PolicyFingerprint, action.PolicyFingerprint, StringComparison.Ordinal));
+            if (existing is not null) return Task.FromResult(existing);
+            _actions.Add(action);
+            return Task.FromResult(action);
+        }
+    }
+
+    public Task<ActionRecord?> GetLatestActionAsync(Guid approvalId, string tenantId, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var match = _actions
+                .Where(action => action.ApprovalId == approvalId && action.TenantId == tenantId)
+                .OrderByDescending(action => action.CreatedAt)
+                .ThenByDescending(action => action.Id)
+                .FirstOrDefault();
+            return Task.FromResult(match);
+        }
+    }
+
+    public Task<IReadOnlyList<ActionRecord>> ListActionsAsync(Guid runId, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<ActionRecord>>(_actions
+                .Where(action => action.RunId == runId)
+                .OrderBy(action => action.CreatedAt)
+                .ThenBy(action => action.Id)
+                .ToArray());
+    }
+
+    public Task<ActionRecord?> TryClaimActionAsync(
+        Guid actionId, string tenantId, string expectedPolicyFingerprint, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var index = _actions.FindIndex(action => action.Id == actionId && action.TenantId == tenantId);
+            if (index < 0) return Task.FromResult<ActionRecord?>(null);
+            var action = _actions[index];
+            if (action.State != ActionExecutionState.ApprovedNotStarted ||
+                !string.Equals(action.PolicyFingerprint, expectedPolicyFingerprint, StringComparison.Ordinal))
+                return Task.FromResult<ActionRecord?>(null);
+
+            var approvalIndex = _approvals.FindIndex(approval =>
+                approval.Id == action.ApprovalId && approval.TenantId == tenantId &&
+                approval.Decision == ApprovalDecision.Approved && approval.ExecutedAt is null &&
+                (approval.PolicyFingerprint is null || approval.PolicyFingerprint == expectedPolicyFingerprint));
+            if (approvalIndex < 0) return Task.FromResult<ActionRecord?>(null);
+
+            var claimed = action with
+            {
+                State = ActionExecutionState.DispatchStarted,
+                DispatchStartedAt = now,
+                UpdatedAt = now
+            };
+            _actions[index] = claimed;
+            _approvals[approvalIndex] = _approvals[approvalIndex] with
+            {
+                ExecutedAt = now,
+                PolicyFingerprint = expectedPolicyFingerprint
+            };
+            return Task.FromResult<ActionRecord?>(claimed);
+        }
+    }
+
+    public Task<bool> TryCompleteActionAsync(
+        Guid actionId, string tenantId, ActionExecutionState state, string resultSummary,
+        ActionReconciliationEvidence? reconciliation, DateTimeOffset now, CancellationToken ct)
+    {
+        if (state is not (ActionExecutionState.ConfirmedSuccess or ActionExecutionState.KnownFailure or ActionExecutionState.OutcomeUnknown))
+            throw new ArgumentOutOfRangeException(nameof(state), "Only a terminal action state can complete a dispatch.");
+
+        lock (_gate)
+        {
+            var index = _actions.FindIndex(action =>
+                action.Id == actionId && action.TenantId == tenantId &&
+                action.State == ActionExecutionState.DispatchStarted);
+            if (index < 0) return Task.FromResult(false);
+            _actions[index] = _actions[index] with
+            {
+                State = state,
+                ResultSummary = resultSummary,
+                Reconciliation = reconciliation,
+                CompletedAt = now,
+                UpdatedAt = now
+            };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<bool> TryCloseUnstartedActionAsync(
+        Guid actionId, string tenantId, string reason, DateTimeOffset now, CancellationToken ct)
+    {
+        lock (_gate)
+        {
+            var index = _actions.FindIndex(action =>
+                action.Id == actionId && action.TenantId == tenantId &&
+                action.State == ActionExecutionState.ApprovedNotStarted);
+            if (index < 0) return Task.FromResult(false);
+            _actions[index] = _actions[index] with
+            {
+                State = ActionExecutionState.KnownFailure,
+                ResultSummary = reason,
+                CompletedAt = now,
+                UpdatedAt = now
+            };
+            return Task.FromResult(true);
+        }
+    }
+
+    public Task<IReadOnlyList<ActionRecord>> ListOrphanedDispatchedActionsAsync(int take, CancellationToken ct)
+    {
+        lock (_gate)
+            return Task.FromResult<IReadOnlyList<ActionRecord>>(_actions
+                .Where(action => action.State == ActionExecutionState.DispatchStarted &&
+                    _runs.TryGetValue(action.RunId, out var run) &&
+                    run.Status is AgentRunStatus.Failed or AgentRunStatus.Cancelled or AgentRunStatus.Completed)
+                .OrderBy(action => action.DispatchStartedAt)
+                .Take(take)
                 .ToArray());
     }
 
@@ -405,6 +533,7 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
             foreach (var id in expired) _runs.Remove(id);
             _steps.RemoveAll(step => expired.Contains(step.RunId));
             _approvals.RemoveAll(approval => expired.Contains(approval.RunId));
+            _actions.RemoveAll(action => expired.Contains(action.RunId));
             return Task.FromResult(expired.Count);
         }
     }
@@ -508,5 +637,10 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
     public IReadOnlyList<ApprovalRequest> Approvals
     {
         get { lock (_gate) return _approvals.ToArray(); }
+    }
+
+    public IReadOnlyList<ActionRecord> Actions
+    {
+        get { lock (_gate) return _actions.ToArray(); }
     }
 }

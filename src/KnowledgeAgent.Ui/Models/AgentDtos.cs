@@ -63,9 +63,31 @@ public sealed record ApprovalContextDto(
     bool PolicyAllowed = true,
     string? PolicyReason = null);
 
+public sealed record ActionReconciliationDto(
+    bool StateObserved,
+    bool? RequestedStateObserved,
+    string Summary,
+    string Source,
+    DateTimeOffset ObservedAt,
+    int? DesiredReplicas,
+    int? ReadyReplicas);
+
+public sealed record ActionDto(
+    Guid Id,
+    string OperationId,
+    Guid ApprovalId,
+    string ToolName,
+    string State,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? DispatchStartedAt,
+    DateTimeOffset? CompletedAt,
+    string? ResultSummary,
+    ActionReconciliationDto? Reconciliation);
+
 public sealed record RunCountDto(int Total);
 
 public sealed record AgentRunDetailDto(
     AgentRunDto Run,
     IReadOnlyList<AgentStepDto> Steps,
-    IReadOnlyList<ApprovalDto> Approvals);
+    IReadOnlyList<ApprovalDto> Approvals,
+    IReadOnlyList<ActionDto>? Actions = null);

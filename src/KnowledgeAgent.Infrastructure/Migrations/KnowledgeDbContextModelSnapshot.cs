@@ -22,6 +22,94 @@ namespace KnowledgeAgent.Infrastructure.Migrations
 
             NpgsqlModelBuilderExtensions.UseIdentityByDefaultColumns(modelBuilder);
 
+            modelBuilder.Entity("KnowledgeAgent.Infrastructure.ActionRecordRow", b =>
+                {
+                    b.Property<Guid>("Id")
+                        .ValueGeneratedOnAdd()
+                        .HasColumnType("uuid");
+
+                    b.Property<Guid>("ApprovalId")
+                        .HasColumnType("uuid");
+
+                    b.Property<string>("Arguments")
+                        .IsRequired()
+                        .HasColumnType("text");
+
+                    b.Property<string>("ArgumentsHash")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("CompletedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset>("CreatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<DateTimeOffset?>("DispatchStartedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<int?>("ObservedDesiredReplicas")
+                        .HasColumnType("integer");
+
+                    b.Property<int?>("ObservedReadyReplicas")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("PolicyFingerprint")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("ReconciledAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.Property<string>("ReconciliationSource")
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<bool?>("ReconciliationStateObserved")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("ReconciliationSummary")
+                        .HasColumnType("text");
+
+                    b.Property<bool?>("RequestedStateObserved")
+                        .HasColumnType("boolean");
+
+                    b.Property<string>("ResultSummary")
+                        .HasColumnType("text");
+
+                    b.Property<Guid>("RunId")
+                        .HasColumnType("uuid");
+
+                    b.Property<int>("State")
+                        .HasColumnType("integer");
+
+                    b.Property<string>("TenantId")
+                        .IsRequired()
+                        .HasMaxLength(128)
+                        .HasColumnType("character varying(128)");
+
+                    b.Property<string>("ToolName")
+                        .IsRequired()
+                        .HasMaxLength(64)
+                        .HasColumnType("character varying(64)");
+
+                    b.Property<DateTimeOffset?>("UpdatedAt")
+                        .HasColumnType("timestamp with time zone");
+
+                    b.HasKey("Id");
+
+                    b.HasIndex("RunId");
+
+                    b.HasIndex("ApprovalId", "PolicyFingerprint")
+                        .IsUnique();
+
+                    b.HasIndex("State", "DispatchStartedAt");
+
+                    b.ToTable("agent_action_records", (string)null);
+                });
+
             modelBuilder.Entity("KnowledgeAgent.Infrastructure.AgentRunRow", b =>
                 {
                     b.Property<Guid>("Id")
@@ -468,6 +556,15 @@ namespace KnowledgeAgent.Infrastructure.Migrations
                     b.HasKey("TenantId", "Name");
 
                     b.ToTable("service_health", (string)null);
+                });
+
+            modelBuilder.Entity("KnowledgeAgent.Infrastructure.ActionRecordRow", b =>
+                {
+                    b.HasOne("KnowledgeAgent.Infrastructure.AgentRunRow", null)
+                        .WithMany()
+                        .HasForeignKey("RunId")
+                        .OnDelete(DeleteBehavior.Cascade)
+                        .IsRequired();
                 });
 
             modelBuilder.Entity("KnowledgeAgent.Infrastructure.AgentStepRow", b =>

@@ -237,7 +237,9 @@ runs on Docker and is enabled through its overlay.
 | Tool calling with a validated registry | `Application/Agent/ToolRegistry.cs`, `Infrastructure/Tools/` |
 | Durable trajectory (run + ordered steps) | `agent_runs`, `agent_steps` |
 | Human-in-the-loop approval for privileged tools | `agent_approvals`, `POST /api/agent/runs/{id}/approvals/{approvalId}` |
-| Four-eyes rule and executed-once semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
+| Durable action intent before dispatch, atomic claim and explicit outcome states | `agent_action_records`, `ActionRecord`, `IAgentRunStore` |
+| Ambiguous-outcome handling and read-only reconciliation for supported actions | `ActionReconciliation`, `IActionReconciler`, `scale_deployment` |
+| Four-eyes rule and executed-once dispatch semantics | `AgentRunner.ResumePendingCallAsync`, `AgentEndpoints` |
 | Approval re-authorization against the current tool policy | `Application/Agent/ToolPolicy.cs` |
 | Configurable approval rules by tool and environment (disable, replica, scale-up and deployment limits) | `Application/Agent/ApprovalRules.cs`, `Agent:ApprovalRules`, `Agent:ApprovalEnvironment` |
 | Run cancellation, retention and crash recovery | `IAgentRunStore`, `RetentionWorker`, `AgentRunRecovery` |
@@ -327,6 +329,32 @@ What you should see:
    is not mistaken for confirmed recovery.
 5. A request for more than 4 replicas, or for another deployment, is denied by the approval policy
    before an approval request or cluster call exists. The disposable deployment is the only target.
+
+### Ambiguous scale verification fixture
+
+To verify an uncertain outcome without disrupting the normal demo stack, a local fixture can apply
+one scale call through the operator's `kubectl` and deliberately drop the HTTP response. The app
+still uses the same demo namespace, approvals and policy, but points its Kubernetes base URL at the
+fixture (host mode only):
+
+```powershell
+# Disposable kind demo and host dependencies are running.
+node scripts/k8s-ambiguous-fixture.mjs
+./run.ps1 -Local -K8sDemo -SkipBuild -SkipMigration -KubernetesBaseUrl http://127.0.0.1:16444/
+# Degrade the disposable workload, run the scale workflow in the browser, approve once, then
+# confirm the run fails with Outcome unknown, one reconciliation read and no duplicate scale call.
+./scripts/k8s-demo.ps1 degrade
+# Afterwards restore 2 replicas and healthy state, then stop the app/fixture and remove only the demo:
+./scripts/k8s-demo.ps1 recover
+./scripts/k8s-demo.ps1 down
+```
+
+The fixture accepts only `knowledge-agent-demo/payments-api` and replicas 1..4. Its `/fixture/status`
+endpoint reports the PATCH count so the test can prove exactly one write occurred. The run page
+shows the recorded approval, `Outcome unknown`, that the approval was consumed and no automatic
+retry happened, plus the read-only deployment observation (`desired` and `ready` separately). A
+matching desired count after an ambiguous response is an observation, not proof that the original
+call succeeded.
 
 Exercise the deterministic degraded and recovered states (admin-side demo controls only; the
 agent's Kubernetes service account is not widened):
@@ -432,7 +460,30 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
   enabled privileged integration. A policy check runs at request time, when a person decides, and
   again immediately before execution; a request denied by policy never reaches the integration,
   and a policy change resets an approval to pending or denies it as `approval_policy_denied`.
-- **Executed once** — an approved call is marked `ExecutedAt`; a repeated request is refused.
+- **Durable intent and dispatch once** — before a write is sent, an `agent_action_records` row is
+  persisted for `(run, approval, tool, exact arguments/hash, policy fingerprint)` with a stable
+  operation ID. An atomic conditional claim consumes the approval `ExecutedAt` and moves the action
+  to `DispatchStarted`; a second worker, retry or recovery cannot claim it again. A crash or timeout
+  after dispatch never resets the action to `approved/not started`.
+- **Explicit outcome states** — `ApprovedNotStarted`, `DispatchStarted`, `ConfirmedSuccess`,
+  `KnownFailure` and `OutcomeUnknown`. Confirmed success and known failure can be written only from
+  `DispatchStarted`; closing an unstarted action can happen only from `ApprovedNotStarted`.
+- **Unknown outcomes are not retried** — timeouts, lost connections, unreadable 2xx responses and
+  server failures that may have happened after a side effect are `OutcomeUnknown` unless the adapter
+  proves no change happened. The run fails as `action_outcome_unknown`, the approval is consumed and
+  any later privileged write is blocked while an unknown action exists. Only an operator or human
+  decision can start a new write.
+- **Read-only reconciliation** — after an ambiguous result the runner records evidence (source,
+  observation time, summary) without resending the write. `scale_deployment` reads the Kubernetes
+  deployment's desired and ready replica counts separately; a matching desired count is reported as
+  "observed after the ambiguous result" and never as proof the original call succeeded. Ticket
+  creation uses a stable idempotency/correlation header only when
+  `Integrations:Ticketing:IdempotencyHeader` is configured for a service that supports it;
+  otherwise an ambiguous ticket create stays `OutcomeUnknown` with no automatic retry.
+- **No exactly-once guarantee across systems** — application-level dispatch-once protection and
+  read-only reconciliation cannot by themselves guarantee exactly-once side effects in an external
+  system. A downstream system may apply a change and lose the response; the durable record preserves
+  the uncertainty and the evidence instead of guessing.
 - **Time-bounded approval** — a decision after `Agent:ApprovalExpiryHours` (72 by default) is
   refused, and an approved call past the window is never executed. Expiry is re-checked at
   execution time, not only when the decision is made.
@@ -540,7 +591,14 @@ The authorization, approval, persistence and guardrail code is real; the side ef
 
 - Runs are queued and executed by a background worker (`Agent:QueueRuns`); setting it to false runs
   them inline. A crash mid-run is detected by a lease-based recovery sweep and the run is failed as
-  `run_interrupted` rather than retried, so a privileged action never executes twice.
+  `run_interrupted` rather than retried. If the crashed run had already dispatched an action, recovery
+  moves it to `OutcomeUnknown` and performs only a read-only reconciliation; it never resends the write.
+- Durable dispatch-once and reconciliation are application controls, not a distributed transaction.
+  They cannot guarantee exactly-once effect in a downstream system that applies a write and loses the
+  response. `scale_deployment` supports read-only desired/ready reconciliation; ticket creation
+  supports reconciliation only through an explicitly configured service idempotency/correlation
+  header. Other privileged tools (`restart_service`, simulated/local paths) leave an ambiguous result
+  as `OutcomeUnknown` with no automatic retry until an operator decides.
 - Streaming is one-way over server-sent events and is a replay of the durable trajectory, not token
   streaming from the model.
 - One supervisor with two read-only specialists. Specialists do not write, do not delegate again and

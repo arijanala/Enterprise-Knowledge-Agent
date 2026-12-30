@@ -132,7 +132,18 @@ public sealed class KubernetesWorkloadClient(
                 IntegrationObservability.LogFailure(
                     logger, "kubernetes", "scale", IntegrationReasons.HttpError, (int)response.StatusCode);
                 IntegrationObservability.Record("kubernetes", "scale", false, IntegrationReasons.HttpError);
-                return DeploymentScaleResult.Failed($"The Kubernetes API returned {(int)response.StatusCode}.");
+                var status = (int)response.StatusCode;
+                // 408 and 5xx can arrive after the API server applied the patch. The adapter cannot
+                // prove the write did not happen, so the outcome stays unknown. Other 4xx/3xx answers
+                // are a known rejection (redirects are never followed).
+                if (status == 408 || status >= 500)
+                {
+                    return DeploymentScaleResult.Unknown(
+                        $"The Kubernetes API returned {status} after the scale request was sent; the change may have " +
+                        "been applied. The outcome is unknown and the request will not be retried automatically.");
+                }
+                return DeploymentScaleResult.Failed(
+                    $"The Kubernetes API returned {status}; the scale request was rejected and no change was applied.");
             }
 
             IntegrationObservability.Record("kubernetes", "scale", true, IntegrationReasons.Ok);
@@ -150,7 +161,9 @@ public sealed class KubernetesWorkloadClient(
             var reason = IntegrationObservability.Classify(ex);
             IntegrationObservability.LogFailure(logger, "kubernetes", "scale", reason);
             IntegrationObservability.Record("kubernetes", "scale", false, reason);
-            return DeploymentScaleResult.Failed("The Kubernetes API is unavailable.");
+            return DeploymentScaleResult.Unknown(
+                "The Kubernetes API is unavailable, timed out or lost the connection after the scale request was sent; " +
+                "the change may have been applied. The outcome is unknown and the request will not be retried automatically.");
         }
     }
 

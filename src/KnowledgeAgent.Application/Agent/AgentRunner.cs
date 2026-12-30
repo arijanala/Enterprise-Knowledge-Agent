@@ -351,6 +351,19 @@ public sealed class AgentRunner(
             ApprovalPolicyCheck? policy = null;
             if (tool.Descriptor.RequiresApproval)
             {
+                // An unresolved unknown outcome needs an operator or human decision before any new
+                // write. Never let the model continue writing past an ambiguous privileged result.
+                var priorUnknown = (await runs.ListActionsAsync(run.Id, ct))
+                    .FirstOrDefault(record => record.State == ActionExecutionState.OutcomeUnknown);
+                if (priorUnknown is not null)
+                {
+                    RecordGuardrail("action_outcome_unknown");
+                    lastError = $"An earlier approved action outcome is unknown (operation {priorUnknown.OperationId}). " +
+                                "Do not retry it or start another privileged write; an operator or human decision is required.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                        tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                    continue;
+                }
                 policy = await EvaluatePolicyAsync(scope.TenantId, tool.Descriptor, arguments, ct);
                 if (!policy.Allowed)
                 {
@@ -461,9 +474,11 @@ public sealed class AgentRunner(
             }
 
             var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
-            if (executed is null)
+            if (executed.Sequence is null)
                 return await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run;
-            sequence = executed.Value;
+            sequence = executed.Sequence.Value;
+            if (executed.OutcomeUnknown)
+                return await FailAsync(run, "action_outcome_unknown", decisions, ct);
             var toolUpdatedAt = clock.GetUtcNow();
             if (!await runs.TryUpdateProgressAsync(run.Id, scope.TenantId, AgentRunStatus.Running,
                     decisions, toolUpdatedAt, ct))
@@ -488,11 +503,17 @@ public sealed class AgentRunner(
             return (false, run, sequence, null);
 
         var now = clock.GetUtcNow();
+        var action = await runs.GetLatestActionAsync(approval.Id, run.TenantId, ct);
 
         // Expired is terminal: an approval the system retired must never be executed, even if this
         // resume raced the expiry sweep.
         if (approval.Decision == ApprovalDecision.Expired)
+        {
+            if (action is { State: ActionExecutionState.ApprovedNotStarted })
+                await runs.TryCloseUnstartedActionAsync(action.Id, run.TenantId,
+                    "Approval expired before dispatch; no request was sent.", now, ct);
             return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
+        }
 
         if (approval.Decision == ApprovalDecision.Pending)
         {
@@ -526,6 +547,10 @@ public sealed class AgentRunner(
 
         if (approval.ExecutedAt is not null)
         {
+            if (action is { State: ActionExecutionState.DispatchStarted })
+                return await RecoverInterruptedActionAsync(run, approval, action, steps, sequence, ct);
+            if (action is { State: ActionExecutionState.OutcomeUnknown })
+                return await FailUnknownActionAsync(run, approval, action, steps, sequence, ct);
             RecordGuardrail("already_executed");
             return (false, run, sequence, $"Tool '{approval.ToolName}' was already executed. Do not repeat it.");
         }
@@ -545,7 +570,12 @@ public sealed class AgentRunner(
         // Approved, not yet executed, but past the window: a decision taken just before the deadline
         // must not run the stored call just after it.
         if (ApprovalPolicy.IsExpired(approval, settings, now))
+        {
+            if (action is { State: ActionExecutionState.ApprovedNotStarted })
+                await runs.TryCloseUnstartedActionAsync(action.Id, run.TenantId,
+                    "Approval expired before dispatch; no request was sent.", now, ct);
             return await ExpireApprovalAsync(run, approval, steps, sequence, ct);
+        }
 
         var tool = tools.Find(approval.ToolName);
         if (tool is null)
@@ -571,11 +601,23 @@ public sealed class AgentRunner(
         var arguments = DeserializeArguments(approval.Arguments);
         if (tool.Descriptor.RequiresApproval)
         {
+            // Persist the durable intent before any policy re-check or dispatch. A policy change,
+            // expiry or denial can then close an unstarted intent as KnownFailure without ever
+            // creating a DispatchStarted record or sending a write.
+            var currentFingerprint = FingerprintFor(tool.Descriptor, settings);
+            var intentFingerprint = approval.PolicyFingerprint ?? currentFingerprint;
+            action = await runs.EnsureActionAsync(new ActionRecord(
+                Guid.NewGuid(), run.Id, scope.TenantId, approval.Id, tool.Descriptor.Name,
+                approval.Arguments, approval.ArgumentsHash, intentFingerprint,
+                ActionExecutionState.ApprovedNotStarted, now, UpdatedAt: now), ct);
+
             var policy = await EvaluatePolicyAsync(scope.TenantId, tool.Descriptor, arguments, ct);
             if (!policy.Allowed)
             {
                 RecordGuardrail("approval_policy_denied");
                 var reason = policy.Reason ?? policy.Summary;
+                await runs.TryCloseUnstartedActionAsync(action.Id, run.TenantId,
+                    $"Current approval policy denied execution before dispatch: {reason}", now, ct);
                 if (approval.Decision != ApprovalDecision.Denied)
                 {
                     await runs.SaveApprovalAsync(approval with
@@ -614,6 +656,9 @@ public sealed class AgentRunner(
                 if (!await runs.TryMarkWaitingAsync(run.Id, run.TenantId, AgentRunStatus.Running,
                         run.StepsUsed, waitingAt, ct))
                     return (false, await runs.GetRunAsync(run.Id, run.TenantId, ct) ?? run, sequence, null);
+                await runs.TryCloseUnstartedActionAsync(action.Id, run.TenantId,
+                    "The approval policy changed before dispatch; a fresh approval is required and no request was sent.",
+                    clock.GetUtcNow(), ct);
                 await runs.SaveApprovalAsync(approval with
                 {
                     Decision = ApprovalDecision.Pending,
@@ -633,9 +678,15 @@ public sealed class AgentRunner(
         }
 
         var executed = await ExecuteToolAsync(run, tool, arguments, approval, userId, scope, sequence, steps, ct);
-        if (executed is null)
+        if (executed.Sequence is null)
             return (true, await runs.GetRunAsync(run.Id, scope.TenantId, ct) ?? run, sequence, null);
-        return (false, run, executed.Value, null);
+        if (executed.OutcomeUnknown)
+        {
+            var failed = await FailAsync(run, "action_outcome_unknown", run.StepsUsed, ct);
+            return (false, failed, executed.Sequence.Value,
+                "The approved action outcome is unknown. The run stopped without an automatic retry.");
+        }
+        return (false, run, executed.Sequence.Value, null);
     }
 
     /// <summary>
@@ -667,40 +718,130 @@ public sealed class AgentRunner(
     }
 
     /// <summary>
-    /// Executes one tool, extending the run lease first. Returns null when the lease is gone, which
-    /// means the run was cancelled or recovered elsewhere and nothing may run for it.
+    /// Executes one tool, extending the run lease first. A privileged call is claimed atomically
+    /// before dispatch; if the claim is lost or the result is ambiguous, nothing is retried and the
+    /// run stops on an unknown outcome. Returns a null sequence when the lease is gone.
     /// </summary>
-    private async Task<int?> ExecuteToolAsync(
+    private async Task<(int? Sequence, bool OutcomeUnknown)> ExecuteToolAsync(
         AgentRun run, IAgentTool tool, IReadOnlyDictionary<string, string> arguments, ApprovalRequest? approval,
         string userId, AccessScope scope, int sequence, List<AgentStep> steps, CancellationToken ct)
     {
         if (!await HeartbeatAsync(run, scope, ct))
-            return null;
+            return (null, false);
+
+        ActionRecord? action = null;
+        if (approval is not null)
+        {
+            var claimAt = clock.GetUtcNow();
+            var fingerprint = approval.PolicyFingerprint ?? FingerprintFor(tool.Descriptor, options.Value);
+            var intent = new ActionRecord(
+                Guid.NewGuid(), run.Id, scope.TenantId, approval.Id, tool.Descriptor.Name,
+                approval.Arguments, approval.ArgumentsHash, fingerprint,
+                ActionExecutionState.ApprovedNotStarted, claimAt, UpdatedAt: claimAt);
+            var ensured = await runs.EnsureActionAsync(intent, ct);
+            action = await runs.TryClaimActionAsync(
+                ensured.Id, scope.TenantId, ensured.PolicyFingerprint, claimAt, ct);
+            if (action is null)
+            {
+                var latest = await runs.GetLatestActionAsync(approval.Id, scope.TenantId, ct);
+                if (latest is { State: ActionExecutionState.OutcomeUnknown })
+                {
+                    RecordGuardrail("action_outcome_unknown");
+                    var unknown = $"Outcome unknown for approved action '{tool.Descriptor.Name}' " +
+                                  $"(operation {latest.OperationId}). The approval was consumed and no automatic retry " +
+                                  "was performed. An operator or human decision is required before any new write.";
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, unknown,
+                        tool.Descriptor.Name, null, null, steps, ct);
+                    return (sequence, true);
+                }
+
+                RecordGuardrail("already_executed");
+                var already = $"Tool '{tool.Descriptor.Name}' was already executed for this request. Do not repeat it.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, already,
+                    tool.Descriptor.Name, null, null, steps, ct);
+                return (sequence, false);
+            }
+        }
 
         using var activity = AgentTelemetry.ActivitySource.StartActivity("agent.tool");
         activity?.SetTag("agent.tool.name", tool.Descriptor.Name);
-        await AppendAsync(run, ++sequence, AgentStepKind.ToolCall, $"Calling {tool.Descriptor.Name}.",
+        var callSummary = action is null || approval is null
+            ? $"Calling {tool.Descriptor.Name}."
+            : $"Approval {approval.Id} was consumed for '{tool.Descriptor.Name}'; dispatch started at " +
+              $"{action.DispatchStartedAt:u} (operation {action.OperationId}). Calling {tool.Descriptor.Name}.";
+        await AppendAsync(run, ++sequence, AgentStepKind.ToolCall, callSummary,
             tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
 
+        var invocationContext = new ToolInvocationContext(
+            scope.TenantId, userId, scope, run.Id, action?.OperationId);
         ToolResult result;
+        OperationCanceledException? cancellation = null;
         var toolStartedAt = clock.GetUtcNow();
         try
         {
             result = await WithHeartbeatAsync(run, scope, () => tool.InvokeAsync(arguments,
-                new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
+                invocationContext, ct), ct);
         }
-        catch (OperationCanceledException)
+        catch (OperationCanceledException) when (!ct.IsCancellationRequested)
         {
-            throw;
+            if (action is null) throw;
+            result = ToolResult.Unknown(
+                $"The tool '{tool.Descriptor.Name}' request timed out or was cancelled after dispatch; the outcome is unknown.");
+        }
+        catch (OperationCanceledException ex)
+        {
+            if (action is null) throw;
+            cancellation = ex;
+            result = ToolResult.Unknown(
+                $"The run was cancelled after dispatch started for '{tool.Descriptor.Name}'; no response was recorded.");
         }
         catch (Exception ex)
         {
             logger.LogWarning("Tool {Tool} failed for run {RunId}: {ErrorType}",
                 tool.Descriptor.Name, run.Id, ex.GetType().Name);
-            result = ToolResult.Fail($"The tool '{tool.Descriptor.Name}' failed. Try another approach.");
+            result = action is not null
+                ? ToolResult.Unknown(
+                    $"The tool '{tool.Descriptor.Name}' failed with {ex.GetType().Name} after dispatch; " +
+                    "the outcome is unknown and the call will not be retried automatically.")
+                : ToolResult.Fail($"The tool '{tool.Descriptor.Name}' failed. Try another approach.");
         }
 
-        var outcome = result.Succeeded ? "succeeded" : "failed";
+        var persistenceCt = ct.IsCancellationRequested ? CancellationToken.None : ct;
+        ActionRecord? finalizedAction = action;
+        if (action is not null)
+        {
+            var state = result.OutcomeUnknown
+                ? ActionExecutionState.OutcomeUnknown
+                : result.Succeeded ? ActionExecutionState.ConfirmedSuccess : ActionExecutionState.KnownFailure;
+            ActionReconciliationEvidence? reconciliation = null;
+            if (state == ActionExecutionState.OutcomeUnknown)
+            {
+                reconciliation = await ActionReconciliationRunner.ReconcileAsync(
+                    tools, action, invocationContext, clock, logger, persistenceCt);
+            }
+
+            var completedAt = clock.GetUtcNow();
+            var completed = await runs.TryCompleteActionAsync(
+                action.Id, scope.TenantId, state, result.Observation, reconciliation, completedAt, persistenceCt);
+            if (completed)
+            {
+                finalizedAction = action with
+                {
+                    State = state,
+                    ResultSummary = result.Observation,
+                    Reconciliation = reconciliation,
+                    CompletedAt = completedAt,
+                    UpdatedAt = completedAt
+                };
+            }
+            else
+            {
+                finalizedAction = await runs.GetLatestActionAsync(approval!.Id, scope.TenantId, persistenceCt)
+                                  ?? action with { State = state, ResultSummary = result.Observation, Reconciliation = reconciliation };
+            }
+        }
+
+        var outcome = result.OutcomeUnknown ? "outcome_unknown" : result.Succeeded ? "succeeded" : "failed";
         activity?.SetTag("agent.tool.outcome", outcome);
         AgentTelemetry.ToolCalls.Add(1, new TagList
         {
@@ -710,32 +851,117 @@ public sealed class AgentRunner(
         AgentTelemetry.ToolDuration.Record((clock.GetUtcNow() - toolStartedAt).TotalSeconds,
             new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
 
-        // Mark the approved invocation consumed so a repeated model request cannot run it twice,
-        // even when the run was cancelled while the tool was executing.
-        if (approval is not null)
-            await runs.SaveApprovalAsync(approval with { ExecutedAt = clock.GetUtcNow() }, ct);
-
-        // A cancel or recovery that arrived during the tool call wins: do not record an observation
-        // for a run that is no longer running, and stop the loop.
-        if (!await HeartbeatAsync(run, scope, ct))
-            return null;
-
         var observation = Truncate(result.Observation, options.Value.MaxObservationChars);
+        if (cancellation is not null)
+        {
+            // Best effort: keep the unknown outcome visible even though the caller cancelled the
+            // request. The action record and approval consumption are already durable.
+            if (finalizedAction is not null && approval is not null)
+            {
+                var cancelledSummary = ActionOutcomeFormatter.Format(
+                    finalizedAction, approval.DecidedBy ?? "an administrator", result, null);
+                await TryAppendActionOutcomeBestEffortAsync(
+                    run, approval, finalizedAction, result, cancelledSummary, persistenceCt);
+            }
+            throw new OperationCanceledException("The run was cancelled while an approved action was in flight.", cancellation, ct);
+        }
+
+        // A cancel or recovery that arrived during the tool call wins. The action record is already
+        // durable; for a privileged call, still add the outcome row without overwriting run state.
+        if (!await HeartbeatAsync(run, scope, ct))
+        {
+            if (finalizedAction is not null && approval is not null)
+            {
+                var lateSummary = ActionOutcomeFormatter.Format(
+                    finalizedAction, approval.DecidedBy ?? "an administrator", result, null);
+                await TryAppendActionOutcomeBestEffortAsync(
+                    run, approval, finalizedAction, result, lateSummary, CancellationToken.None);
+            }
+            return (null, false);
+        }
+
         await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
             tool.Descriptor.Name, null, observation, steps, ct);
 
-        // A separate durable outcome row makes the approval and execution explicit even when the
-        // next model call fails: the integration result is preserved and the action is marked once.
-        if (approval is not null)
+        // A separate durable outcome row shows approval, dispatch start, result or ambiguity and
+        // reconciliation evidence, even when the next model call fails.
+        if (finalizedAction is not null && approval is not null)
         {
-            var outcomeDetail = Truncate(result.Observation, 400);
-            await AppendAsync(run, ++sequence, AgentStepKind.ActionOutcome,
-                $"Action '{tool.Descriptor.Name}' was approved by '{approval.DecidedBy ?? "an administrator"}' " +
-                $"and executed once. Integration result: {outcome}. {outcomeDetail} (observation #{sequence - 1})",
-                tool.Descriptor.Name, null, observation, steps, ct);
+            var outcomeSummary = ActionOutcomeFormatter.Format(
+                finalizedAction, approval.DecidedBy ?? "an administrator", result, sequence);
+            await AppendAsync(run, ++sequence, AgentStepKind.ActionOutcome, outcomeSummary,
+                tool.Descriptor.Name, null, outcomeSummary, steps, ct);
         }
 
-        return sequence;
+        return (sequence, finalizedAction?.State == ActionExecutionState.OutcomeUnknown);
+    }
+
+    private async Task TryAppendActionOutcomeBestEffortAsync(
+        AgentRun run, ApprovalRequest approval, ActionRecord action, ToolResult? result,
+        string summary, CancellationToken ct)
+    {
+        try
+        {
+            var nextSequence = await runs.MaxStepSequenceAsync(run.Id, ct) + 1;
+            await runs.TryAppendStepAsync(new AgentStep(
+                Guid.NewGuid(), run.Id, nextSequence, AgentStepKind.ActionOutcome, summary,
+                action.ToolName, null, result?.Observation, clock.GetUtcNow()), ct);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogWarning("Late action outcome could not be appended for run {RunId}: {ErrorType}",
+                run.Id, ex.GetType().Name);
+        }
+    }
+
+    /// <summary>
+    /// A resume found an approval that was already consumed while the action is still marked
+    /// DispatchStarted. The write is never sent again: recovery only reconciles read-only and ends
+    /// the run with an unknown outcome.
+    /// </summary>
+    private async Task<(bool Waiting, AgentRun Run, int Sequence, string? Error)> RecoverInterruptedActionAsync(
+        AgentRun run, ApprovalRequest approval, ActionRecord action, List<AgentStep> steps, int sequence,
+        CancellationToken ct)
+    {
+        var now = clock.GetUtcNow();
+        var context = new ToolInvocationContext(
+            run.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId);
+        var reconciliation = await ActionReconciliationRunner.ReconcileAsync(
+            tools, action, context, clock, logger, ct);
+        const string detail = "The worker stopped after dispatch started and before a result was recorded; recovery did not resend the write.";
+        var completed = await runs.TryCompleteActionAsync(
+            action.Id, run.TenantId, ActionExecutionState.OutcomeUnknown, detail, reconciliation, now, ct);
+        var concluded = completed
+            ? action with
+            {
+                State = ActionExecutionState.OutcomeUnknown,
+                ResultSummary = detail,
+                Reconciliation = reconciliation,
+                CompletedAt = now,
+                UpdatedAt = now
+            }
+            : await runs.GetLatestActionAsync(approval.Id, run.TenantId, ct) ?? action;
+        var summary = ActionOutcomeFormatter.Format(
+            concluded, approval.DecidedBy ?? "an administrator", null, null);
+        await AppendAsync(run, ++sequence, AgentStepKind.ActionOutcome, summary,
+            approval.ToolName, null, detail, steps, ct);
+        var failed = await FailAsync(run, "action_outcome_unknown", run.StepsUsed, ct);
+        return (false, failed, sequence,
+            "The approved action outcome is unknown. Recovery did not retry the write.");
+    }
+
+    private async Task<(bool Waiting, AgentRun Run, int Sequence, string? Error)> FailUnknownActionAsync(
+        AgentRun run, ApprovalRequest approval, ActionRecord action, List<AgentStep> steps, int sequence,
+        CancellationToken ct)
+    {
+        RecordGuardrail("action_outcome_unknown");
+        var message = $"The approved action '{approval.ToolName}' has an unknown outcome (operation {action.OperationId}). " +
+                      "The approval was consumed and no automatic retry was performed. An operator or human " +
+                      "decision is required before any new write.";
+        await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, message,
+            approval.ToolName, null, null, steps, ct);
+        var failed = await FailAsync(run, "action_outcome_unknown", run.StepsUsed, ct);
+        return (false, failed, sequence, message);
     }
 
     /// <summary>

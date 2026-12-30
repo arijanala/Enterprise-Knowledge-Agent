@@ -4,6 +4,7 @@ param(
     [string]$OpenCodeExecutable,
     [switch]$Local,
     [switch]$K8sDemo,
+    [string]$KubernetesBaseUrl,
     [switch]$Stop,
     [switch]$StopInfrastructure,
     [switch]$RemoveVolumes,
@@ -265,6 +266,10 @@ if ($RemoveVolumes -and -not $Stop) {
 if ($K8sDemo -and -not $Local) {
     throw '-K8sDemo only applies together with -Local.'
 }
+if (-not [string]::IsNullOrWhiteSpace($KubernetesBaseUrl)) {
+    if (-not $K8sDemo) { throw '-KubernetesBaseUrl requires -K8sDemo in local mode.' }
+    if ($KubernetesBaseUrl -notmatch '^https?://') { throw '-KubernetesBaseUrl must be an http(s) URL.' }
+}
 
 if ($Stop) {
     Stop-ManagedProcesses
@@ -356,6 +361,11 @@ if ($Local) {
     try {
         if ($K8sDemo) {
             $demoEnvironment = Read-K8sDemoSettings
+            if (-not [string]::IsNullOrWhiteSpace($KubernetesBaseUrl)) {
+                # Local verification only: point the app at a controlled fixture while keeping the
+                # demo namespace, token, CA and approval policy from infrastructure/.env.k8s-demo.
+                $demoEnvironment['Integrations__Kubernetes__BaseUrl'] = "$($KubernetesBaseUrl.TrimEnd('/'))/"
+            }
             foreach ($name in $demoEnvironment.Keys) {
                 $oldDemoEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
                 [Environment]::SetEnvironmentVariable($name, $demoEnvironment[$name])

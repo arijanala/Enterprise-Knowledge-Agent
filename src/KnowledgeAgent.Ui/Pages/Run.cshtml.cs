@@ -24,9 +24,26 @@ public sealed class RunModel(ApiClient api) : PageModel
 
     public IReadOnlyList<string> SharedGroups => Detail?.Run.SharedGroups ?? [];
 
+    public IReadOnlyList<ActionDto> Actions => Detail?.Actions ?? [];
+
+    public IReadOnlyList<ActionDto> UnknownActions =>
+        Actions.Where(action => string.Equals(action.State, "OutcomeUnknown", StringComparison.Ordinal)).ToArray();
+
+    public bool HasUnknownOutcome => UnknownActions.Count > 0;
+
     /// <summary>True when a privileged action ran before the run ended or failed.</summary>
     public bool HasExecutedAction =>
         Detail?.Steps.Any(step => string.Equals(step.Kind, "ActionOutcome", StringComparison.Ordinal)) == true;
+
+    public static string ActionStateLabel(string state) => state switch
+    {
+        "ApprovedNotStarted" => "Approved, not started",
+        "DispatchStarted" => "Dispatch started",
+        "ConfirmedSuccess" => "Confirmed success",
+        "KnownFailure" => "Known failure",
+        "OutcomeUnknown" => "Outcome unknown",
+        _ => state
+    };
 
     /// <summary>Runs record the owner's token subject, so the owner check is exact.</summary>
     public bool IsOwner => Detail is not null &&

@@ -118,6 +118,183 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
                 x.ToolName, x.ToolArguments, x.ToolResult, x.CreatedAt))
             .ToListAsync(ct);
 
+    public async Task<ActionRecord> EnsureActionAsync(ActionRecord action, CancellationToken ct)
+    {
+        var existing = await db.AgentActions.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.ApprovalId == action.ApprovalId &&
+                                       x.PolicyFingerprint == action.PolicyFingerprint, ct);
+        if (existing is not null) return Map(existing);
+
+        var row = new ActionRecordRow
+        {
+            Id = action.Id,
+            RunId = action.RunId,
+            TenantId = action.TenantId,
+            ApprovalId = action.ApprovalId,
+            ToolName = action.ToolName,
+            Arguments = action.Arguments,
+            ArgumentsHash = action.ArgumentsHash,
+            PolicyFingerprint = action.PolicyFingerprint,
+            State = action.State,
+            CreatedAt = action.CreatedAt,
+            UpdatedAt = action.UpdatedAt,
+            DispatchStartedAt = action.DispatchStartedAt,
+            CompletedAt = action.CompletedAt,
+            ResultSummary = action.ResultSummary
+        };
+        db.AgentActions.Add(row);
+        try
+        {
+            await db.SaveChangesAsync(ct);
+            return action;
+        }
+        catch (DbUpdateException ex) when (ex.InnerException is Npgsql.PostgresException { SqlState: "23505" })
+        {
+            // A concurrent writer persisted the same intent first. Return the durable winner; never
+            // replace its state with this caller's fresh ApprovedNotStarted record.
+            db.Entry(row).State = EntityState.Detached;
+            var winner = await db.AgentActions.AsNoTracking()
+                .SingleOrDefaultAsync(x => x.ApprovalId == action.ApprovalId &&
+                                           x.PolicyFingerprint == action.PolicyFingerprint, ct);
+            return winner is null ? action : Map(winner);
+        }
+    }
+
+    public async Task<ActionRecord?> GetLatestActionAsync(Guid approvalId, string tenantId, CancellationToken ct)
+    {
+        var row = await db.AgentActions.AsNoTracking()
+            .Where(x => x.ApprovalId == approvalId && x.TenantId == tenantId)
+            .OrderByDescending(x => x.CreatedAt)
+            .ThenByDescending(x => x.Id)
+            .FirstOrDefaultAsync(ct);
+        return row is null ? null : Map(row);
+    }
+
+    public async Task<IReadOnlyList<ActionRecord>> ListActionsAsync(Guid runId, CancellationToken ct)
+    {
+        var rows = await db.AgentActions.AsNoTracking()
+            .Where(x => x.RunId == runId)
+            .OrderBy(x => x.CreatedAt)
+            .ThenBy(x => x.Id)
+            .ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
+    public async Task<ActionRecord?> TryClaimActionAsync(
+        Guid actionId, string tenantId, string expectedPolicyFingerprint, DateTimeOffset now, CancellationToken ct)
+    {
+        await using var transaction = await db.Database.BeginTransactionAsync(ct);
+        var row = await db.AgentActions.AsNoTracking()
+            .SingleOrDefaultAsync(x => x.Id == actionId && x.TenantId == tenantId, ct);
+        if (row is null || row.State != ActionExecutionState.ApprovedNotStarted ||
+            !string.Equals(row.PolicyFingerprint, expectedPolicyFingerprint, StringComparison.Ordinal))
+        {
+            await transaction.RollbackAsync(ct);
+            return null;
+        }
+
+        // One conditional update claims the operation. The correlated approval check consumes the
+        // human approval in the same transaction, so neither a second worker nor recovery can
+        // dispatch the same approved operation twice.
+        var affected = await db.AgentActions
+            .Where(x => x.Id == actionId && x.TenantId == tenantId &&
+                        x.State == ActionExecutionState.ApprovedNotStarted &&
+                        x.PolicyFingerprint == expectedPolicyFingerprint &&
+                        db.AgentApprovals.Any(a => a.Id == x.ApprovalId && a.TenantId == tenantId &&
+                            a.Decision == ApprovalDecision.Approved && a.ExecutedAt == null &&
+                            (a.PolicyFingerprint == null || a.PolicyFingerprint == expectedPolicyFingerprint)))
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.State, ActionExecutionState.DispatchStarted)
+                .SetProperty(x => x.DispatchStartedAt, (DateTimeOffset?)now)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        if (affected == 0)
+        {
+            await transaction.RollbackAsync(ct);
+            return null;
+        }
+
+        var consumed = await db.AgentApprovals
+            .Where(a => a.Id == row.ApprovalId && a.TenantId == tenantId &&
+                        a.Decision == ApprovalDecision.Approved && a.ExecutedAt == null)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(a => a.ExecutedAt, (DateTimeOffset?)now)
+                .SetProperty(a => a.PolicyFingerprint, expectedPolicyFingerprint), ct);
+        if (consumed == 0)
+        {
+            await transaction.RollbackAsync(ct);
+            return null;
+        }
+
+        await transaction.CommitAsync(ct);
+        return Map(row) with
+        {
+            State = ActionExecutionState.DispatchStarted,
+            DispatchStartedAt = now,
+            UpdatedAt = now
+        };
+    }
+
+    public async Task<bool> TryCompleteActionAsync(
+        Guid actionId, string tenantId, ActionExecutionState state, string resultSummary,
+        ActionReconciliationEvidence? reconciliation, DateTimeOffset now, CancellationToken ct)
+    {
+        if (state is not (ActionExecutionState.ConfirmedSuccess or ActionExecutionState.KnownFailure or ActionExecutionState.OutcomeUnknown))
+            throw new ArgumentOutOfRangeException(nameof(state), "Only a terminal action state can complete a dispatch.");
+
+        bool? stateObserved = reconciliation?.StateObserved;
+        bool? requestedObserved = reconciliation?.RequestedStateObserved;
+        string? reconciliationSummary = reconciliation?.Summary;
+        string? reconciliationSource = reconciliation?.Source;
+        DateTimeOffset? reconciledAt = reconciliation?.ObservedAt;
+        int? desiredReplicas = reconciliation?.DesiredReplicas;
+        int? readyReplicas = reconciliation?.ReadyReplicas;
+
+        var affected = await db.AgentActions
+            .Where(x => x.Id == actionId && x.TenantId == tenantId &&
+                        x.State == ActionExecutionState.DispatchStarted)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.State, state)
+                .SetProperty(x => x.ResultSummary, resultSummary)
+                .SetProperty(x => x.CompletedAt, (DateTimeOffset?)now)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now)
+                .SetProperty(x => x.ReconciliationStateObserved, stateObserved)
+                .SetProperty(x => x.RequestedStateObserved, requestedObserved)
+                .SetProperty(x => x.ReconciliationSummary, reconciliationSummary)
+                .SetProperty(x => x.ReconciliationSource, reconciliationSource)
+                .SetProperty(x => x.ReconciledAt, reconciledAt)
+                .SetProperty(x => x.ObservedDesiredReplicas, desiredReplicas)
+                .SetProperty(x => x.ObservedReadyReplicas, readyReplicas), ct);
+        return affected > 0;
+    }
+
+    public async Task<bool> TryCloseUnstartedActionAsync(
+        Guid actionId, string tenantId, string reason, DateTimeOffset now, CancellationToken ct)
+    {
+        var affected = await db.AgentActions
+            .Where(x => x.Id == actionId && x.TenantId == tenantId &&
+                        x.State == ActionExecutionState.ApprovedNotStarted)
+            .ExecuteUpdateAsync(setters => setters
+                .SetProperty(x => x.State, ActionExecutionState.KnownFailure)
+                .SetProperty(x => x.ResultSummary, reason)
+                .SetProperty(x => x.CompletedAt, (DateTimeOffset?)now)
+                .SetProperty(x => x.UpdatedAt, (DateTimeOffset?)now), ct);
+        return affected > 0;
+    }
+
+    public async Task<IReadOnlyList<ActionRecord>> ListOrphanedDispatchedActionsAsync(int take, CancellationToken ct)
+    {
+        var rows = await db.AgentActions.AsNoTracking()
+            .Where(x => x.State == ActionExecutionState.DispatchStarted &&
+                        db.AgentRuns.Any(r => r.Id == x.RunId &&
+                            (r.Status == AgentRunStatus.Failed ||
+                             r.Status == AgentRunStatus.Cancelled ||
+                             r.Status == AgentRunStatus.Completed)))
+            .OrderBy(x => x.DispatchStartedAt)
+            .Take(take)
+            .ToListAsync(ct);
+        return rows.Select(Map).ToArray();
+    }
+
     public async Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct)
     {
         var row = await db.AgentApprovals.SingleOrDefaultAsync(x => x.Id == request.Id, ct);
@@ -533,6 +710,21 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.Id, row.RunId, row.TenantId, row.ToolName, row.ArgumentsHash, row.Arguments, row.RequestedBy,
         row.Decision, row.CreatedAt, row.DecidedBy, row.DecidedAt, row.Comment, row.ExecutedAt,
         row.PolicyFingerprint);
+
+    private static ActionRecord Map(ActionRecordRow row) => new(
+        row.Id, row.RunId, row.TenantId, row.ApprovalId, row.ToolName, row.Arguments, row.ArgumentsHash,
+        row.PolicyFingerprint, row.State, row.CreatedAt, row.UpdatedAt, row.DispatchStartedAt,
+        row.CompletedAt, row.ResultSummary,
+        row.ReconciliationStateObserved is null || row.ReconciledAt is null
+            ? null
+            : new ActionReconciliationEvidence(
+                row.ReconciliationStateObserved.Value,
+                row.RequestedStateObserved,
+                row.ReconciliationSummary ?? string.Empty,
+                row.ReconciliationSource ?? string.Empty,
+                row.ReconciledAt.Value,
+                row.ObservedDesiredReplicas,
+                row.ObservedReadyReplicas));
 
     private static AgentRun Map(AgentRunRow row) => new(
         row.Id, row.TenantId, row.CreatedBy, row.Goal, row.Status, row.StepsUsed, row.MaxSteps,

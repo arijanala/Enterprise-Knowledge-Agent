@@ -19,13 +19,34 @@ public sealed record ToolDescriptor(
     string? Impact = null,
     bool Reversible = true);
 
-/// <summary>Everything a tool may know about the caller. Values come from the validated JWT only.</summary>
-public sealed record ToolInvocationContext(string TenantId, string UserId, AccessScope Scope, Guid RunId);
+/// <summary>
+/// Everything a tool may know about the caller. Values come from the validated JWT only. OperationId
+/// is the stable action ID for an approved privileged call, so an adapter can pass it as an
+/// idempotency or correlation key when the downstream service supports one.
+/// </summary>
+public sealed record ToolInvocationContext(
+    string TenantId, string UserId, AccessScope Scope, Guid RunId, string? OperationId = null);
 
-public sealed record ToolResult(bool Succeeded, string Observation)
+/// <summary>
+/// Outcome of one tool call. OutcomeUnknown means the request may have reached the downstream
+/// system and taken effect, but no definite success or failure was observed. It is never treated
+/// as success and never retried automatically.
+/// </summary>
+public sealed record ToolResult(bool Succeeded, string Observation, bool OutcomeUnknown = false)
 {
     public static ToolResult Ok(string observation) => new(true, observation);
     public static ToolResult Fail(string observation) => new(false, observation);
+    public static ToolResult Unknown(string observation) => new(false, observation, OutcomeUnknown: true);
+}
+
+/// <summary>
+/// Optional contract for tools that can safely reconcile an ambiguous privileged action with a
+/// read-only check. Implementations must never send the write request again.
+/// </summary>
+public interface IActionReconciler
+{
+    Task<ActionReconciliationEvidence> ReconcileAsync(
+        IReadOnlyDictionary<string, string> arguments, ToolInvocationContext context, CancellationToken ct);
 }
 
 public interface IAgentTool
@@ -120,6 +141,46 @@ public interface IAgentRunStore
     /// cursor, so each poll reads only the rows it has not sent yet.
     /// </summary>
     Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct);
+    /// <summary>
+    /// Persists an action intent before dispatch, or returns the existing record for the same
+    /// approval and policy fingerprint. It never overwrites a claimed or completed operation.
+    /// </summary>
+    Task<ActionRecord> EnsureActionAsync(ActionRecord action, CancellationToken ct);
+
+    /// <summary>The newest durable action record for an approval, or null for a legacy approval.</summary>
+    Task<ActionRecord?> GetLatestActionAsync(Guid approvalId, string tenantId, CancellationToken ct);
+
+    /// <summary>All durable action records for a run, oldest first.</summary>
+    Task<IReadOnlyList<ActionRecord>> ListActionsAsync(Guid runId, CancellationToken ct);
+
+    /// <summary>
+    /// Atomically moves one approved action from ApprovedNotStarted to DispatchStarted and consumes
+    /// the approval. Only one worker or recovery path can win; a loser must not dispatch.
+    /// </summary>
+    Task<ActionRecord?> TryClaimActionAsync(
+        Guid actionId, string tenantId, string expectedPolicyFingerprint, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Concludes a dispatched action as ConfirmedSuccess, KnownFailure or OutcomeUnknown. Only a
+    /// DispatchStarted action can move, so a recovered or duplicate writer cannot overwrite a result.
+    /// </summary>
+    Task<bool> TryCompleteActionAsync(
+        Guid actionId, string tenantId, ActionExecutionState state, string resultSummary,
+        ActionReconciliationEvidence? reconciliation, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Closes an action that never dispatched (expired, denied or stale before dispatch) as a known
+    /// failure. A DispatchStarted action is never changed by this method.
+    /// </summary>
+    Task<bool> TryCloseUnstartedActionAsync(
+        Guid actionId, string tenantId, string reason, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>
+    /// Dispatched actions whose run is already terminal. Recovery uses this to reconcile safely
+    /// without ever touching a live run or dispatching the write again.
+    /// </summary>
+    Task<IReadOnlyList<ActionRecord>> ListOrphanedDispatchedActionsAsync(int take, CancellationToken ct);
+
     Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct);
     Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct);
     Task<ApprovalRequest?> GetLatestApprovalAsync(Guid runId, CancellationToken ct);

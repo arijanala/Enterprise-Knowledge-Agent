@@ -49,10 +49,11 @@ public sealed record DeploymentInfo(
     string Status,
     DateTimeOffset? UpdatedAt);
 
-public sealed record DeploymentScaleResult(bool Succeeded, string Message)
+public sealed record DeploymentScaleResult(bool Succeeded, string Message, bool OutcomeUnknown = false)
 {
     public static DeploymentScaleResult Scaled(string message) => new(true, message);
     public static DeploymentScaleResult Failed(string message) => new(false, message);
+    public static DeploymentScaleResult Unknown(string message) => new(false, message, OutcomeUnknown: true);
 }
 
 /// <summary>
@@ -84,12 +85,14 @@ public sealed record TicketSummary(
     string Summary,
     DateTimeOffset? CreatedAt);
 
-public sealed record TicketCreateResult(bool Succeeded, string? Reference = null, string? Message = null)
+public sealed record TicketCreateResult(bool Succeeded, string? Reference = null, string? Message = null, bool OutcomeUnknown = false)
 {
     public static TicketCreateResult Created(string reference) =>
         new(true, Reference: reference, Message: $"Created ticket {reference}.");
 
     public static TicketCreateResult Failed(string message) => new(false, Message: message);
+
+    public static TicketCreateResult Unknown(string message) => new(false, Message: message, OutcomeUnknown: true);
 }
 
 /// <summary>
@@ -111,6 +114,15 @@ public interface ITicketCreator
     bool Enabled { get; }
     Task<TicketCreateResult> CreateAsync(
         string tenantId, string service, string severity, string summary, string requestedBy, CancellationToken ct);
+
+    /// <summary>
+    /// Creates one ticket with the stable operation ID. Adapters that support an idempotency header
+    /// use it; older implementations keep their existing behavior through this default overload.
+    /// </summary>
+    Task<TicketCreateResult> CreateAsync(
+        string tenantId, string service, string severity, string summary, string requestedBy,
+        CancellationToken ct, string? operationId) =>
+        CreateAsync(tenantId, service, severity, summary, requestedBy, ct);
 }
 
 /// <summary>One read-only incident signal: a metric, alert or recent event.</summary>

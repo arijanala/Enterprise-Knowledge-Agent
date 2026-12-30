@@ -50,12 +50,19 @@ public sealed class CreateIncidentTicketTool(
         if (ticketing.Enabled)
         {
             var created = await ticketing.CreateAsync(
-                context.TenantId, service, severity, summary, context.UserId, ct);
-            if (!created.Succeeded || string.IsNullOrWhiteSpace(created.Reference))
-                return ToolResult.Fail(created.Message ??
-                    "The ticketing system is unavailable; no ticket was created.");
-            return ToolResult.Ok(
-                $"Created {created.Reference} for {service} at {severity}: {summary} (source: ticketing)");
+                context.TenantId, service, severity, summary, context.UserId, ct, context.OperationId);
+            if (created.Succeeded && !string.IsNullOrWhiteSpace(created.Reference))
+            {
+                return ToolResult.Ok(
+                    $"Created {created.Reference} for {service} at {severity}: {summary} (source: ticketing)");
+            }
+            if (created.OutcomeUnknown)
+            {
+                return ToolResult.Unknown(created.Message ??
+                    "The ticketing outcome is unknown; a ticket may have been created. It will not be retried automatically.");
+            }
+            return ToolResult.Fail(created.Message ??
+                "The ticketing request was rejected; no ticket was created.");
         }
 
         var ticket = await tickets.CreateAsync(context.TenantId, service, severity, summary,

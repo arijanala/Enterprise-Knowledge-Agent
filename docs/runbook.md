@@ -139,6 +139,42 @@ What to verify in the timeline and approval inbox:
    policy change before execution and execute-once behavior are the same as for every other
    privileged tool.
 
+### Uncertain outcome (ambiguous scale) verification
+
+Approval, dispatch and confirmed outcome are different things. Approval is a person's decision to
+allow the exact stored call. Dispatch is the point where the worker atomically claims the durable
+action intent and sends the write. Confirmed success or known failure is only recorded when the
+adapter returns a definitive result. If a timeout or connection loss happens after dispatch, the
+outcome is `OutcomeUnknown`; the approval is consumed and no automatic retry occurs. Target-state
+reconciliation is a separate, read-only observation after that ambiguity: it records what the
+target reports now (for `scale_deployment`, desired and ready replicas separately) and never proves
+that the original call succeeded.
+
+To exercise this against the disposable demo only, use the local fixture that applies one scale
+call through the operator's kubectl and drops the response:
+
+```powershell
+node scripts/k8s-ambiguous-fixture.mjs
+./run.ps1 -Local -K8sDemo -SkipBuild -SkipMigration -KubernetesBaseUrl http://127.0.0.1:16444/
+./scripts/k8s-demo.ps1 degrade
+# Run the scale goal in the browser as alice and approve once as admin.
+# Confirm: one PATCH at /fixture/status, run Failed as action_outcome_unknown, UI shows
+# Outcome unknown, recorded approval, reconciliation evidence (desired=3, ready distinct),
+# the approval was consumed, and no automatic retry.
+./scripts/k8s-demo.ps1 recover
+kubectl -n knowledge-agent-demo scale deployment/payments-api --replicas=2
+./scripts/k8s-demo.ps1 down
+```
+
+Reconciliation support: `scale_deployment` reads the deployment after an ambiguous result and
+records desired and ready replica counts separately. `create_incident_ticket` passes the stable
+action operation ID in the configured idempotency/correlation header only when
+`Integrations:Ticketing:IdempotencyHeader` is set and the service supports it; otherwise an ambiguous
+ticket create stays `OutcomeUnknown` and is not retried automatically. `restart_service` is
+simulated and has no downstream reconciliation. Application-level execute-once cannot guarantee
+exactly-once side effects in an external system: an operator must verify the target and start any
+new write through a fresh human decision.
+
 Stop the app and return to the default offline configuration by recreating `api` and `worker`
 without the overlay (`./run.ps1`). `down` removes only the cluster `knowledge-agent-k8s-demo` and
 the generated credentials file; it does not touch Compose volumes or other clusters.
@@ -166,6 +202,11 @@ Common issues:
   is bounded by `Agent:MaxModelCallAttempts` and `Agent:MaxMalformedResponseRetries`, and an already
   executed action is never retried. Check the terminal guardrail and `ActionOutcome` steps to see
   whether a privileged action ran before the failure.
+- A run fails as `action_outcome_unknown`: an approved write started, but the downstream response was
+  ambiguous. The approval was consumed, no automatic retry occurred, and the action is
+  `OutcomeUnknown`. Review the run page's `Outcome unknown` panel and `ActionOutcome` reconciliation
+  evidence; verify the target system directly and require a fresh human-approved action before any
+  new write. Do not delete or reset the action record to make it retry.
 
 ## Approval inbox (`/Approvals`)
 

@@ -48,10 +48,32 @@ public sealed record ApprovalResponse(
     string? Comment,
     DateTimeOffset? ExecutedAt);
 
+public sealed record ActionReconciliationResponse(
+    bool StateObserved,
+    bool? RequestedStateObserved,
+    string Summary,
+    string Source,
+    DateTimeOffset ObservedAt,
+    int? DesiredReplicas,
+    int? ReadyReplicas);
+
+public sealed record ActionResponse(
+    Guid Id,
+    string OperationId,
+    Guid ApprovalId,
+    string ToolName,
+    string State,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset? DispatchStartedAt,
+    DateTimeOffset? CompletedAt,
+    string? ResultSummary,
+    ActionReconciliationResponse? Reconciliation);
+
 public sealed record AgentRunDetailResponse(
     AgentRunResponse Run,
     IReadOnlyList<AgentStepResponse> Steps,
-    IReadOnlyList<ApprovalResponse> Approvals);
+    IReadOnlyList<ApprovalResponse> Approvals,
+    IReadOnlyList<ActionResponse> Actions);
 
 public sealed record ApprovalEvidenceResponse(string Kind, string Title, string Detail);
 
@@ -169,8 +191,10 @@ public static class AgentEndpoints
 
             var steps = await runs.ListStepsAsync(run.Id, ct);
             var approvals = await runs.ListApprovalsAsync(run.Id, ct);
+            var actions = await runs.ListActionsAsync(run.Id, ct);
             return Results.Ok(new AgentRunDetailResponse(
-                ToResponse(run), steps.Select(ToResponse).ToArray(), approvals.Select(ToResponse).ToArray()));
+                ToResponse(run), steps.Select(ToResponse).ToArray(), approvals.Select(ToResponse).ToArray(),
+                actions.Select(ToResponse).ToArray()));
         });
 
         api.MapPost("/runs/{id:guid}/cancel",
@@ -436,6 +460,18 @@ public static class AgentEndpoints
                     (clock.GetUtcNow() - approval.CreatedAt).TotalSeconds,
                     new KeyValuePair<string, object?>("decision", decidedLabel));
 
+                // Persist the durable action intent before the worker resumes or any request is sent.
+                // It is bound to this approval, exact arguments/hash, policy fingerprint and a stable
+                // operation ID; the runner must claim it atomically before dispatch.
+                if (decided.Decision == ApprovalDecision.Approved)
+                {
+                    var intentAt = clock.GetUtcNow();
+                    await runs.EnsureActionAsync(new ActionRecord(
+                        Guid.NewGuid(), decided.RunId, tenant, decided.Id, decided.ToolName,
+                        decided.Arguments, decided.ArgumentsHash, fingerprint,
+                        ActionExecutionState.ApprovedNotStarted, intentAt, UpdatedAt: intentAt), ct);
+                }
+
                 var pendingRun = await runs.GetRunAsync(runId, tenant, ct);
                 if (pendingRun is null) return Results.NotFound();
 
@@ -561,6 +597,20 @@ public static class AgentEndpoints
         approval.Id, approval.RunId, approval.ToolName, approval.Arguments, approval.RequestedBy,
         approval.Decision.ToString(), approval.CreatedAt, approval.DecidedBy, approval.DecidedAt, approval.Comment,
         approval.ExecutedAt);
+
+    private static ActionResponse ToResponse(ActionRecord action) => new(
+        action.Id, action.OperationId, action.ApprovalId, action.ToolName, action.State.ToString(),
+        action.CreatedAt, action.DispatchStartedAt, action.CompletedAt, action.ResultSummary,
+        action.Reconciliation is null
+            ? null
+            : new ActionReconciliationResponse(
+                action.Reconciliation.StateObserved,
+                action.Reconciliation.RequestedStateObserved,
+                action.Reconciliation.Summary,
+                action.Reconciliation.Source,
+                action.Reconciliation.ObservedAt,
+                action.Reconciliation.DesiredReplicas,
+                action.Reconciliation.ReadyReplicas));
 
     private static ApprovalContextResponse ToContext(ApprovalContext context) => new(
         context.Approval.Id, context.Approval.RunId, context.Run.Goal, context.Approval.ToolName,

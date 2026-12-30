@@ -235,6 +235,12 @@ public sealed class TicketingOptions
     public int TimeoutSeconds { get; set; } = 5;
     /// <summary>Most open tickets read for one service.</summary>
     public int MaxTickets { get; set; } = 10;
+    /// <summary>
+    /// Optional HTTP header the configured ticketing service supports for idempotent creates, for
+    /// example <c>Idempotency-Key</c>. Empty means the service has no supported key, so an ambiguous
+    /// create stays OutcomeUnknown and is never retried automatically.
+    /// </summary>
+    public string IdempotencyHeader { get; set; } = "";
 }
 
 /// <summary>

@@ -100,8 +100,11 @@ public static class ServiceCollectionExtensions
             .Validate(o => !o.Ticketing.Enabled ||
                            (Uri.TryCreate(o.Ticketing.BaseUrl, UriKind.Absolute, out _) &&
                             o.Ticketing.TimeoutSeconds is >= 1 and <= 30 &&
-                            o.Ticketing.MaxTickets is >= 1 and <= 50),
-                "The ticketing integration is enabled without an absolute base URL, a valid timeout or a ticket limit.")
+                            o.Ticketing.MaxTickets is >= 1 and <= 50 &&
+                            (string.IsNullOrEmpty(o.Ticketing.IdempotencyHeader) ||
+                             (o.Ticketing.IdempotencyHeader.Length <= 64 &&
+                              o.Ticketing.IdempotencyHeader.All(c => char.IsAsciiLetterOrDigit(c) || c is '-' or '_')))),
+                "The ticketing integration is enabled without an absolute base URL, a valid timeout, a ticket limit or a valid idempotency header.")
             .Validate(o => !o.Telemetry.Enabled ||
                            (Uri.TryCreate(o.Telemetry.BaseUrl, UriKind.Absolute, out _) &&
                             o.Telemetry.TimeoutSeconds is >= 1 and <= 30 &&

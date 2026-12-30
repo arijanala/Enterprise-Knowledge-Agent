@@ -99,8 +99,18 @@ public sealed class HttpTicketClient(
         }
     }
 
-    public async Task<TicketCreateResult> CreateAsync(
-        string tenantId, string service, string severity, string summary, string requestedBy, CancellationToken ct)
+    public Task<TicketCreateResult> CreateAsync(
+        string tenantId, string service, string severity, string summary, string requestedBy, CancellationToken ct) =>
+        CreateWithOperationAsync(tenantId, service, severity, summary, requestedBy, null, ct);
+
+    public Task<TicketCreateResult> CreateAsync(
+        string tenantId, string service, string severity, string summary, string requestedBy,
+        CancellationToken ct, string? operationId) =>
+        CreateWithOperationAsync(tenantId, service, severity, summary, requestedBy, operationId, ct);
+
+    private async Task<TicketCreateResult> CreateWithOperationAsync(
+        string tenantId, string service, string severity, string summary, string requestedBy,
+        string? operationId, CancellationToken ct)
     {
         var settings = options.Value.Ticketing;
         if (!Enabled) return TicketCreateResult.Failed("The ticketing integration is not enabled.");
@@ -114,6 +124,13 @@ public sealed class HttpTicketClient(
             using var request = new HttpRequestMessage(
                 HttpMethod.Post, $"{settings.BaseUrl.TrimEnd('/')}/tickets");
             AddToken(request, settings.Token);
+            // Send the stable operation ID only when the configured service explicitly supports an
+            // idempotency header. Without one, an ambiguous create remains unknown and is not retried.
+            if (!string.IsNullOrWhiteSpace(settings.IdempotencyHeader) &&
+                !string.IsNullOrWhiteSpace(operationId))
+            {
+                request.Headers.TryAddWithoutValidation(settings.IdempotencyHeader, operationId);
+            }
             request.Content = JsonContent.Create(new
             {
                 service,
@@ -129,8 +146,15 @@ public sealed class HttpTicketClient(
                 IntegrationObservability.LogFailure(
                     logger, "ticketing", "create", IntegrationReasons.HttpError, (int)response.StatusCode);
                 IntegrationObservability.Record("ticketing", "create", false, IntegrationReasons.HttpError);
+                var status = (int)response.StatusCode;
+                if (status == 408 || status >= 500)
+                {
+                    return TicketCreateResult.Unknown(
+                        $"The ticketing API returned {status} after the create request was sent; a ticket may have " +
+                        "been created. The outcome is unknown and the request will not be retried automatically.");
+                }
                 return TicketCreateResult.Failed(
-                    $"The ticketing API returned {(int)response.StatusCode}; no ticket was created.");
+                    $"The ticketing API returned {status}; the ticket request was rejected and no ticket was created.");
             }
 
             using var document = JsonDocument.Parse(await BoundedResponse.ReadStringAsync(
@@ -143,8 +167,9 @@ public sealed class HttpTicketClient(
                 IntegrationObservability.LogFailure(
                     logger, "ticketing", "create", IntegrationReasons.InvalidResponse);
                 IntegrationObservability.Record("ticketing", "create", false, IntegrationReasons.InvalidResponse);
-                return TicketCreateResult.Failed(
-                    "The ticketing API did not return a ticket reference; treat the ticket as not created.");
+                return TicketCreateResult.Unknown(
+                    "The ticketing API answered without a ticket reference; a ticket may have been created. " +
+                    "The outcome is unknown and the request will not be retried automatically.");
             }
 
             IntegrationObservability.Record("ticketing", "create", true, IntegrationReasons.Ok);
@@ -155,7 +180,9 @@ public sealed class HttpTicketClient(
             var reason = IntegrationObservability.Classify(ex);
             IntegrationObservability.LogFailure(logger, "ticketing", "create", reason);
             IntegrationObservability.Record("ticketing", "create", false, reason);
-            return TicketCreateResult.Failed("The ticketing system is unavailable; no ticket was created.");
+            return TicketCreateResult.Unknown(
+                "The ticketing request timed out, lost its connection or returned an unreadable response after dispatch; " +
+                "a ticket may have been created. The outcome is unknown and the request will not be retried automatically.");
         }
     }
 

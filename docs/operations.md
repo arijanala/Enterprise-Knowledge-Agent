@@ -188,9 +188,21 @@ dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTest
 
 To include the PostgreSQL store lane, create a disposable database and set `KNOWLEDGE_TEST_POSTGRES`
 to its connection string before running the integration tests; drop only that disposable database
-afterwards. The opt-in live Kubernetes test runs only through `./scripts/k8s-demo.ps1 verify`
+afterwards. The lane includes durable action-intent claim races (exactly one worker can dispatch an
+approved operation and a late intent write never resets it) and crash-recovery races after dispatch
+(recovery records read-only reconciliation and never calls the write tool). The opt-in live
+Kubernetes test runs only through `./scripts/k8s-demo.ps1 verify`
 (or with `KNOWLEDGE_AGENT_LIVE_K8S_BASEURL` and `KNOWLEDGE_AGENT_LIVE_K8S_TOKEN` set) against the
 disposable demo cluster.
+
+For the ambiguous-outcome UI check, start `node scripts/k8s-ambiguous-fixture.mjs` and run the host
+app with `./run.ps1 -Local -K8sDemo -SkipBuild -SkipMigration -KubernetesBaseUrl http://127.0.0.1:16444/`.
+The fixture accepts only the disposable `knowledge-agent-demo/payments-api` target, applies one
+scale through the operator's kubectl and drops the response. Confirm the UI shows `Outcome unknown`,
+the consumed approval, the read-only reconciliation evidence (desired and ready separately), and
+that `/fixture/status` reports exactly one PATCH. Restore `payments-api` to 2 replicas and healthy
+state, stop the host app and fixture, and run `./scripts/k8s-demo.ps1 down` to remove only the named
+demo cluster and generated credentials.
 
 For a clean-slate all-Docker acceptance run on fresh volumes, use an isolated Compose project name
 and a disposable env file (for example the k8s demo overlay). Stop conflicting original stack
@@ -262,11 +274,11 @@ the first sweep runs about one minute after worker startup.
 | `Retention:RunDays` | 30 | Deletes `agent_runs` rows whose `CompletedAt` is older than the cutoff. `0` disables the run purge. |
 | `Retention:PurgeIntervalMinutes` | 60 | How often the worker sweeps; values below 5 are raised to 5. |
 
-Deleting an `agent_runs` row cascades to its `agent_steps` and `agent_approvals` in PostgreSQL (the
-in-memory store removes the matching steps and approvals). Audit events are a separate table and
-are retained by `Retention:AuditDays` only. Runs without `CompletedAt` (`Queued`, `Running` or
-`WaitingForApproval`) are never purged. A finished run's deletion does not delete its incident
-tickets or audit rows.
+Deleting an `agent_runs` row cascades to its `agent_steps`, `agent_approvals` and
+`agent_action_records` in PostgreSQL (the in-memory store removes the matching steps, approvals and
+action records). Audit events are a separate table and are retained by `Retention:AuditDays` only.
+Runs without `CompletedAt` (`Queued`, `Running` or `WaitingForApproval`) are never purged. A
+finished run's deletion does not delete its incident tickets or audit rows.
 
 There is **no automatic document retention**. Documents, their grants, stored files and Qdrant
 vectors remain until an administrator deletes the document. `RetentionWorker` does not purge

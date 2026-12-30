@@ -148,13 +148,24 @@ Every tool receives a `ToolInvocationContext` built from the validated token: te
 | `agent_runs` | Goal, status, step budget, answer or failure reason, timestamps, queued ACL snapshot, teams the owner shared the run with. |
 | `agent_steps` | Dense per-run sequence: thought, tool call, observation, answer, guardrail, approval. |
 | `agent_approvals` | Tool, arguments JSON, arguments hash, requester, decision, decider, `ExecutedAt`. |
+| `agent_action_records` | Durable action intent per `(approval, policy fingerprint)`: stable operation ID, exact arguments/hash, state (`ApprovedNotStarted`, `DispatchStarted`, `ConfirmedSuccess`, `KnownFailure`, `OutcomeUnknown`), dispatch/completion times, result summary and read-only reconciliation evidence. |
 | `service_health` | Demo service catalog with status, summary and last restart. |
 | `incident_tickets` | Tickets created by the agent, with who resolved them and when. |
 | `documents`, `document_grants` | Runbook corpus and ACLs (chunks live in Qdrant). |
 | `audit_events` | Append-only operational audit. |
 
-A unique index on `(run_id, tool_name, arguments_hash)` keeps one approval per invocation. Steps
-cascade-delete with their run.
+A unique index on `(run_id, tool_name, arguments_hash)` keeps one approval per invocation. A unique
+index on `(approval_id, policy_fingerprint)` keeps one action intent per approved operation.
+Steps, approvals and action records cascade-delete with their run.
+
+Approval records a human decision. Dispatch is the atomic claim that consumes the approval and
+sends the write. Confirmed success or known failure needs a definitive adapter result. If a write
+was dispatched and the result is ambiguous, the action stays `OutcomeUnknown`: the approval is
+consumed, the run fails as `action_outcome_unknown`, and no automatic retry occurs. Recovery of an
+orphaned `DispatchStarted` action performs only read-only reconciliation. Reconciliation evidence is
+an observation of target state after the ambiguity, not proof that the original call succeeded.
+Application-level execute-once protection cannot guarantee exactly-once side effects in an external
+system.
 
 ## Retrieval path
 

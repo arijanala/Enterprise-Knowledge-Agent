@@ -64,13 +64,110 @@ else
         {
             <div class="alert alert-error" role="alert">
                 The run stopped: <strong>@run.FailureReason</strong>
-                @if (Model.HasExecutedAction)
+                @if (Model.HasUnknownOutcome)
+                {
+                    <p>An approved action has an <strong>outcome unknown</strong>. The approval was consumed and no automatic retry was performed. An operator or human decision is required before any new write.</p>
+                }
+                else if (Model.HasExecutedAction)
                 {
                     <p>A privileged action was approved and executed before this failure. See the ActionOutcome step below. The run did not complete and no service recovery is confirmed.</p>
                 }
             </div>
         }
     </section>
+
+    @if (Model.HasUnknownOutcome)
+    {
+        <section class="card" id="outcome-unknown" role="alert">
+            <h2>Outcome unknown</h2>
+            <p>
+                At least one approved action was dispatched, but the system could not confirm whether the downstream
+                change took effect. The approval was consumed and the write was not retried automatically. Verify the
+                target state before an operator or human starts a new write.
+            </p>
+            @foreach (var action in Model.UnknownActions)
+            {
+                <div class="card card-muted">
+                    <p><strong>@action.ToolName</strong> · operation <code>@action.OperationId</code></p>
+                    <p class="muted">
+                        Approval <code>@action.ApprovalId</code> · dispatch started
+                        @(action.DispatchStartedAt?.ToString("u") ?? "unknown")
+                    </p>
+                    <p>Returned result: @action.ResultSummary</p>
+                    @if (action.Reconciliation is { } reconciliation)
+                    {
+                        <div class="evidence">
+                            <div class="evidence-title">
+                                Reconciliation evidence · @reconciliation.Source · observed
+                                @reconciliation.ObservedAt.ToString("u")
+                            </div>
+                            <p>@reconciliation.Summary</p>
+                            @if (reconciliation.RequestedStateObserved is not null)
+                            {
+                                <p>
+                                    Requested desired state observed:
+                                    <strong>@(reconciliation.RequestedStateObserved.Value ? "yes" : "no")</strong>.
+                                    Observed desired replicas:
+                                    @(reconciliation.DesiredReplicas?.ToString() ?? "unknown"); ready replicas:
+                                    @(reconciliation.ReadyReplicas?.ToString() ?? "unknown") (ready state is separate).
+                                    A matching target state after an ambiguous result does not prove the original call succeeded.
+                                </p>
+                            }
+                        </div>
+                    }
+                    else
+                    {
+                        <p class="muted">No reconciliation evidence was recorded. The outcome remains unknown.</p>
+                    }
+                </div>
+            }
+        </section>
+    }
+
+    @if (Model.Actions.Count > 0)
+    {
+        <section class="card" id="action-records">
+            <h2>Privileged action records</h2>
+            @foreach (var action in Model.Actions)
+            {
+                <div class="card card-muted action-record">
+                    <p>
+                        <strong>@action.ToolName</strong>
+                        <span class="badge @(action.State == "OutcomeUnknown" ? "badge-danger" : "badge-ok")">
+                            @RunModel.ActionStateLabel(action.State)
+                        </span>
+                    </p>
+                    <p class="muted">
+                        Approval <code>@action.ApprovalId</code> · operation <code>@action.OperationId</code> ·
+                        created @action.CreatedAt.ToString("u") · dispatch started
+                        @(action.DispatchStartedAt?.ToString("u") ?? "not started") · completed
+                        @(action.CompletedAt?.ToString("u") ?? "not completed")
+                    </p>
+                    @if (!string.IsNullOrWhiteSpace(action.ResultSummary))
+                    {
+                        <p>Result: @action.ResultSummary</p>
+                    }
+                    @if (action.Reconciliation is { } evidence)
+                    {
+                        <div class="evidence">
+                            <div class="evidence-title">
+                                Reconciliation · @evidence.Source · @evidence.ObservedAt.ToString("u")
+                            </div>
+                            <p>@evidence.Summary</p>
+                            @if (evidence.RequestedStateObserved is not null)
+                            {
+                                <p class="muted">
+                                    Requested desired state observed: @(evidence.RequestedStateObserved.Value ? "yes" : "no") ·
+                                    desired @(evidence.DesiredReplicas?.ToString() ?? "unknown") ·
+                                    ready @(evidence.ReadyReplicas?.ToString() ?? "unknown") (separate from desired)
+                                </p>
+                            }
+                        </div>
+                    }
+                </div>
+            }
+        </section>
+    }
 
     @if (Model.IsOwner)
     {

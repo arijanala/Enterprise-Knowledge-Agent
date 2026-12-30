@@ -13,6 +13,7 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
     public DbSet<AgentRunRow> AgentRuns => Set<AgentRunRow>();
     public DbSet<AgentStepRow> AgentSteps => Set<AgentStepRow>();
     public DbSet<ApprovalRow> AgentApprovals => Set<ApprovalRow>();
+    public DbSet<ActionRecordRow> AgentActions => Set<ActionRecordRow>();
     public DbSet<ServiceHealthRow> ServiceHealth => Set<ServiceHealthRow>();
     public DbSet<IncidentTicketRow> IncidentTickets => Set<IncidentTicketRow>();
 
@@ -119,6 +120,27 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             // One decision per distinct invocation; re-requesting the same call reuses the decision.
             e.HasIndex(x => new { x.RunId, x.ToolName, x.ArgumentsHash }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.Decision });
+        });
+
+        b.Entity<ActionRecordRow>(e =>
+        {
+            e.ToTable("agent_action_records");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.TenantId).HasMaxLength(128).IsRequired();
+            e.Property(x => x.ToolName).HasMaxLength(64).IsRequired();
+            e.Property(x => x.ArgumentsHash).HasMaxLength(64).IsRequired();
+            e.Property(x => x.Arguments).HasColumnType("text").IsRequired();
+            e.Property(x => x.PolicyFingerprint).HasMaxLength(64).IsRequired();
+            e.Property(x => x.State).HasConversion<int>();
+            e.Property(x => x.ResultSummary).HasColumnType("text");
+            e.Property(x => x.ReconciliationSummary).HasColumnType("text");
+            e.Property(x => x.ReconciliationSource).HasMaxLength(128);
+            e.HasOne<AgentRunRow>().WithMany().HasForeignKey(x => x.RunId).OnDelete(DeleteBehavior.Cascade);
+            // One durable intent per approval and policy fingerprint. A policy change closes the old
+            // unstarted record as KnownFailure before a fresh approval can create a new one.
+            e.HasIndex(x => new { x.ApprovalId, x.PolicyFingerprint }).IsUnique();
+            e.HasIndex(x => new { x.State, x.DispatchStartedAt });
+            e.HasIndex(x => x.RunId);
         });
 
         b.Entity<ServiceHealthRow>(e =>
@@ -251,6 +273,31 @@ public sealed class ApprovalRow
     public string? Comment { get; set; }
     public DateTimeOffset? ExecutedAt { get; set; }
     public string? PolicyFingerprint { get; set; }
+}
+
+public sealed class ActionRecordRow
+{
+    public Guid Id { get; set; }
+    public Guid RunId { get; set; }
+    public string TenantId { get; set; } = "";
+    public Guid ApprovalId { get; set; }
+    public string ToolName { get; set; } = "";
+    public string Arguments { get; set; } = "";
+    public string ArgumentsHash { get; set; } = "";
+    public string PolicyFingerprint { get; set; } = "";
+    public ActionExecutionState State { get; set; }
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset? UpdatedAt { get; set; }
+    public DateTimeOffset? DispatchStartedAt { get; set; }
+    public DateTimeOffset? CompletedAt { get; set; }
+    public string? ResultSummary { get; set; }
+    public bool? ReconciliationStateObserved { get; set; }
+    public bool? RequestedStateObserved { get; set; }
+    public string? ReconciliationSummary { get; set; }
+    public string? ReconciliationSource { get; set; }
+    public DateTimeOffset? ReconciledAt { get; set; }
+    public int? ObservedDesiredReplicas { get; set; }
+    public int? ObservedReadyReplicas { get; set; }
 }
 
 public sealed class ServiceHealthRow

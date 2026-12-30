@@ -344,6 +344,22 @@ internal sealed class TrackingRunStore(InMemoryAgentRunStore inner) : IAgentRunS
         inner.ListStepsAsync(runId, ct);
     public Task<IReadOnlyList<AgentStep>> ListStepsAfterAsync(Guid runId, int afterSequence, CancellationToken ct) =>
         inner.ListStepsAfterAsync(runId, afterSequence, ct);
+    public Task<ActionRecord> EnsureActionAsync(ActionRecord action, CancellationToken ct) => inner.EnsureActionAsync(action, ct);
+    public Task<ActionRecord?> GetLatestActionAsync(Guid approvalId, string tenantId, CancellationToken ct) =>
+        inner.GetLatestActionAsync(approvalId, tenantId, ct);
+    public Task<IReadOnlyList<ActionRecord>> ListActionsAsync(Guid runId, CancellationToken ct) =>
+        inner.ListActionsAsync(runId, ct);
+    public Task<ActionRecord?> TryClaimActionAsync(Guid actionId, string tenantId, string expectedPolicyFingerprint,
+        DateTimeOffset now, CancellationToken ct) =>
+        inner.TryClaimActionAsync(actionId, tenantId, expectedPolicyFingerprint, now, ct);
+    public Task<bool> TryCompleteActionAsync(Guid actionId, string tenantId, ActionExecutionState state,
+        string resultSummary, ActionReconciliationEvidence? reconciliation, DateTimeOffset now, CancellationToken ct) =>
+        inner.TryCompleteActionAsync(actionId, tenantId, state, resultSummary, reconciliation, now, ct);
+    public Task<bool> TryCloseUnstartedActionAsync(Guid actionId, string tenantId, string reason,
+        DateTimeOffset now, CancellationToken ct) =>
+        inner.TryCloseUnstartedActionAsync(actionId, tenantId, reason, now, ct);
+    public Task<IReadOnlyList<ActionRecord>> ListOrphanedDispatchedActionsAsync(int take, CancellationToken ct) =>
+        inner.ListOrphanedDispatchedActionsAsync(take, ct);
     public Task SaveApprovalAsync(ApprovalRequest request, CancellationToken ct) => inner.SaveApprovalAsync(request, ct);
     public Task<ApprovalRequest?> FindApprovalAsync(Guid runId, string toolName, string argumentsHash, CancellationToken ct) =>
         inner.FindApprovalAsync(runId, toolName, argumentsHash, ct);

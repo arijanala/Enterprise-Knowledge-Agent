@@ -25,7 +25,8 @@ public sealed class AgentRunRecovery(
     IAuditLog audit,
     IOptions<AgentOptions> options,
     TimeProvider clock,
-    ILogger<AgentRunRecovery> logger) : IAgentRunRecovery
+    ILogger<AgentRunRecovery> logger,
+    IToolRegistry? tools = null) : IAgentRunRecovery
 {
     /// <summary>Failure reason used for runs that stopped making progress; fits the 64-char column.</summary>
     public const string InterruptedFailureReason = "run_interrupted";
@@ -52,7 +53,56 @@ public sealed class AgentRunRecovery(
         }
 
         if (recovered.Count > 0) AgentTelemetry.RunsRecovered.Add(recovered.Count);
+
+        // A crash after dispatch can leave a DispatchStarted action on a terminal run. Reconcile
+        // those records read-only and conclude them as OutcomeUnknown; never send the write again.
+        var orphaned = await runs.ListOrphanedDispatchedActionsAsync(200, ct);
+        foreach (var action in orphaned)
+            await RecoverOrphanedActionAsync(action, ct);
+
         return recovered.Count;
+    }
+
+    private async Task RecoverOrphanedActionAsync(ActionRecord action, CancellationToken ct)
+    {
+        var run = await runs.GetRunAsync(action.RunId, action.TenantId, ct);
+        if (run is null) return;
+        var approval = await runs.GetApprovalAsync(action.ApprovalId, action.TenantId, ct);
+        var context = new ToolInvocationContext(
+            action.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId);
+        var reconciliation = await ActionReconciliationRunner.ReconcileAsync(
+            tools, action, context, clock, logger, ct);
+        var now = clock.GetUtcNow();
+        const string detail =
+            "The worker stopped after dispatch started and before a result was recorded. Recovery did not " +
+            "resend the write and only attempted safe read-only reconciliation.";
+
+        // Conditional transition: two recovery sweeps cannot both conclude the same action.
+        if (!await runs.TryCompleteActionAsync(
+                action.Id, action.TenantId, ActionExecutionState.OutcomeUnknown, detail, reconciliation, now, ct))
+            return;
+
+        var concluded = action with
+        {
+            State = ActionExecutionState.OutcomeUnknown,
+            ResultSummary = detail,
+            Reconciliation = reconciliation,
+            CompletedAt = now,
+            UpdatedAt = now
+        };
+        var summary = ActionOutcomeFormatter.Format(
+            concluded, approval?.DecidedBy ?? "an administrator", null, null);
+        var sequence = await runs.MaxStepSequenceAsync(run.Id, ct) + 1;
+        await runs.TryAppendStepAsync(new AgentStep(Guid.NewGuid(), run.Id, sequence,
+            AgentStepKind.ActionOutcome, summary, action.ToolName, null, detail, now), ct);
+
+        await audit.RecordAsync(action.TenantId, "system", "agent.action.recovered", "agent_run",
+            run.Id.ToString(),
+            $"tool={action.ToolName};operation={action.Id};state=OutcomeUnknown;reconciliation_state_observed={reconciliation.StateObserved}",
+            null, ct);
+        logger.LogWarning(
+            "Action {ActionId} for tool {Tool} on run {RunId} recovered as outcome unknown; the write was not redispatched",
+            action.Id, action.ToolName, run.Id);
     }
 
     public async Task<int> ExpireStaleApprovalsAsync(CancellationToken ct)
