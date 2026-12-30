@@ -4,7 +4,7 @@ namespace KnowledgeAgent.Domain;
 public enum AgentRunStatus { Running, WaitingForApproval, Completed, Failed, Cancelled, Queued }
 
 // Values are persisted as integers, so new kinds are appended rather than inserted.
-public enum AgentStepKind { Thought, ToolCall, Observation, Answer, Guardrail, Approval, SubAgent }
+public enum AgentStepKind { Thought, ToolCall, Observation, Answer, Guardrail, Approval, SubAgent, ActionOutcome }
 
 // Values are persisted as integers, so new decisions are appended rather than inserted.
 // Expired and Denied are terminal and, like Rejected, are never executed.
@@ -98,7 +98,11 @@ public sealed record ServiceHealth(
     DateTimeOffset UpdatedAt,
     DateTimeOffset? LastRestartAt = null,
     /// <summary>Optional dependency status reported by a live health source; never stored.</summary>
-    IReadOnlyList<ServiceDependency>? Dependencies = null);
+    IReadOnlyList<ServiceDependency>? Dependencies = null,
+    /// <summary>Where this reading came from when it is not the stored catalog.</summary>
+    string? Source = null,
+    /// <summary>True when the live reading is older than the configured freshness window.</summary>
+    bool Stale = false);
 
 public sealed record ServiceDependency(string Name, string Status, string? Summary = null);
 

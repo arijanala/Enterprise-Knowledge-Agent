@@ -75,11 +75,13 @@ spec:
               value: payments-api
             - name: APP_VERSION
               value: "1.0.0"
+            - name: SIMULATED_STATE
+              value: "healthy"
             - name: SIMULATED_DEGRADATION
               value: "elevated request latency during a simulated traffic burst (demo only)"
           readinessProbe:
             httpGet:
-              path: /healthz
+              path: /readyz
               port: http
             initialDelaySeconds: 1
             periodSeconds: 2
@@ -107,9 +109,14 @@ metadata:
     app.kubernetes.io/part-of: knowledge-agent-k8s-demo
     app.kubernetes.io/name: payments-api
 spec:
+  # NodePort 30080 is mapped to host loopback 18080 by kind-cluster.yaml so the app can read
+  # the sample service's live /status and /readyz endpoints. This does not change the agent's
+  # service-account permissions.
+  type: NodePort
   selector:
     app.kubernetes.io/name: payments-api
   ports:
     - name: http
       port: 80
       targetPort: http
+      nodePort: 30080

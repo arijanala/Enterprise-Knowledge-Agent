@@ -11,6 +11,12 @@ networking:
   apiServerPort: 16443
 nodes:
   - role: control-plane
+    extraPortMappings:
+      # Exposes only the disposable sample service NodePort on loopback for the live health probe.
+      - containerPort: 30080
+        hostPort: 18080
+        listenAddress: "127.0.0.1"
+        protocol: TCP
 kubeadmConfigPatches:
   - |
     kind: ClusterConfiguration

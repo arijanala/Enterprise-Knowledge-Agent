@@ -226,12 +226,139 @@ public sealed class AgentRunnerTests
     public async Task ModelFailureStopsTheRunWithoutThrowing()
     {
         var store = new InMemoryAgentRunStore();
-        var runner = CreateRunner(new ThrowingAgentModel(), store, [new StubTool("search_runbooks")]);
+        var tool = new StubTool("search_runbooks", parameters: [new ToolParameter("query", "string", "query")]);
+        var model = new CountingFailModel();
+        var runner = CreateRunner(model, store, [tool]);
 
         var run = await runner.StartAsync(new StartAgentRun("investigate the queue"), "alice", Scope, default);
 
         Assert.Equal(AgentRunStatus.Failed, run.Status);
         Assert.Equal("model_unavailable", run.FailureReason);
+        Assert.Equal(2, model.Calls);
+        Assert.Equal(0, tool.Calls);
+        var steps = await store.ListStepsAsync(run.Id, default);
+        Assert.DoesNotContain(steps, step => step.Kind == AgentStepKind.ActionOutcome);
+        Assert.Contains(steps, step => step.Kind == AgentStepKind.Guardrail &&
+            step.Summary.Contains("Run failed before any action") &&
+            step.Summary.Contains("No approved action was executed"));
+    }
+
+    [Fact]
+    public async Task MalformedModelOutputBeforeAnyActionFailsAfterBoundedRetries()
+    {
+        var store = new InMemoryAgentRunStore();
+        var tool = new StubTool("search_runbooks", parameters: [new ToolParameter("query", "string", "query")]);
+        var model = new ScriptedAgentModel("not json one", "not json two", "not json three", Answer("never reached"));
+        var runner = CreateRunner(model, store, [tool]);
+
+        var run = await runner.StartAsync(new StartAgentRun("investigate the queue"), "alice", Scope, default);
+
+        Assert.Equal(AgentRunStatus.Failed, run.Status);
+        Assert.Equal("model_invalid_response", run.FailureReason);
+        Assert.Equal(0, tool.Calls);
+        // Two correction retries are allowed; the third malformed reply ends the run.
+        Assert.Equal(3, model.Requests.Count);
+        var steps = await store.ListStepsAsync(run.Id, default);
+        Assert.DoesNotContain(steps, step => step.Kind == AgentStepKind.ToolCall);
+        Assert.DoesNotContain(steps, step => step.Kind == AgentStepKind.ActionOutcome);
+        Assert.Contains(steps, step => step.Kind == AgentStepKind.Guardrail &&
+            step.Summary.Contains("Run failed before any action") &&
+            step.Summary.Contains("invalid output 3 time(s)"));
+    }
+
+    [Fact]
+    public async Task TransientModelFailureIsRetriedOnceThenCompletes()
+    {
+        var store = new InMemoryAgentRunStore();
+        var model = new FailOnceThenAnswerModel(Answer("Checked after a retry."));
+        var runner = CreateRunner(model, store, [new StubTool("search_runbooks")]);
+
+        var run = await runner.StartAsync(new StartAgentRun("investigate the queue"), "alice", Scope, default);
+
+        Assert.Equal(AgentRunStatus.Completed, run.Status);
+        Assert.Equal("Checked after a retry.", run.Answer);
+        Assert.Equal(2, model.Calls);
+    }
+
+    [Fact]
+    public async Task PrivilegedActionFollowedByModelUnavailablePreservesOutcomeAndExecutesOnce()
+    {
+        var store = new InMemoryAgentRunStore();
+        var tool = new StubTool("scale_deployment", requiresApproval: true,
+            invoke: _ => ToolResult.Ok("The Kubernetes API accepted the scale request for 3 replica(s)."),
+            parameters:
+            [
+                new ToolParameter("service", "string", "service"),
+                new ToolParameter("replicas", "string", "replicas")
+            ]);
+        var model = new ScriptedThenFailModel(Tool("scale_deployment", new() { ["service"] = "payments-api", ["replicas"] = "3" }));
+        var runner = CreateRunner(model, store, [tool]);
+
+        var waiting = await runner.StartAsync(new StartAgentRun("scale payments-api to 3 replicas"), "alice", Scope, default);
+        Assert.Equal(AgentRunStatus.WaitingForApproval, waiting.Status);
+        var approval = Assert.Single(store.Approvals);
+        store.Decide(approval, ApprovalDecision.Approved, "admin");
+
+        var failed = await runner.ResumeAsync(waiting.Id, "alice", Scope, default);
+
+        Assert.Equal(AgentRunStatus.Failed, failed.Status);
+        Assert.Equal("model_unavailable", failed.FailureReason);
+        Assert.Equal(1, tool.Calls);
+        var storedApproval = Assert.Single(store.Approvals);
+        Assert.Equal(ApprovalDecision.Approved, storedApproval.Decision);
+        Assert.Equal("admin", storedApproval.DecidedBy);
+        Assert.NotNull(storedApproval.ExecutedAt);
+        var steps = await store.ListStepsAsync(waiting.Id, default);
+        var outcome = Assert.Single(steps, step => step.Kind == AgentStepKind.ActionOutcome);
+        Assert.Contains("approved by 'admin'", outcome.Summary);
+        Assert.Contains("executed once", outcome.Summary);
+        Assert.Contains("Integration result: succeeded", outcome.Summary);
+        Assert.Contains("accepted the scale request", outcome.ToolResult);
+        Assert.Contains(steps, step => step.Kind == AgentStepKind.Guardrail &&
+            step.Summary.Contains("Run failed after the approved action executed") &&
+            step.Summary.Contains("not retried") &&
+            step.Summary.Contains("did not complete"));
+        Assert.Single(steps, step => step.Kind == AgentStepKind.ToolCall);
+        // The bounded provider retry happens for the model call only; the action itself is not repeated.
+        Assert.Equal(2, model.CallsAfterApproval);
+    }
+
+    [Fact]
+    public async Task PrivilegedActionFollowedByMalformedModelOutputPreservesOutcomeAndDoesNotRepeatAction()
+    {
+        var store = new InMemoryAgentRunStore();
+        var tool = new StubTool("scale_deployment", requiresApproval: true,
+            invoke: _ => ToolResult.Ok("The Kubernetes API accepted the scale request for 3 replica(s)."),
+            parameters:
+            [
+                new ToolParameter("service", "string", "service"),
+                new ToolParameter("replicas", "string", "replicas")
+            ]);
+        var model = new ScriptedAgentModel(
+            Tool("scale_deployment", new() { ["service"] = "payments-api", ["replicas"] = "3" }),
+            "not json one",
+            "not json two",
+            "not json three");
+        var runner = CreateRunner(model, store, [tool]);
+
+        var waiting = await runner.StartAsync(new StartAgentRun("scale payments-api to 3 replicas"), "alice", Scope, default);
+        var approval = Assert.Single(store.Approvals);
+        store.Decide(approval, ApprovalDecision.Approved, "admin");
+
+        var failed = await runner.ResumeAsync(waiting.Id, "alice", Scope, default);
+
+        Assert.Equal(AgentRunStatus.Failed, failed.Status);
+        Assert.Equal("model_invalid_response", failed.FailureReason);
+        Assert.Equal(1, tool.Calls);
+        Assert.Equal(4, model.Requests.Count);
+        Assert.NotNull(Assert.Single(store.Approvals).ExecutedAt);
+        var steps = await store.ListStepsAsync(waiting.Id, default);
+        var outcome = Assert.Single(steps, step => step.Kind == AgentStepKind.ActionOutcome);
+        Assert.Contains("executed once", outcome.Summary);
+        Assert.Single(steps, step => step.Kind == AgentStepKind.ToolCall);
+        Assert.Contains(steps, step => step.Kind == AgentStepKind.Guardrail &&
+            step.Summary.Contains("Run failed after the approved action executed") &&
+            step.Summary.Contains("invalid output 3 time(s)"));
     }
 
     [Fact]
@@ -283,4 +410,44 @@ public sealed class AgentRunnerTests
 
     private static string Answer(string answer) =>
         System.Text.Json.JsonSerializer.Serialize(new { thought = "done", action = "answer", answer });
+
+    private sealed class CountingFailModel : IAgentModel
+    {
+        public int Calls { get; private set; }
+
+        public Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct)
+        {
+            Calls++;
+            throw new InvalidOperationException("provider unavailable");
+        }
+    }
+
+    private sealed class FailOnceThenAnswerModel(string answer) : IAgentModel
+    {
+        public int Calls { get; private set; }
+
+        public Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct)
+        {
+            Calls++;
+            if (Calls == 1) throw new InvalidOperationException("transient provider failure");
+            return Task.FromResult(new AgentModelResponse(answer, "scripted-model"));
+        }
+    }
+
+    private sealed class ScriptedThenFailModel(string firstResponse) : IAgentModel
+    {
+        private bool _usedFirst;
+        public int CallsAfterApproval { get; private set; }
+
+        public Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct)
+        {
+            if (!_usedFirst)
+            {
+                _usedFirst = true;
+                return Task.FromResult(new AgentModelResponse(firstResponse, "scripted-model"));
+            }
+            CallsAfterApproval++;
+            throw new InvalidOperationException("provider unavailable after action");
+        }
+    }
 }

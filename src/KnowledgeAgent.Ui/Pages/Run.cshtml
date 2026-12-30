@@ -64,6 +64,10 @@ else
         {
             <div class="alert alert-error" role="alert">
                 The run stopped: <strong>@run.FailureReason</strong>
+                @if (Model.HasExecutedAction)
+                {
+                    <p>A privileged action was approved and executed before this failure. See the ActionOutcome step below. The run did not complete and no service recovery is confirmed.</p>
+                }
             </div>
         }
     </section>

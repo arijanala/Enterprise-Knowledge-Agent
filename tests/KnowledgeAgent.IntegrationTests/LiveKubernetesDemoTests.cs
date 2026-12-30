@@ -88,6 +88,38 @@ public sealed class LiveKubernetesDemoTests
         Assert.InRange(originalReplicas, 1, maxReplicas);
         var targetReplicas = originalReplicas == 2 ? 3 : 2;
 
+        // The live sample service health path uses /status + /readyz and combines the answer with the
+        // same deployment read through the Kubernetes adapter. This requires the real NodePort.
+        var healthUrl = Environment.GetEnvironmentVariable("KNOWLEDGE_AGENT_LIVE_K8S_HEALTH_URL")
+                        ?? "http://127.0.0.1:18080/";
+        var healthOptions = new IntegrationOptions
+        {
+            Health = new HealthProbeOptions
+            {
+                Enabled = true,
+                BaseUrl = healthUrl,
+                TimeoutSeconds = 5,
+                StatusPath = "/status",
+                ReadyPath = "/readyz",
+                StaleAfterSeconds = 30
+            }
+        };
+        using var healthHttp = new HttpClient();
+        var healthProbe = new HttpServiceHealthProbe(
+            new SingleClientFactory(healthHttp), Options.Create(healthOptions), TimeProvider.System,
+            NullLogger<HttpServiceHealthProbe>.Instance, client);
+        var liveHealth = await healthProbe.ProbeAsync("tenant-a", deployment, default);
+        Assert.NotNull(liveHealth);
+        Assert.Contains("live sample service", liveHealth!.Source, StringComparison.OrdinalIgnoreCase);
+        Assert.False(liveHealth.Stale);
+        Assert.NotEqual("unavailable", liveHealth.Status);
+        Assert.Contains("Version 1.0.0", liveHealth.Summary);
+        Assert.Contains(liveHealth.Dependencies!, dependency =>
+            dependency.Name == $"deployment {deployment}" &&
+            dependency.Summary!.Contains($"{only.ReadyReplicas}/{only.DesiredReplicas} ready", StringComparison.Ordinal));
+        Assert.Contains(liveHealth.Dependencies!, dependency =>
+            dependency.Name == "readiness /readyz" && dependency.Status == "ready");
+
         try
         {
             // Approved scale through the production agent loop and approval gate.

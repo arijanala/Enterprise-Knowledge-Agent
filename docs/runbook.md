@@ -43,8 +43,11 @@ Use a goal such as:
 
 What to watch in the run timeline:
 
-1. The agent calls `get_incident_context`. Every section names its source: health (live or catalog),
-   tickets (ticketing when enabled, otherwise local catalog), telemetry, deployments and logs.
+1. The agent calls `get_incident_context`. Every section names its source: health (live or catalog,
+   with source and freshness), tickets (ticketing when enabled, otherwise local catalog), telemetry,
+   deployments and logs. A live health reading shows `degraded`, `healthy`, stale freshness or an
+   explicit `unavailable` state. Seeded catalog data stays labelled as catalog and is never shown as
+   live.
 2. Missing sources are explicit. For example `Telemetry: unavailable; no telemetry signals were
    read.` or `Open incidents: ticketing is unavailable; no ticket data was read.` The agent should
    say it cannot confirm that part instead of calling it healthy or empty.
@@ -72,8 +75,10 @@ docker compose --env-file infrastructure/.env.k8s-demo `
   -f infrastructure/docker-compose.yml `
   -f infrastructure/docker-compose.k8s-demo.yml `
   --profile app up -d --build api worker ui
+./scripts/k8s-demo.ps1 verify   # RBAC checks plus opt-in live cluster and sample-health tests
+./scripts/k8s-demo.ps1 degrade  # deterministic degraded state for the disposable workload only
+./scripts/k8s-demo.ps1 recover  # deterministic healthy state and wait for rollout/readyz
 ./scripts/k8s-demo.ps1 status
-./scripts/k8s-demo.ps1 verify
 ./scripts/k8s-demo.ps1 stop     # stop only the demo cluster container; data kept
 ./scripts/k8s-demo.ps1 down     # delete only the demo cluster and generated credentials
 ```
@@ -82,10 +87,16 @@ docker compose --env-file infrastructure/.env.k8s-demo `
 `infrastructure/kubernetes/sample-service` (Python standard library only, local Docker build, no
 registry push), loads it into kind, applies the namespace, least-privilege service account, role,
 binding and sample deployment `payments-api`, then writes `infrastructure/.env.k8s-demo` (gitignored)
-with an 8-hour token and the cluster CA. The sample container serves `/healthz` (used by the
-readiness and liveness probes) and `/status` (version, pod/replica identity and the simulated
-degradation note). The overlay enables Kubernetes and a `scale_deployment` rule limited to
-`payments-api` in `knowledge-agent-demo`, with 1 to 4 replicas. Never commit the generated file.
+with an 8-hour token and the cluster CA. The sample container exposes `/healthz` (liveness), `/readyz`
+(readiness) and `/status` (version, pod/replica identity, `observedAt` and the simulated state).
+`SIMULATED_STATE=healthy|degraded|unavailable` controls the deterministic demo state; the default is
+`healthy`. The kind cluster maps container NodePort `30080` to host loopback `http://127.0.0.1:18080`,
+so the overlay can read live `/status` and `/readyz` and combine them with the Kubernetes deployment
+lookup. `degrade` and `recover` use the operator's `kubectl` to patch only the disposable deployment;
+the agent service account is not widened and the controls are not agent tools. The overlay enables
+Kubernetes, live sample health and a `scale_deployment` rule limited to `payments-api` in
+`knowledge-agent-demo`, with 1 to 4 replicas. Never commit the generated file. Without the overlay,
+Compose keeps the usable service catalog and labels it as catalog fallback, never as live.
 
 Demo goal (sign in as `alice`, approve as `admin` in another window):
 
@@ -98,20 +109,32 @@ Demo goal (sign in as `alice`, approve as `admin` in another window):
 What to verify in the timeline and approval inbox:
 
 1. `get_recent_deployments` shows the deployment, its image and its desired/ready replica counts
-   from the demo namespace. No other namespace is readable. You can inspect the sample endpoint
-   with `kubectl -n knowledge-agent-demo port-forward service/payments-api 8080:80` and open
-   `http://localhost:8080/status` or `/healthz`; the status endpoint explains the simulated traffic
-   degradation without injecting a real fault.
+   from the demo namespace. No other namespace is readable. `get_service_health` and
+   `get_incident_context` show a live sample reading with source (`live sample service
+   (/status, /readyz; Kubernetes deployment API)`), freshness (`updated …`), the deployment
+   dependency and the simulated `degraded` state. Stale or unreachable readings are labelled stale
+   or `unavailable`; seeded catalog data is never presented as live. You can inspect the sample
+   endpoint directly at `http://127.0.0.1:18080/status`, `/readyz` or `/healthz`; run
+   `./scripts/k8s-demo.ps1 degrade` and `./scripts/k8s-demo.ps1 recover` to exercise deterministic
+   degraded and recovered states.
 2. `scale_deployment` parks the run in `WaitingForApproval`. The approval card shows the exact
    stored arguments (`service=payments-api`, `replicas=3`), the impact, the matched policy rule and
    the deployment observation. Nothing changes in the cluster yet.
 3. Approve as a different administrator. The stored call executes once. The observation says the
-   Kubernetes API accepted the scale request and reports the desired replica count (`3`). It does
-   **not** claim that 3 replicas are ready: `./scripts/k8s-demo.ps1 status` or
-   `kubectl -n knowledge-agent-demo get deployment payments-api` shows ready replicas, which catch
-   up only after the new pods pass the `/healthz` readiness probe. Do not claim recovery until the
-   deployment reports `3/3 ready` (Available) and the health check passes.
-4. A request above 4 replicas or for another deployment is denied by policy before any approval or
+   Kubernetes API accepted the scale request and reports the desired replica count (`3`). The
+   timeline also records `ActionOutcome`: approved by, executed once, integration result and the
+   observation reference. The observation does **not** claim that 3 replicas are ready:
+   `./scripts/k8s-demo.ps1 status` or `kubectl -n knowledge-agent-demo get deployment payments-api`
+   shows ready replicas, which catch up only after the new pods pass the `/readyz` readiness probe.
+   After `./scripts/k8s-demo.ps1 recover`, confirm live health reports `healthy` and the deployment
+   reports `3/3 ready` (Available) before claiming recovery. Restore the disposable deployment to 2
+   replicas and `healthy` state when done.
+4. If the model fails after the action executed, the run stops as `model_unavailable` or
+   `model_invalid_response` instead of silently continuing. The `ActionOutcome` step stays visible,
+   a terminal guardrail step says the action already executed and was not retried, and the run page
+   warns that a privileged action ran before the failure. A repeated model response cannot execute
+   the approved action a second time.
+5. A request above 4 replicas or for another deployment is denied by policy before any approval or
    API call. Confirm no approval card appears and the deployment is unchanged. Reject, expiry,
    policy change before execution and execute-once behavior are the same as for every other
    privileged tool.
@@ -132,8 +155,17 @@ Common issues:
   `kubectl -n knowledge-agent-demo get pods` and `kubectl -n knowledge-agent-demo describe pod`.
 - `verify` reports a certificate or token error: rerun `./scripts/k8s-demo.ps1 up` to refresh the
   8-hour token and CA data, then recreate `api` and `worker` with the overlay.
-- API container cannot reach the cluster: confirm Docker Desktop resolves `host.docker.internal`
-  and that the overlay file is passed with `--env-file infrastructure/.env.k8s-demo`.
+- API container cannot reach the cluster or sample health: confirm Docker Desktop resolves
+  `host.docker.internal`, that kind maps NodePort `30080` to host loopback `18080`, and that the
+  overlay file is passed with `--env-file infrastructure/.env.k8s-demo`. Check
+  `http://127.0.0.1:18080/status` and `/readyz` on the host.
+- Health shows `unavailable` or stale for `payments-api`: the sample probe reports an explicit
+  `unavailable` reading instead of falling back to seeded catalog data. Check the sample status and
+  readiness endpoints, the Kubernetes deployment lookup, and `Integrations:Health:StaleAfterSeconds`.
+- A run fails as `model_unavailable` or `model_invalid_response`: the model call or output recovery
+  is bounded by `Agent:MaxModelCallAttempts` and `Agent:MaxMalformedResponseRetries`, and an already
+  executed action is never retried. Check the terminal guardrail and `ActionOutcome` steps to see
+  whether a privileged action ran before the failure.
 
 ## Approval inbox (`/Approvals`)
 

@@ -27,7 +27,16 @@ public static class AgentPromptBuilder
         - Delegate open-ended research to a specialist with "delegate" when one fits the question;
           specialists are read-only and return a summary, not an action.
 
-        Reply with exactly one JSON object and nothing else, no code fences:
+        Response format (must be followed exactly):
+        - Your entire reply is one JSON object. Start with { and end with }.
+        - Use no prose, no markdown, no code fences and no tool-call syntax outside the object.
+        - Use double quotes around every key and string. Do not add comments or trailing commas.
+        - Pick exactly one action from tool, tools, delegate or answer.
+        - After an action has an observation, never request that same action again. Answer from the
+          observation instead. Never claim recovery unless the observation confirms live readiness
+          and health.
+
+        Valid responses (choose one shape):
         {"thought":"why this action","action":"tool","tool":"<name>","arguments":{"<parameter>":"<value>"}}
         {"thought":"why these can run together","action":"tools","calls":[{"tool":"<name>","arguments":{"<parameter>":"<value>"}}]}
         {"thought":"why this specialist","action":"delegate","agent":"<specialist>","task":"<question>"}
@@ -153,7 +162,9 @@ public static class AgentPromptBuilder
         if (!string.IsNullOrWhiteSpace(lastError))
             builder.AppendLine().AppendLine($"The previous attempt was rejected: {lastError}");
 
-        builder.AppendLine().Append("Next action?");
+        builder.AppendLine().AppendLine(
+            "Reply with exactly one JSON object and nothing else. Do not repeat an action that already has an outcome.");
+        builder.Append("Next action?");
         return builder.ToString();
     }
 }

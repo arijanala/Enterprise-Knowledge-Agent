@@ -94,6 +94,10 @@ public sealed class AgentOptions
     public int TimeoutSeconds { get; set; } = 120;
     public int MaxObservationChars { get; set; } = 4000;
     public int MaxGoalChars { get; set; } = 2000;
+    /// <summary>Provider calls allowed for one planning turn after a model failure. 1 disables retry.</summary>
+    public int MaxModelCallAttempts { get; set; } = 2;
+    /// <summary>Correction turns allowed after malformed model output before the run fails.</summary>
+    public int MaxMalformedResponseRetries { get; set; } = 2;
     /// <summary>
     /// How long a privileged call stays actionable after it is requested. A decision made after this
     /// window is refused, and an approved call older than this is never executed. The check is
@@ -196,6 +200,14 @@ public sealed class HealthProbeOptions
     /// <summary>Base URL; the service name is appended as one escaped path segment.</summary>
     public string BaseUrl { get; set; } = "";
     public int TimeoutSeconds { get; set; } = 5;
+    /// <summary>
+    /// Empty keeps the legacy <c>{BaseUrl}/{service}</c> probe. Set a path such as <c>/status</c> for
+    /// the local sample service, which also reads <see cref="ReadyPath"/> and Kubernetes deployment state.
+    /// </summary>
+    public string StatusPath { get; set; } = "";
+    public string ReadyPath { get; set; } = "";
+    /// <summary>A live reading older than this is labelled stale. 0 disables the check.</summary>
+    public int StaleAfterSeconds { get; set; } = 30;
 }
 
 public sealed class LogsOptions

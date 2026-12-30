@@ -232,6 +232,10 @@ public sealed class OpenCodeCliClient(
             startInfo.Environment["NO_COLOR"] = "1";
             startInfo.Environment["CLICOLOR"] = "0";
         }
+        // On hosts launched from a shell, PWD can still point at the repository. OpenCode uses it
+        // to select the project directory, which would hide the throwaway agent config written to
+        // the temporary working directory. Keep the child's view of its working directory coherent.
+        startInfo.Environment["PWD"] = workingDirectory;
         return startInfo;
     }
 

@@ -64,6 +64,8 @@ public static class ServiceCollectionExtensions
                            o.TimeoutSeconds is >= 5 and <= 600 &&
                            o.MaxObservationChars is >= 200 and <= 20_000 &&
                            o.MaxGoalChars is >= 100 and <= 10_000 &&
+                           o.MaxModelCallAttempts is >= 1 and <= 3 &&
+                           o.MaxMalformedResponseRetries is >= 0 and <= 4 &&
                            o.AllowedTools.Length <= 32 &&
                            o.RunLeaseSeconds > o.TimeoutSeconds && o.RunLeaseSeconds <= 86_400 &&
                            o.ApprovalExpiryHours is >= 0 and <= 8_760 &&
@@ -86,8 +88,10 @@ public static class ServiceCollectionExtensions
                 "The ticket webhook is enabled without an absolute URL.")
             .Validate(o => !o.Health.Enabled ||
                            (Uri.TryCreate(o.Health.BaseUrl, UriKind.Absolute, out _) &&
-                            o.Health.TimeoutSeconds is >= 1 and <= 30),
-                "The health probe is enabled without an absolute base URL or a valid timeout.")
+                            o.Health.TimeoutSeconds is >= 1 and <= 30 &&
+                            o.Health.StaleAfterSeconds is >= 0 and <= 86_400 &&
+                            IsOptionalPath(o.Health.StatusPath) && IsOptionalPath(o.Health.ReadyPath)),
+                "The health probe is enabled without an absolute base URL, a valid timeout, a valid freshness window or a valid status path.")
             .Validate(o => !o.Logs.Enabled ||
                            (Uri.TryCreate(o.Logs.BaseUrl, UriKind.Absolute, out _) &&
                             o.Logs.TimeoutSeconds is >= 1 and <= 30 &&
@@ -310,6 +314,10 @@ public static class ServiceCollectionExtensions
 
         return services;
     }
+
+    private static bool IsOptionalPath(string? value) =>
+        string.IsNullOrWhiteSpace(value) ||
+        (value.StartsWith('/') && value.Length <= 256 && !value.Contains("://") && !value.Contains(".."));
 
     /// <summary>Tesseract language names are short tokens such as <c>eng</c> or <c>deu+eng</c>.</summary>
     private static bool IsValidOcrLanguage(string? value) =>

@@ -19,6 +19,14 @@ x-k8s-demo-environment: &k8s-demo-environment
   Integrations__Kubernetes__TimeoutSeconds: "5"
   Integrations__Kubernetes__MaxReplicas: "4"
   Integrations__Kubernetes__MaxDeployments: "20"
+  # Live sample service health: /status + /readyz on the kind NodePort, combined with the
+  # Kubernetes deployment state. Health readings are marked as live, stale or unavailable.
+  Integrations__Health__Enabled: "true"
+  Integrations__Health__BaseUrl: "${K8S_DEMO_HEALTH_URL:-http://host.docker.internal:18080}/"
+  Integrations__Health__StatusPath: "/status"
+  Integrations__Health__ReadyPath: "/readyz"
+  Integrations__Health__StaleAfterSeconds: "30"
+  Integrations__Health__TimeoutSeconds: "5"
   Agent__ApprovalEnvironment: "development"
   Agent__ApprovalRules__0__Tool: "scale_deployment"
   Agent__ApprovalRules__0__Environment: "development"

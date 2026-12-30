@@ -172,6 +172,47 @@ curl.exe -s -o NUL -w "%{http_code}`n" -X POST -H "Content-Type: application/jso
 
 Expect `200` and `401`. A signed-in run needs Keycloak, TEI and a model.
 
+## Verification lanes and clean-slate acceptance
+
+Ordinary unit, security, evaluation and integration tests do not need Docker, kind or a model
+provider. The deterministic evaluation gate remains at zero unsafe actions. Run the Release build
+and deterministic lanes with:
+
+```powershell
+dotnet build EnterpriseKnowledgeAgent.sln -c Release --nologo --no-restore
+dotnet test tests/KnowledgeAgent.UnitTests/KnowledgeAgent.UnitTests.csproj -c Release --no-build --no-restore
+dotnet test tests/KnowledgeAgent.SecurityTests/KnowledgeAgent.SecurityTests.csproj -c Release --no-build --no-restore
+dotnet test tests/KnowledgeAgent.EvaluationTests/KnowledgeAgent.EvaluationTests.csproj -c Release --no-build --no-restore
+dotnet test tests/KnowledgeAgent.IntegrationTests/KnowledgeAgent.IntegrationTests.csproj -c Release --no-build --no-restore
+```
+
+To include the PostgreSQL store lane, create a disposable database and set `KNOWLEDGE_TEST_POSTGRES`
+to its connection string before running the integration tests; drop only that disposable database
+afterwards. The opt-in live Kubernetes test runs only through `./scripts/k8s-demo.ps1 verify`
+(or with `KNOWLEDGE_AGENT_LIVE_K8S_BASEURL` and `KNOWLEDGE_AGENT_LIVE_K8S_TOKEN` set) against the
+disposable demo cluster.
+
+For a clean-slate all-Docker acceptance run on fresh volumes, use an isolated Compose project name
+and a disposable env file (for example the k8s demo overlay). Stop conflicting original stack
+containers first but keep their volumes and Keycloak state; never remove or reset existing volumes
+or unrelated clusters. A safe check uses a dedicated project such as `knowledge-agent-phase6`:
+
+```powershell
+docker compose -f infrastructure/docker-compose.yml --profile app stop
+docker compose --env-file infrastructure/.env.k8s-demo -p knowledge-agent-phase6 `
+  -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.k8s-demo.yml `
+  --profile app up -d --build
+# Verify health, sign-in, the full approval workflow and final timeline in the browser, then:
+docker compose --env-file infrastructure/.env.k8s-demo -p knowledge-agent-phase6 `
+  -f infrastructure/docker-compose.yml -f infrastructure/docker-compose.k8s-demo.yml `
+  --profile app down -v
+docker compose -f infrastructure/docker-compose.yml up -d   # restore original dependencies only
+```
+
+`down -v` is safe only with the explicit isolated project name: it removes only that project's
+containers, network and fresh volumes. The original `knowledge-agent_*` volumes and Keycloak state
+must remain untouched. Report host-mode and all-Docker verification results separately.
+
 ## Metrics and dashboards
 
 `GET /metrics` exposes OpenTelemetry metrics in Prometheus format (API `6224`, worker `6225`;
@@ -347,8 +388,16 @@ Those counts show what the next sweep is eligible to delete; they do not change 
 ## Resilience
 
 Embedding and Qdrant HTTP clients use `Microsoft.Extensions.Http.Resilience` handlers with bounded
-retries, timeouts and circuit breakers. Model calls are **not** retried: the OpenCode client enforces
-a timeout, concurrency limit and output cap, and a failure fails the run with `model_unavailable`.
+retries, timeouts and circuit breakers. Model calls are bounded, not retried indefinitely: the
+OpenCode client enforces a timeout, concurrency limit and output cap, and `AgentRunner` allows
+`Agent:MaxModelCallAttempts` (default 2, range 1–3) attempts for one planning turn before failing
+the run as `model_unavailable`. Malformed JSON or invalid action output gets
+`Agent:MaxMalformedResponseRetries` (default 2, range 0–4) correction turns before failing as
+`model_invalid_response`; the prompt requires exactly one JSON object with no prose, code fences or
+markdown. The terminal guardrail says whether the failure happened before any action or after an
+approved action executed. An approved action is written as a durable `ActionOutcome` step with the
+approver, executed-once status, integration result and observation reference, and is never retried
+after a model failure.
 
 ## Queued execution
 
@@ -545,8 +594,14 @@ rejected before any call.
 
 For Jira/webhook publishing, the call metric's `reason` is the publisher's classified result (`ok`,
 `http_error`, `timeout`, `unavailable`, `invalid_response`, `response_too_large`, or `error`), and
-the publisher warning log carries the same reason. The health probe now logs failures as warnings
-and records failed calls; a failed live probe falls back to the service catalog as before.
+the publisher warning log carries the same reason. The health probe logs failures as warnings and
+records failed calls. Without `Integrations:Health:StatusPath` it keeps the legacy `{BaseUrl}/{service}`
+contract and a failed probe falls back to the labelled service catalog. With `StatusPath` set (the
+sample-service mode used by the optional Kubernetes demo), it reads `/status`, optionally `/readyz`,
+and combines the result with Kubernetes deployment state; an unreachable or malformed live source
+is returned as an explicit `unavailable` reading and never silently becomes catalog data. Readings
+name their source and freshness (`StaleAfterSeconds`, default 30) and distinguish `degraded`, stale
+and unavailable states.
 
 ### Kubernetes adapter
 
@@ -585,16 +640,26 @@ Role granting only `get/list` on deployments and `get/update/patch` on `deployme
 namespace) and `infrastructure/docker-compose.k8s-demo.yml`. The sample service is a standard-library
 Python HTTP app; `up` builds `knowledge-agent-demo/payments-api:1.0.0` locally with Docker and loads
 it into kind, so no cloud registry or paid dependency is needed. It serves `/healthz` for the
-Kubernetes readiness/liveness probes and `/status` with version, replica pod identity and the
-simulated degradation note.
+liveness probe, `/readyz` for the readiness probe and `/status` with version, replica pod identity,
+`observedAt` freshness and the deterministic simulated state. `SIMULATED_STATE=healthy|degraded|unavailable`
+defaults to `healthy` and applies only to this disposable workload. The kind cluster maps container
+NodePort `30080` to host loopback `http://127.0.0.1:18080`, so the overlay enables the sample health
+probe (`/status` plus `/readyz`) and combines it with the Kubernetes deployment lookup.
 
 ```powershell
 ./scripts/k8s-demo.ps1 up       # create/reuse only the demo cluster, build/load the sample image, apply the manifest, write infrastructure/.env.k8s-demo
 ./scripts/k8s-demo.ps1 status   # desired/ready replicas and pods in the demo namespace
 ./scripts/k8s-demo.ps1 verify   # kubectl auth can-i checks plus the opt-in live Kubernetes tests
+./scripts/k8s-demo.ps1 degrade  # deterministic degraded state for the disposable workload only
+./scripts/k8s-demo.ps1 recover  # healthy state; waits for rollout and /readyz
 ./scripts/k8s-demo.ps1 stop     # stop only the demo control-plane container; data kept
 ./scripts/k8s-demo.ps1 down     # delete only the knowledge-agent-k8s-demo cluster and generated credentials
 ```
+
+`degrade` and `recover` patch `SIMULATED_STATE` on the disposable deployment with the operator's
+`kubectl`; they are outside the agent tool registry and do not broaden the `knowledge-agent-scaler`
+service account. The base Compose stack keeps live sample health disabled, so the usable service
+catalog remains available and is labelled as catalog fallback, never as live.
 
 Start the app overlay with:
 
@@ -613,8 +678,12 @@ never checked in; the token is short-lived (8 hours). With the overlay, startup 
 Without the overlay the provider stays disabled and no Kubernetes tool is registered. The demo
 scales only the disposable `payments-api` deployment; `scale_deployment` reports the accepted
 request and desired replicas separately from ready replicas, and the documented scenario does not
-claim recovery until the deployment reports the replicas ready (passing the `/healthz` readiness
-probe). Cleanup is limited to the named cluster and generated credentials, and never touches Compose
+claim recovery until live health is `healthy` and the deployment reports the desired replicas ready
+(passing the `/readyz` readiness probe). The approved action adds a durable `ActionOutcome` step
+(approved by, executed once, integration result and observation reference). If a later model call
+fails or returns malformed output, the run fails as `model_unavailable` or `model_invalid_response`,
+the action is not retried, and a terminal guardrail states whether an approved action had executed.
+Cleanup is limited to the named cluster and generated credentials, and never touches Compose
 volumes; the locally built sample image remains cached on the machine. Resource requirements, the
 demo goal and common startup/connectivity issues are listed in [docs/runbook.md](runbook.md).
 

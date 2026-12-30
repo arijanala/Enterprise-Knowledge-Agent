@@ -37,6 +37,8 @@ at a human approval gate before any privileged action.
 | Real ticketing adapter: read open tickets for context and create one only after approval | `Infrastructure/Integrations/HttpTicketClient.cs`, `Integrations:Ticketing` |
 | Read-only telemetry signals (metrics, alerts, events) with explicit source and availability | `Infrastructure/Integrations/HttpTelemetryReader.cs`, `Integrations:Telemetry` |
 | Real read-only Kubernetes deployment lookup and one bounded scale action behind approval | `Infrastructure/Integrations/KubernetesWorkloadClient.cs`, tools `get_recent_deployments` / `scale_deployment` |
+| Live sample-service health and deployment context with source, freshness and explicit degraded/stale/unavailable states | `Infrastructure/Integrations/HttpServiceHealthProbe.cs`, tools `get_service_health` / `get_incident_context` |
+| Bounded model recovery and explicit action outcome on failure | `Application/Agent/AgentRunner.cs`, `ActionOutcome` steps, `model_unavailable` / `model_invalid_response` |
 | Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
 
 ## The scenario
@@ -123,18 +125,44 @@ window):
 
 What you should see:
 
-1. `get_recent_deployments` reads `payments-api` from the demo namespace.
+1. `get_recent_deployments` reads `payments-api` from the demo namespace. `get_service_health` and
+   `get_incident_context` read the live sample service (`/status` plus `/readyz`) and combine it
+   with the Kubernetes deployment state. The observation names the source (`live sample service`)
+   and freshness (`updated …`), shows `degraded` when the disposable workload is degraded, and
+   labels a stale or unavailable reading instead of presenting seeded catalog data as live.
 2. `scale_deployment` pauses in `WaitingForApproval`. The approval card shows the exact stored
    arguments (`service=payments-api`, `replicas=3`), the impact, the matched policy rule and the
    deployment observation.
-3. A different administrator approves it. The run resumes and executes the call once. The
-   observation says the Kubernetes API accepted the scale request and reports the desired replica
-   count (`3`). This is a scale request accepted, not a claim that 3 ready replicas exist yet:
-   readiness can lag behind desired replicas, and the observation separates the two. Check
-   recovery with `./scripts/k8s-demo.ps1 status` or
+3. A different administrator approves it. The run resumes and executes the call once. The timeline
+   adds an `ActionOutcome` step that records who approved it, that it executed once, the integration
+   result and the observation reference. The observation says the Kubernetes API accepted the
+   scale request and reports the desired replica count (`3`). This is a scale request accepted, not
+   a claim that 3 ready replicas exist yet: readiness can lag behind desired replicas, and the
+   observation separates the two. Check recovery with `./scripts/k8s-demo.ps1 status` or
    `kubectl -n knowledge-agent-demo get deployment payments-api`.
-4. A request for more than 4 replicas, or for another deployment, is denied by the approval policy
+4. If the model becomes unavailable or returns malformed output after that approved action, the run
+   still fails explicitly (`model_unavailable` or `model_invalid_response`), the `ActionOutcome`
+   step is preserved, and a terminal guardrail step says the action already executed and was not
+   retried. The run page also shows a warning that an action ran before the failure, so the failure
+   is not mistaken for confirmed recovery.
+5. A request for more than 4 replicas, or for another deployment, is denied by the approval policy
    before an approval request or cluster call exists. The disposable deployment is the only target.
+
+Exercise the deterministic degraded and recovered states (admin-side demo controls only; the
+agent's Kubernetes service account is not widened):
+
+```powershell
+./scripts/k8s-demo.ps1 degrade  # sets SIMULATED_STATE=degraded on the disposable deployment
+./scripts/k8s-demo.ps1 recover  # sets SIMULATED_STATE=healthy and waits for rollout and /readyz
+./scripts/k8s-demo.ps1 status   # deployment desired/ready replicas and pods in the demo namespace
+```
+
+The sample service exposes `/healthz` (liveness), `/readyz` (readiness) and `/status` (live details
+with `observedAt`) on kind NodePort `30080`, mapped to `http://127.0.0.1:18080`. The base Compose
+stack does not enable the sample probe; it keeps the service catalog usable and labels that reading
+as catalog fallback, never as live. `degrade` and `recover` update only the disposable demo
+workload with the operator's `kubectl`; they are not agent tools and are not part of the agent
+service account permissions.
 
 Inspect, stop and remove only the optional cluster:
 
@@ -157,11 +185,15 @@ Try a goal such as:
 
 > "Investigate payments-api 503s: gather incident context, tell me what you cannot confirm, and propose a ticket if impact is confirmed."
 
-The agent calls `get_incident_context`. The observation labels every source: health (live or catalog),
-tickets (external ticketing when enabled, otherwise the local tracker), telemetry, deployments and
-logs. Disabled or failed sources say so (for example `Telemetry: unavailable; no telemetry signals
-were read.`), so uncertainty stays visible. If health and telemetry disagree, the agent explains the
-conflict instead of picking the convenient signal. When it proposes the controlled next step —
+The agent calls `get_incident_context`. The observation labels every source: health (live or
+catalog, with source and freshness), tickets (external ticketing when enabled, otherwise the local
+tracker), telemetry, deployments and logs. Disabled or failed sources say so (for example
+`Telemetry: unavailable; no telemetry signals were read.`), so uncertainty stays visible. A live
+sample health reading can be `healthy`, `degraded`, marked stale when `observedAt` is older than
+the freshness window, or `unavailable` when the source cannot be read; seeded catalog data is always
+labelled as catalog and is never presented as live. If health and telemetry disagree, the agent
+explains the conflict instead of picking the convenient signal. When it proposes the controlled
+next step —
 `create_incident_ticket` — the run parks in `WaitingForApproval` until a second person approves;
 a rejection or a policy change before execution leaves no ticket behind. See
 [docs/runbook.md](docs/runbook.md) for the walkthrough.
@@ -289,8 +321,11 @@ Select a different model in one of these ways:
 The built-in free models are hosted, so they need internet access. For fully offline inference,
 configure a local provider in OpenCode (its configuration lives in the `opencode-config` volume)
 and set the model id to that provider/model. `/health/ready` checks that the OpenCode CLI starts and
-a model is configured, not that the provider answers; a provider failure fails the run as
-`model_unavailable`.
+a model is configured, not that the provider answers. A provider failure is retried with a bounded
+number of attempts (`Agent:MaxModelCallAttempts`, default 2) and then fails the run as
+`model_unavailable`; malformed model output gets a bounded number of correction turns
+(`Agent:MaxMalformedResponseRetries`, default 2) and then fails as `model_invalid_response`. A
+failure never retries an approved action.
 
 Healthchecks probe the *container* port. The API, worker and UI listen on `8080` inside their
 containers, while `6224`, `6225` and `3101` are published host ports, so the probes and the Dockerfile
@@ -366,7 +401,11 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
   observations the agent relied on, not only the tool and arguments.
 - **Four eyes** — the requester cannot decide their own approval (409).
 - **Observation truncation** — tool output is capped before it reaches the model.
-- **Model failure** — a provider error fails the run safely instead of retrying blindly.
+- **Model failure and malformed output** — provider calls have a small bounded retry
+  (`Agent:MaxModelCallAttempts`), and malformed responses have a bounded number of correction
+  turns (`Agent:MaxMalformedResponseRetries`). The terminal guardrail says whether the failure
+  happened before any action or after an approved action executed, and never retries an executed
+  action. The durable `ActionOutcome` step keeps the integration result visible.
 - **Parallel calls are read-only** — a batch containing a privileged tool is rejected before
   anything runs, so an approval cannot be merged into a batch.
 - **Specialists are read-only** — delegation only exposes tools that never require approval.
@@ -418,6 +457,14 @@ response bodies over the shared 1 MiB byte cap, redirect refusal and malformed J
 covered by unit tests. The second validates the Incidents source contract and ticket creation
 through the existing approval path against the same local service.
 
+`SampleHealthProbeTests` covers live healthy/degraded/recovered, stale and unavailable sample health
+without catalog fallback, and the labelled catalog fallback. `AgentRunnerTests` covers model failure
+before any action, malformed output before any action, bounded retries, and a privileged action
+followed by model unavailability or malformed output, asserting executed-once semantics, the
+`ActionOutcome` step and the terminal guardrail. The opt-in live Kubernetes test is extended for the
+real sample health/deployment context and runs only through `./scripts/k8s-demo.ps1 verify`; ordinary
+test lanes stay independent of Docker, kind and the model provider.
+
 The PostgreSQL store lane runs when `KNOWLEDGE_TEST_POSTGRES` points at a disposable test database;
 the JWT negative tests keep the real bearer validation setup and use a local discovery/JWKS
 fixture (`tests/Shared/LocalOidcServer.cs`). See [docs/operations.md](docs/operations.md).
@@ -431,7 +478,11 @@ fixture (`tests/Shared/LocalOidcServer.cs`). See [docs/operations.md](docs/opera
   external adapter and an outage is reported as unavailable instead of falling back to local rows.
   The `/Incidents` page labels the source (local or external) and shows an explicit unavailable
   state instead of local data. Resolve stays local-only.
-- Service health is seeded demo data.
+- Service health is seeded demo data by default. When `Integrations:Health` is enabled with the
+  sample-service `StatusPath`/`ReadyPath` (the optional kind demo overlay), health comes from the
+  live sample `/status` and `/readyz` plus the Kubernetes deployment lookup, with explicit source,
+  freshness, degraded, stale and unavailable labels. The base Compose stack keeps the labelled
+  catalog fallback and never presents it as live.
 - Telemetry signals come from the external endpoint only when `Integrations:Telemetry` is enabled;
   disabled or unavailable telemetry is reported as such.
 - Runbooks are embedded resources seeded through the real ingestion path into PostgreSQL and Qdrant.

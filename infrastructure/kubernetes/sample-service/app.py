@@ -1,7 +1,9 @@
 """Tiny sample service for the optional local kind demo.
 
-Serves a readiness/health probe plus a status endpoint that exposes the service
-version and the pod (replica) hostname. No third-party packages are required.
+Serves liveness (/healthz), readiness (/readyz) and status (/status). The status endpoint
+exposes the service version, the pod (replica) hostname and a deterministic simulated state.
+The state is changed only by the demo operator through scripts/k8s-demo.ps1; the agent's
+Kubernetes service account cannot change it.
 """
 
 import json
@@ -15,9 +17,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 SERVICE_NAME = os.environ.get("SERVICE_NAME", "payments-api")
 APP_VERSION = os.environ.get("APP_VERSION", "1.0.0")
 PORT = int(os.environ.get("PORT", "8080"))
+SIMULATED_STATE = os.environ.get("SIMULATED_STATE", "healthy").strip().lower()
+if SIMULATED_STATE not in ("healthy", "degraded", "unavailable"):
+    SIMULATED_STATE = "healthy"
 SIMULATED_DEGRADATION = os.environ.get(
     "SIMULATED_DEGRADATION",
-    "elevated request latency during a simulated traffic burst",
+    "elevated request latency during a simulated traffic burst (demo only)",
 )
 STARTED_AT = datetime.now(timezone.utc)
 
@@ -27,6 +32,31 @@ def identity():
         "service": SERVICE_NAME,
         "version": APP_VERSION,
         "replica": socket.gethostname(),
+    }
+
+
+def observed_at():
+    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+
+
+def status_payload():
+    uptime = int((datetime.now(timezone.utc) - STARTED_AT).total_seconds())
+    if SIMULATED_STATE == "degraded":
+        status = "degraded"
+        summary = SIMULATED_DEGRADATION
+    elif SIMULATED_STATE == "unavailable":
+        status = "unavailable"
+        summary = "Simulated service outage; readiness is failing (demo only)."
+    else:
+        status = "healthy"
+        summary = "Sample service is healthy; readiness and health probes pass."
+    return {
+        "status": status,
+        "summary": summary,
+        "simulatedState": SIMULATED_STATE,
+        "observedAt": observed_at(),
+        "uptimeSeconds": uptime,
+        **identity(),
     }
 
 
@@ -44,20 +74,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         if path == "/healthz":
+            # Liveness stays successful unless the process itself is gone.
             self._send(200, {"status": "ok", **identity()})
         elif path == "/readyz":
-            self._send(200, {"ready": True, **identity()})
+            ready = SIMULATED_STATE != "unavailable"
+            self._send(200 if ready else 503, {"ready": ready, **identity()})
         elif path == "/status":
-            uptime = int((datetime.now(timezone.utc) - STARTED_AT).total_seconds())
-            self._send(
-                200,
-                {
-                    "status": "ok",
-                    "simulatedDegradation": SIMULATED_DEGRADATION,
-                    "uptimeSeconds": uptime,
-                    **identity(),
-                },
-            )
+            payload = status_payload()
+            self._send(503 if SIMULATED_STATE == "unavailable" else 200, payload)
         elif path == "/":
             self._send(
                 200,
@@ -82,7 +106,8 @@ def main():
     signal.signal(signal.SIGTERM, stop)
     signal.signal(signal.SIGINT, stop)
     print(
-        f"{SERVICE_NAME} {APP_VERSION} serving on :{PORT} as {socket.gethostname()}",
+        f"{SERVICE_NAME} {APP_VERSION} serving on :{PORT} as {socket.gethostname()} "
+        f"(simulated state: {SIMULATED_STATE})",
         flush=True,
     )
     try:

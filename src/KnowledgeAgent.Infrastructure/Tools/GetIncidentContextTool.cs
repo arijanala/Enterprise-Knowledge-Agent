@@ -159,8 +159,10 @@ public sealed class GetIncidentContextTool(
 
     private static string FormatHealth(ServiceHealth health, string source)
     {
+        var label = health.Source ?? source;
+        var freshness = health.Stale ? ", stale" : "";
         var text = $"Health: {health.Name}: {health.Status} — {health.Summary} " +
-                   $"(updated {health.UpdatedAt:u}, {source}";
+                   $"(updated {health.UpdatedAt:u}, {label}{freshness}";
         text += health.LastRestartAt is null ? ")" : $", last restart {health.LastRestartAt:u})";
         if (health.Dependencies is { Count: > 0 })
         {

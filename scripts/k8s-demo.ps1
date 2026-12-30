@@ -1,7 +1,7 @@
 [CmdletBinding()]
 param(
     [Parameter(Position = 0)]
-    [ValidateSet('up', 'status', 'verify', 'stop', 'down')]
+    [ValidateSet('up', 'status', 'verify', 'degrade', 'recover', 'stop', 'down')]
     [string]$Action = 'status'
 )
 
@@ -151,6 +151,7 @@ function Invoke-Up {
     Invoke-Native $Kubectl @('config', 'use-context', "kind-$ClusterName") 'Selecting the demo cluster context' | Out-Null
     Invoke-Native $Kubectl @('apply', '-f', $Manifest) 'Applying the demo namespace, service account, role and workload'
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'rollout', 'status', "deployment/$DeploymentName", '--timeout=180s') 'Waiting for the demo deployment'
+    Wait-DemoHealth 60
 
     $token = Invoke-Native $Kubectl @('--namespace', $Namespace, 'create', 'token', $ServiceAccount, '--duration=8h') 'Creating a short-lived service account token' -Capture
     $caData = Invoke-Native $Kubectl @('config', 'view', '--raw', '--minify', '-o', 'jsonpath={.clusters[0].cluster.certificate-authority-data}') 'Reading the cluster certificate authority' -Capture
@@ -171,6 +172,8 @@ function Invoke-Up {
     Write-Host 'Other commands:'
     Write-Host '  ./scripts/k8s-demo.ps1 status   # inspect the demo deployment and pods'
     Write-Host '  ./scripts/k8s-demo.ps1 verify   # check RBAC and run the opt-in live cluster tests'
+    Write-Host '  ./scripts/k8s-demo.ps1 degrade  # simulate degraded sample service state (admin kubectl only)'
+    Write-Host '  ./scripts/k8s-demo.ps1 recover  # restore healthy sample service state'
     Write-Host '  ./scripts/k8s-demo.ps1 stop     # stop only the demo cluster container (data kept)'
     Write-Host '  ./scripts/k8s-demo.ps1 down     # delete only the demo cluster and generated credentials'
 }
@@ -186,7 +189,8 @@ function Invoke-Status {
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'deployment', $DeploymentName, '-o', 'wide') 'Reading the demo deployment'
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'pods', '-o', 'wide') 'Reading the demo pods'
     Invoke-Native $Kubectl @('--namespace', $Namespace, 'get', 'service', $DeploymentName, '-o', 'wide') 'Reading the demo service'
-    Write-Host "Sample service health/status: kubectl -n $Namespace port-forward service/$DeploymentName 8080:80   then open http://localhost:8080/status"
+    Write-Host "Sample service live status: http://127.0.0.1:18080/status   readiness: http://127.0.0.1:18080/readyz"
+    Write-Host "Sample service health/status via port-forward: kubectl -n $Namespace port-forward service/$DeploymentName 8080:80   then open http://localhost:8080/status"
     if (Test-Path -LiteralPath $EnvFile) {
         Write-Host "Generated credentials: infrastructure/.env.k8s-demo (run ./scripts/k8s-demo.ps1 up again to refresh the token)."
         Write-Host "App overlay command: $ComposeCommand"
@@ -247,6 +251,7 @@ function Invoke-Verify {
         KNOWLEDGE_AGENT_LIVE_K8S_TOKEN = $values['K8S_DEMO_TOKEN']
         KNOWLEDGE_AGENT_LIVE_K8S_CA_DATA = $values['K8S_DEMO_CA_DATA']
         KNOWLEDGE_AGENT_LIVE_K8S_MAX_REPLICAS = '4'
+        KNOWLEDGE_AGENT_LIVE_K8S_HEALTH_URL = 'http://127.0.0.1:18080/'
     }
     $previous = @{}
     foreach ($name in $envNames.Keys) {
@@ -263,6 +268,32 @@ function Invoke-Verify {
         }
     }
     Write-Host 'Live Kubernetes checks passed.' -ForegroundColor Green
+}
+
+function Wait-DemoHealth([int]$TimeoutSeconds = 60) {
+    $deadline = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ([DateTime]::UtcNow -lt $deadline) {
+        try {
+            $response = Invoke-RestMethod -Uri 'http://127.0.0.1:18080/readyz' -Method Get -TimeoutSec 2
+            if ($response.ready -eq $true) { return }
+        }
+        catch { }
+        Start-Sleep -Milliseconds 500
+    }
+    throw 'The sample service did not answer on http://127.0.0.1:18080/readyz. Check the demo cluster and deployment.'
+}
+
+function Invoke-SimulateState([string]$State) {
+    Assert-DemoClusterRunning
+    Invoke-Native $Kubectl @('config', 'use-context', "kind-$ClusterName") 'Selecting the demo cluster context' | Out-Null
+    # This uses the operator's kubectl identity, not the agent service account. The agent's role
+    # still cannot patch the deployment; it can only read deployments and patch deployments/scale.
+    Invoke-Native $Kubectl @('--namespace', $Namespace, 'set', 'env', "deployment/$DeploymentName", "SIMULATED_STATE=$State") 'Updating the simulated sample service state'
+    Invoke-Native $Kubectl @('--namespace', $Namespace, 'rollout', 'status', "deployment/$DeploymentName", '--timeout=180s') 'Waiting for the demo deployment'
+    Wait-DemoHealth 60
+    $status = Invoke-RestMethod -Uri 'http://127.0.0.1:18080/status' -Method Get -TimeoutSec 5
+    Write-Host "Sample service simulated state: $($status.simulatedState); reported status: $($status.status)" -ForegroundColor Green
+    Write-Host 'This state applies only to the disposable knowledge-agent-demo workload.'
 }
 
 function Invoke-Stop {
@@ -321,6 +352,8 @@ switch ($Action) {
     'up' { Invoke-Up }
     'status' { Invoke-Status }
     'verify' { Invoke-Verify }
+    'degrade' { Invoke-SimulateState 'degraded' }
+    'recover' { Invoke-SimulateState 'healthy' }
     'stop' { Invoke-Stop }
     'down' { Invoke-Down }
 }

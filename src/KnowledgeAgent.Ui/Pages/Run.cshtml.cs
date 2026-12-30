@@ -24,6 +24,10 @@ public sealed class RunModel(ApiClient api) : PageModel
 
     public IReadOnlyList<string> SharedGroups => Detail?.Run.SharedGroups ?? [];
 
+    /// <summary>True when a privileged action ran before the run ended or failed.</summary>
+    public bool HasExecutedAction =>
+        Detail?.Steps.Any(step => string.Equals(step.Kind, "ActionOutcome", StringComparison.Ordinal)) == true;
+
     /// <summary>Runs record the owner's token subject, so the owner check is exact.</summary>
     public bool IsOwner => Detail is not null &&
         string.Equals(User.FindFirst("sub")?.Value, Detail.Run.CreatedBy, StringComparison.Ordinal);

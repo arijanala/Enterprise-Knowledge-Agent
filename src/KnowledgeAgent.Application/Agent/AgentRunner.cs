@@ -132,6 +132,7 @@ public sealed class AgentRunner(
         // a human approval. Otherwise a run paused for ten minutes would fail the moment it resumed.
         var deadline = clock.GetUtcNow().AddSeconds(settings.TimeoutSeconds);
         string? lastError = null;
+        var malformedResponses = 0;
 
         if (resumePendingCall)
         {
@@ -162,26 +163,38 @@ public sealed class AgentRunner(
                     ToolCatalog(settings), SpecialistCatalog(settings), Prompts.AgentSystem.Text),
                 AgentPromptBuilder.BuildUserPrompt(run.Goal, steps, lastError));
 
-            AgentModelResponse response;
+            AgentModelResponse? response = null;
             using var modelActivity = AgentTelemetry.ActivitySource.StartActivity("agent.model");
             var modelStartedAt = clock.GetUtcNow();
             try
             {
-                response = await WithHeartbeatAsync(run, scope, () => model.CompleteAsync(request, ct), ct);
-                modelActivity?.SetTag("agent.model.name", response.Model);
-                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
-            }
-            catch (Exception ex) when (ex is not OperationCanceledException)
-            {
-                AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "error"));
-                // Never log the goal or observations; the goal can contain user data.
-                logger.LogWarning("Agent model call failed for run {RunId}: {ErrorType}", run.Id, ex.GetType().Name);
-                return await FailAsync(run, "model_unavailable", decisions, ct);
+                for (var attempt = 1; attempt <= settings.MaxModelCallAttempts; attempt++)
+                {
+                    try
+                    {
+                        response = await WithHeartbeatAsync(run, scope, () => model.CompleteAsync(request, ct), ct);
+                        modelActivity?.SetTag("agent.model.name", response.Model);
+                        AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "ok"));
+                        break;
+                    }
+                    catch (Exception ex) when (ex is not OperationCanceledException)
+                    {
+                        AgentTelemetry.ModelCalls.Add(1, new KeyValuePair<string, object?>("outcome", "error"));
+                        // Never log the goal or observations; the goal can contain user data.
+                        logger.LogWarning(
+                            "Agent model call attempt {Attempt}/{MaxAttempts} failed for run {RunId}: {ErrorType}",
+                            attempt, settings.MaxModelCallAttempts, run.Id, ex.GetType().Name);
+                    }
+                }
             }
             finally
             {
                 AgentTelemetry.ModelDuration.Record((clock.GetUtcNow() - modelStartedAt).TotalSeconds);
             }
+
+            if (response is null)
+                return await FailAfterModelFailureAsync(run, "model_unavailable",
+                    "model output was unavailable after bounded retries", decisions, steps, ct);
 
             // A cancel or recovery can arrive while the model is thinking; stop before acting on its answer.
             var current = await runs.GetRunAsync(run.Id, scope.TenantId, ct);
@@ -196,12 +209,21 @@ public sealed class AgentRunner(
 
             if (decision.Kind == AgentDecisionKind.Invalid)
             {
+                malformedResponses++;
                 RecordGuardrail("invalid_json");
-                lastError = decision.Error;
+                var error = decision.Error ?? "Invalid model response.";
+                lastError = $"{error} Reply with exactly one JSON object in the required format. " +
+                            "Do not use prose, code fences or markdown. Do not repeat an action that already has an outcome.";
                 await AppendAsync(run, ++sequence, AgentStepKind.Guardrail,
-                    decision.Error ?? "Invalid model response.", null, null, null, steps, ct);
+                    error, null, null, null, steps, ct);
+                if (malformedResponses > settings.MaxMalformedResponseRetries)
+                    return await FailAfterModelFailureAsync(run, "model_invalid_response",
+                        $"model returned invalid output {malformedResponses} time(s); last error: {error}",
+                        decisions, steps, ct);
                 continue;
             }
+
+            malformedResponses = 0;
 
             if (decision.Kind == AgentDecisionKind.Answer)
             {
@@ -702,7 +724,37 @@ public sealed class AgentRunner(
         await AppendAsync(run, ++sequence, AgentStepKind.Observation, observation,
             tool.Descriptor.Name, null, observation, steps, ct);
 
+        // A separate durable outcome row makes the approval and execution explicit even when the
+        // next model call fails: the integration result is preserved and the action is marked once.
+        if (approval is not null)
+        {
+            var outcomeDetail = Truncate(result.Observation, 400);
+            await AppendAsync(run, ++sequence, AgentStepKind.ActionOutcome,
+                $"Action '{tool.Descriptor.Name}' was approved by '{approval.DecidedBy ?? "an administrator"}' " +
+                $"and executed once. Integration result: {outcome}. {outcomeDetail} (observation #{sequence - 1})",
+                tool.Descriptor.Name, null, observation, steps, ct);
+        }
+
         return sequence;
+    }
+
+    /// <summary>
+    /// Ends a run when the model cannot produce a usable next decision. The terminal guardrail says
+    /// whether anything ran before the failure, so a successful privileged action is never mistaken
+    /// for a completed run or for confirmed service recovery. The action itself is never retried.
+    /// </summary>
+    private async Task<AgentRun> FailAfterModelFailureAsync(
+        AgentRun run, string reason, string detail, int decisions, List<AgentStep> steps, CancellationToken ct)
+    {
+        var hadAction = steps.Any(step => step.Kind == AgentStepKind.ActionOutcome);
+        var summary = hadAction
+            ? $"Run failed after the approved action executed: {detail}. The action outcome above is preserved " +
+              "and was not retried. The run did not complete; check live health before claiming recovery."
+            : $"Run failed before any action: {detail}. No approved action was executed.";
+        var summarySequence = steps.Count == 0 ? 1 : steps[^1].Sequence + 1;
+        await AppendAsync(run, summarySequence, AgentStepKind.Guardrail,
+            Truncate(summary, options.Value.MaxObservationChars), null, null, null, steps, ct);
+        return await FailAsync(run, reason, decisions, ct);
     }
 
     private const int MaxDelegations = 2;

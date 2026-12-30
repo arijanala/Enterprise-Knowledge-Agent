@@ -3,6 +3,7 @@ param(
     [string]$OpenCodeModel,
     [string]$OpenCodeExecutable,
     [switch]$Local,
+    [switch]$K8sDemo,
     [switch]$Stop,
     [switch]$StopInfrastructure,
     [switch]$RemoveVolumes,
@@ -121,8 +122,8 @@ function Get-OpenCodeSettings {
 
     $executable = $OpenCodeExecutable
     if ([string]::IsNullOrWhiteSpace($executable)) { $executable = $env:OPENCODE_CLI_PATH }
-    if ([string]::IsNullOrWhiteSpace($executable) -and $developmentOpenCode) { $executable = $developmentOpenCode.Executable }
-    if ([string]::IsNullOrWhiteSpace($executable) -and $settingsOpenCode) { $executable = $settingsOpenCode.Executable }
+    if ([string]::IsNullOrWhiteSpace($executable) -and $developmentOpenCode -and $developmentOpenCode.PSObject.Properties['Executable']) { $executable = $developmentOpenCode.Executable }
+    if ([string]::IsNullOrWhiteSpace($executable) -and $settingsOpenCode -and $settingsOpenCode.PSObject.Properties['Executable']) { $executable = $settingsOpenCode.Executable }
 
     $isDefault = [string]::IsNullOrWhiteSpace($executable) -or $executable -in @('opencode', 'opencode.exe')
     if ($isDefault -and $env:OPENCODE_CLI_PATH) { $executable = $env:OPENCODE_CLI_PATH; $isDefault = $false }
@@ -145,6 +146,48 @@ function Get-OpenCodeSettings {
     }
 
     return @{ Model = $model; Executable = $executable }
+}
+
+function Read-K8sDemoSettings {
+    $envFile = Join-Path $ProjectRoot 'infrastructure/.env.k8s-demo'
+    if (-not (Test-Path -LiteralPath $envFile)) {
+        throw 'Missing infrastructure/.env.k8s-demo. Run ./scripts/k8s-demo.ps1 up first.'
+    }
+    $values = @{}
+    foreach ($line in Get-Content -LiteralPath $envFile) {
+        $trimmed = $line.Trim()
+        if ($trimmed.Length -eq 0 -or $trimmed.StartsWith('#')) { continue }
+        $parts = $trimmed.Split('=', 2)
+        if ($parts.Count -eq 2) { $values[$parts[0].Trim()] = $parts[1].Trim() }
+    }
+    foreach ($required in @('K8S_DEMO_API_URL', 'K8S_DEMO_NAMESPACE', 'K8S_DEMO_TOKEN', 'K8S_DEMO_CA_DATA')) {
+        if (-not $values.ContainsKey($required) -or [string]::IsNullOrWhiteSpace($values[$required])) {
+            throw "infrastructure/.env.k8s-demo is missing $required. Run ./scripts/k8s-demo.ps1 up again."
+        }
+    }
+    $apiUrl = $values['K8S_DEMO_API_URL'] -replace 'host\.docker\.internal', '127.0.0.1'
+    return @{
+        'Integrations__Kubernetes__Enabled' = 'true'
+        'Integrations__Kubernetes__BaseUrl' = "$($apiUrl.TrimEnd('/'))/"
+        'Integrations__Kubernetes__Namespace' = $values['K8S_DEMO_NAMESPACE']
+        'Integrations__Kubernetes__Token' = $values['K8S_DEMO_TOKEN']
+        'Integrations__Kubernetes__CertificateAuthorityData' = $values['K8S_DEMO_CA_DATA']
+        'Integrations__Kubernetes__TimeoutSeconds' = '5'
+        'Integrations__Kubernetes__MaxReplicas' = '4'
+        'Integrations__Kubernetes__MaxDeployments' = '20'
+        'Integrations__Health__Enabled' = 'true'
+        'Integrations__Health__BaseUrl' = 'http://127.0.0.1:18080/'
+        'Integrations__Health__StatusPath' = '/status'
+        'Integrations__Health__ReadyPath' = '/readyz'
+        'Integrations__Health__StaleAfterSeconds' = '30'
+        'Integrations__Health__TimeoutSeconds' = '5'
+        'Agent__ApprovalEnvironment' = 'development'
+        'Agent__ApprovalRules__0__Tool' = 'scale_deployment'
+        'Agent__ApprovalRules__0__Environment' = 'development'
+        'Agent__ApprovalRules__0__Action' = 'require_approval'
+        'Agent__ApprovalRules__0__MaxReplicas' = '4'
+        'Agent__ApprovalRules__0__AllowedDeployments__0' = 'payments-api'
+    }
 }
 
 function Stop-ManagedProcesses {
@@ -218,6 +261,9 @@ $UiUrl = "http://localhost:$UiPort"
 
 if ($RemoveVolumes -and -not $Stop) {
     throw '-RemoveVolumes only applies together with -Stop.'
+}
+if ($K8sDemo -and -not $Local) {
+    throw '-K8sDemo only applies together with -Local.'
 }
 
 if ($Stop) {
@@ -303,10 +349,24 @@ if ($Local) {
     $oldUiApiBaseUrl = $env:Ui__ApiBaseUrl
     $oldUiRequireHttps = $env:Ui__RequireHttpsMetadata
     $oldDataProtectionKeys = $env:DataProtection__KeysPath
+    $oldConnectionString = $env:ConnectionStrings__Knowledge
+    $oldAuthRequireHttps = $env:Authentication__RequireHttpsMetadata
+    $oldDemoEnvironment = @{}
     $started = @()
     try {
+        if ($K8sDemo) {
+            $demoEnvironment = Read-K8sDemoSettings
+            foreach ($name in $demoEnvironment.Keys) {
+                $oldDemoEnvironment[$name] = [Environment]::GetEnvironmentVariable($name)
+                [Environment]::SetEnvironmentVariable($name, $demoEnvironment[$name])
+            }
+        }
         $env:OpenCode__Model = $modelSettings.Model
         $env:OpenCode__Executable = $modelSettings.Executable
+        # Host mode reaches the Compose PostgreSQL through its published loopback port (5433).
+        $postgresPassword = Get-EnvFileSetting 'POSTGRES_PASSWORD' 'local-development-only'
+        $env:ConnectionStrings__Knowledge = "Host=localhost;Port=5433;Database=knowledge;Username=knowledge;Password=$postgresPassword"
+        $env:Authentication__RequireHttpsMetadata = 'false'
         # The hosts run from bin/Release, so a relative Storage:RootPath would resolve under
         # each host's bin directory. Use one absolute root so the API and worker share files.
         New-Item -ItemType Directory -Force -Path $DocumentRoot | Out-Null
@@ -347,6 +407,11 @@ if ($Local) {
         if ($null -eq $oldUiApiBaseUrl) { Remove-Item Env:Ui__ApiBaseUrl -ErrorAction SilentlyContinue } else { $env:Ui__ApiBaseUrl = $oldUiApiBaseUrl }
         if ($null -eq $oldUiRequireHttps) { Remove-Item Env:Ui__RequireHttpsMetadata -ErrorAction SilentlyContinue } else { $env:Ui__RequireHttpsMetadata = $oldUiRequireHttps }
         if ($null -eq $oldDataProtectionKeys) { Remove-Item Env:DataProtection__KeysPath -ErrorAction SilentlyContinue } else { $env:DataProtection__KeysPath = $oldDataProtectionKeys }
+        if ($null -eq $oldConnectionString) { Remove-Item Env:ConnectionStrings__Knowledge -ErrorAction SilentlyContinue } else { $env:ConnectionStrings__Knowledge = $oldConnectionString }
+        if ($null -eq $oldAuthRequireHttps) { Remove-Item Env:Authentication__RequireHttpsMetadata -ErrorAction SilentlyContinue } else { $env:Authentication__RequireHttpsMetadata = $oldAuthRequireHttps }
+        foreach ($name in $oldDemoEnvironment.Keys) {
+            [Environment]::SetEnvironmentVariable($name, $oldDemoEnvironment[$name])
+        }
     }
 
     $started | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $ProcessFile -Encoding UTF8
@@ -366,6 +431,7 @@ if ($Local) {
     Write-Host "API:    $ApiUrl"
     Write-Host "Worker: $WorkerUrl"
     Write-Host "Logs:   $RunDirectory"
+    if ($K8sDemo) { Write-Host 'Kubernetes demo: enabled (live sample health and deployment context; admin approval bounded to payments-api).' }
     Write-Host 'Stop the host processes with: .\run.ps1 -Stop'
     Write-Host 'Stop them and Docker dependencies with: .\run.ps1 -Stop -StopInfrastructure'
     return
