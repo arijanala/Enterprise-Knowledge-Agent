@@ -197,7 +197,9 @@ public sealed class PlaybookEditModel(ApiClient api) : PageModel
 
     private PlaybookRequestPayload BuildPayload()
     {
-        var selected = AllowedTools
+        var allowedTools = AllowedTools ?? [];
+        var requiredEvidence = RequiredEvidenceSources ?? [];
+        var selected = allowedTools
             .Where(tool => !string.IsNullOrWhiteSpace(tool))
             .Distinct(StringComparer.OrdinalIgnoreCase)
             .ToArray();
@@ -206,7 +208,7 @@ public sealed class PlaybookEditModel(ApiClient api) : PageModel
             .Select(tool => new PlaybookApprovalExpectationDto(tool.Name, "require_approval"))
             .ToArray();
         var verification = new List<PlaybookVerificationStepDto>();
-        foreach (var line in VerificationStepsText.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        foreach (var line in (VerificationStepsText ?? string.Empty).Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
         {
             var split = line.IndexOf(':');
             if (split <= 0) continue;
@@ -218,7 +220,7 @@ public sealed class PlaybookEditModel(ApiClient api) : PageModel
             Service?.Trim() ?? "",
             GoalTemplate?.Trim() ?? "",
             selected,
-            RequiredEvidenceSources.Where(source => !string.IsNullOrWhiteSpace(source))
+            requiredEvidence.Where(source => !string.IsNullOrWhiteSpace(source))
                 .Distinct(StringComparer.OrdinalIgnoreCase).ToArray(),
             privileged,
             verification.ToArray());

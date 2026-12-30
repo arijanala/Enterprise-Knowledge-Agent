@@ -43,7 +43,7 @@
             <div class="card card-muted">
                 <div class="section-heading">
                     <div>
-                        <h3>@playbook.Name <span class="badge">v@playbook.Version</span></h3>
+                        <h3>@playbook.Name <span class="badge">v@(playbook.Version)</span></h3>
                         <p class="muted">Service <code>@playbook.Service</code> · published @(playbook.PublishedAt?.ToString("u") ?? "—")</p>
                     </div>
                     <form method="post" asp-page-handler="Start" asp-route-id="@playbook.Id" class="inline-form">
@@ -95,7 +95,7 @@
                         {
                             <tr>
                                 <td>@playbook.Name</td>
-                                <td>v@playbook.Version</td>
+                                <td>v@(playbook.Version)</td>
                                 <td>@playbook.Service</td>
                                 <td>
                                     <span class="badge @(playbook.Status == "Published" ? "badge-ok" : playbook.Status == "Retired" ? "badge-danger" : "badge-warn")">
