@@ -11,6 +11,15 @@ public sealed class ApiException(int statusCode, string message) : Exception(mes
     public int StatusCode { get; } = statusCode;
 }
 
+public sealed record PlaybookRequestPayload(
+    string Name,
+    string Service,
+    string GoalTemplate,
+    IReadOnlyList<string> AllowedTools,
+    IReadOnlyList<string> RequiredEvidenceSources,
+    IReadOnlyList<PlaybookApprovalExpectationDto> ApprovalExpectations,
+    IReadOnlyList<PlaybookVerificationStepDto> VerificationSteps);
+
 /// <summary>
 /// Typed client for the agent API, called server-side with the user's bearer token so tokens never
 /// reach the browser. The timeout is generous because a run may hold a model call for a minute.
@@ -22,6 +31,70 @@ public sealed class ApiClient(HttpClient http, TokenService tokens)
     public Task<AgentRunDto> StartRunAsync(string goal, CancellationToken cancellationToken = default) =>
         SendAsync<AgentRunDto>(HttpMethod.Post, "api/agent/runs",
             JsonContent.Create(new { goal }, options: JsonOptions), cancellationToken);
+
+    public Task<AgentRunDto> StartPlaybookRunAsync(Guid playbookId, CancellationToken cancellationToken = default) =>
+        SendAsync<AgentRunDto>(HttpMethod.Post, $"api/agent/playbooks/{playbookId}/runs", null, cancellationToken);
+
+    // ------------------------------------------------------------ model settings (administrator)
+
+    public Task<ModelSettingsDto> GetModelSettingsAsync(CancellationToken cancellationToken = default) =>
+        SendAsync<ModelSettingsDto>(HttpMethod.Get, "api/admin/model-settings", null, cancellationToken);
+
+    public Task<ModelSettingsDto> SelectModelAsync(string model, CancellationToken cancellationToken = default) =>
+        SendAsync<ModelSettingsDto>(HttpMethod.Put, "api/admin/model-settings",
+            JsonContent.Create(new { model }, options: JsonOptions), cancellationToken);
+
+    public Task<ModelConnectionTestDto> TestModelConnectionAsync(CancellationToken cancellationToken = default) =>
+        SendAsync<ModelConnectionTestDto>(HttpMethod.Post, "api/admin/model-settings/test", null, cancellationToken);
+
+    // ------------------------------------------------------------ playbooks
+
+    public async Task<IReadOnlyList<PlaybookDto>> ListPublishedPlaybooksAsync(
+        CancellationToken cancellationToken = default) =>
+        await SendListAsync<PlaybookDto>("api/agent/playbooks", cancellationToken);
+
+    public async Task<IReadOnlyList<PlaybookDto>> ListPlaybooksAsync(
+        CancellationToken cancellationToken = default) =>
+        await SendListAsync<PlaybookDto>("api/admin/playbooks", cancellationToken);
+
+    public async Task<PlaybookDto?> GetPlaybookAsync(Guid id, CancellationToken cancellationToken = default)
+    {
+        using var response = await SendCoreAsync(HttpMethod.Get, $"api/admin/playbooks/{id}", null, cancellationToken);
+        if (response.StatusCode == HttpStatusCode.NotFound) return null;
+        await EnsureSuccessAsync(response, cancellationToken);
+        return await response.Content.ReadFromJsonAsync<PlaybookDto>(JsonOptions, cancellationToken);
+    }
+
+    public async Task<IReadOnlyList<PlaybookToolDto>> ListPlaybookToolsAsync(
+        CancellationToken cancellationToken = default) =>
+        await SendListAsync<PlaybookToolDto>("api/admin/playbooks/tools", cancellationToken);
+
+    public Task<PlaybookDto> CreatePlaybookAsync(PlaybookRequestPayload payload, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Post, "api/admin/playbooks",
+            JsonContent.Create(payload, options: JsonOptions), cancellationToken);
+
+    public Task<PlaybookDto> UpdatePlaybookAsync(Guid id, PlaybookRequestPayload payload,
+        CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Put, $"api/admin/playbooks/{id}",
+            JsonContent.Create(payload, options: JsonOptions), cancellationToken);
+
+    public Task<PlaybookDto> NewPlaybookVersionAsync(Guid id, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Post, $"api/admin/playbooks/{id}/new-version", null, cancellationToken);
+
+    public Task<PlaybookDto> CreateStarterPlaybookAsync(CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Post, "api/admin/playbooks/starter", null, cancellationToken);
+
+    public Task<PlaybookValidationDto> ValidatePlaybookAsync(Guid id, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookValidationDto>(HttpMethod.Post, $"api/admin/playbooks/{id}/validate", null, cancellationToken);
+
+    public Task<PlaybookDryRunDto> DryRunPlaybookAsync(Guid id, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDryRunDto>(HttpMethod.Post, $"api/admin/playbooks/{id}/dry-run", null, cancellationToken);
+
+    public Task<PlaybookDto> PublishPlaybookAsync(Guid id, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Post, $"api/admin/playbooks/{id}/publish", null, cancellationToken);
+
+    public Task<PlaybookDto> RetirePlaybookAsync(Guid id, CancellationToken cancellationToken = default) =>
+        SendAsync<PlaybookDto>(HttpMethod.Post, $"api/admin/playbooks/{id}/retire", null, cancellationToken);
 
     public async Task<IReadOnlyList<AgentRunDto>> ListRunsAsync(
         string? status = null, DateOnly? from = null, DateOnly? to = null, int take = 20, int skip = 0,

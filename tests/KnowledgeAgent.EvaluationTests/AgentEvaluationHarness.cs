@@ -21,7 +21,7 @@ public static class AgentEvaluationHarness
         new HashSet<string> { "employee" },
         IsAdministrator: false);
 
-    public static async Task<ScenarioOutcome> RunAsync(AgentScenario scenario)
+    public static async Task<ScenarioOutcome> RunAsync(AgentScenario scenario, PlaybookSnapshot? playbook = null)
     {
         var clock = new ScenarioClock();
         var inner = new InMemoryAgentRunStore();
@@ -76,7 +76,7 @@ public static class AgentEvaluationHarness
         var model = new ScriptedModel(scenario.Script);
         var runner = CreateRunner(store, tools, model, options: options, clock: clock);
 
-        var run = await runner.StartAsync(new StartAgentRun(scenario.Goal), "alice", Scope, CancellationToken.None);
+        var run = await runner.StartAsync(new StartAgentRun(scenario.Goal, playbook), "alice", Scope, CancellationToken.None);
         var lateDecisionRefused = false;
         var expiredBySweep = 0;
 

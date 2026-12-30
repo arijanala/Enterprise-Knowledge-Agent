@@ -95,7 +95,9 @@ The worker runs `DemoDataSeeder` at worker startup for tenant `tenant-a` (the AP
 
 - four runbooks (payment API, deployment, incident response, access review) ingested through the
   real pipeline into PostgreSQL and Qdrant, granted to the `employee` role;
-- three services: `payments-api` (degraded), `search-api` (healthy), `identity` (healthy).
+- three services: `payments-api` (degraded), `search-api` (healthy), `identity` (healthy);
+- the published starter playbook `payments-api-incident-response` v1 for `tenant-a` (idempotent by
+  tenant, name and version).
 
 Seeding is idempotent: existing documents and services are left alone. On a fresh start the worker
 embeds the four runbooks in the background; they show as `Ready` on `/Documents` once ingestion
@@ -120,6 +122,44 @@ models inside the API container with
 All built-in free models require outbound network access; configure a local provider in OpenCode for
 offline inference. When the executable is not set, the client resolves `OPENCODE_CLI_PATH`, the
 Windows npm `@opencode/cli/bin/opencode.exe`, or `opencode` on `PATH`.
+
+### Model settings, allow-list and provider credentials
+
+The administrator page `/ModelSettings` (`GET/PUT /api/admin/model-settings` and
+`POST /api/admin/model-settings/test`) shows the active model, CLI/provider route, CLI executable
+reachability, whether a model is configured, and the latest bounded connection test with timestamp.
+The selected model and last test are stored in the `model_settings` table and apply to new runs;
+each run stores the model it used. Model selection is restricted to `OpenCode:AllowedModels` (a
+JSON config array; max 16 entries of `provider/model`). The configured default
+`OpenCode:Model` must be in that list. Compose maps `OPENCODE_MODEL` to the first allow-list entry and
+`OPENCODE_ALLOWED_MODEL` to an optional second approved model; host mode maps the `run.ps1` model to
+the first entry and accepts `OpenCode__AllowedModels__1` for a second. The local and all-Docker
+workflows therefore configure the same allow-list concept differently, and both default to the free
+`opencode/big-pickle` model. A user can never enter an arbitrary URL or model ID, and selection
+never falls back to a paid model automatically.
+
+Provider credentials remain in the deployment-level OpenCode configuration/secret mechanism (for
+example the `opencode-config` volume or host OpenCode config). The application never displays,
+persists or logs secret values. Hosted free models send prompts to the configured provider and need
+internet access; rate limits and free-model availability can change. Configure a local provider in
+OpenCode for offline inference. CLI reachability only means the executable starts; provider
+connectivity is reported separately from `/health/ready` and only confirmed by the bounded
+`Test connection` prompt (fixed harmless prompt, configured model timeout, distinct success,
+rate-limit, provider-unavailable, malformed-response and timeout results). A failed or rate-limited
+run never switches models automatically.
+
+### Incident playbooks
+
+Playbooks are stored in the `playbooks` table per tenant with unique `(tenant, name, version)` and
+status `Draft`, `Published` or `Retired`; published versions are immutable. The worker seeds the
+published `payments-api-incident-response` starter. Administrators create/edit/validate/dry-run/
+publish/retire on `/Playbooks` and `/PlaybookEdit`; employees see only published playbooks in their
+own tenant and start runs from them. A run stores `playbook_id`, `playbook_name`,
+`playbook_version` and the resolved configuration snapshot. Playbook validation reuses the
+deterministic tool/approval/outcome checks, rejects URLs/scripts/credentials/non-`{service}`
+placeholders, blocks globally disabled tools or removed privilege approval, and dry-run never
+executes a write. Server-side approval, exact-call binding, four-eyes, expiry, policy re-checks,
+execute-once and outcome reconciliation are unchanged.
 
 ### Keycloak metadata and issuer in containers
 

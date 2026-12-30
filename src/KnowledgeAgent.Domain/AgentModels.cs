@@ -52,7 +52,14 @@ public sealed record AgentRun(
     /// Teams (token groups) the owner shared this run with. Members of those groups in the same
     /// tenant may read the run and its trajectory; they cannot cancel it or decide approvals.
     /// </summary>
-    string[]? SharedGroups = null);
+    string[]? SharedGroups = null,
+    /// <summary>The model selected for this run, snapshotted when the run starts.</summary>
+    string? Model = null,
+    /// <summary>The playbook version and resolved configuration this run started with, snapshotted.</summary>
+    Guid? PlaybookId = null,
+    string? PlaybookName = null,
+    int? PlaybookVersion = null,
+    PlaybookSnapshot? Playbook = null);
 
 public static class AgentRunScope
 {

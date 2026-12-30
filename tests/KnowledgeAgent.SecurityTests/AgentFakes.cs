@@ -1,3 +1,4 @@
+using KnowledgeAgent.Application;
 using KnowledgeAgent.Application.Agent;
 using KnowledgeAgent.Domain;
 
@@ -7,12 +8,47 @@ public sealed class FakeAgentModel : IAgentModel
 {
     public Queue<string> Responses { get; } = new();
 
+    public int Requests { get; private set; }
+
     public string DefaultAnswer { get; set; } =
         """{"thought":"nothing to do","action":"answer","answer":"No action needed."}""";
 
-    public Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct) =>
-        Task.FromResult(new AgentModelResponse(
+    public Task<AgentModelResponse> CompleteAsync(AgentModelRequest request, CancellationToken ct)
+    {
+        Requests++;
+        return Task.FromResult(new AgentModelResponse(
             Responses.Count > 0 ? Responses.Dequeue() : DefaultAnswer, "fake-model"));
+    }
+}
+
+public sealed class FakeModelConnectionTester : IModelConnectionTester
+{
+    public ModelConnectionStatus Status { get; set; } = ModelConnectionStatus.Success;
+    public string Message { get; set; } = "The provider returned a usable response to the fixed connection-test prompt.";
+    public int Calls { get; private set; }
+    public string? LastModel { get; private set; }
+
+    public Task<ModelConnectionTestResult> TestAsync(string model, CancellationToken ct)
+    {
+        Calls++;
+        LastModel = model;
+        return Task.FromResult(new ModelConnectionTestResult(
+            model, model.Contains('/') ? model[..model.IndexOf('/')] : "opencode",
+            Status, Message, DateTimeOffset.UtcNow));
+    }
+}
+
+public sealed class FakeModelCliProbe : IModelCliProbe
+{
+    public bool Reachable { get; set; } = true;
+    public string Detail { get; set; } = "opencode test fixture";
+    public int Calls { get; private set; }
+
+    public Task<CliProbeResult> ProbeAsync(CancellationToken ct)
+    {
+        Calls++;
+        return Task.FromResult(new CliProbeResult(Reachable, Detail));
+    }
 }
 
 public sealed class InMemoryServiceHealthStore : IServiceHealthStore

@@ -17,6 +17,9 @@ token, and every change writes an audit event.
 | Incidents | `/Incidents` | Everyone signed in (resolve is administrator-only) |
 | Services | `/Services` | Everyone signed in |
 | Approval inbox | `/Approvals` | Administrators |
+| Model settings | `/ModelSettings` | Administrators |
+| Playbooks (published list + start; admin all versions) | `/Playbooks` | Everyone signed in; management controls only for administrators |
+| Playbook editor | `/PlaybookEdit` | Administrators |
 | Documents | `/Documents` | Administrators |
 | Document detail | `/Document/{id}` | Administrators |
 | Access check | `/DocumentAccess/{id}` | Administrators |
@@ -34,6 +37,56 @@ All pages share three behaviours worth knowing before triaging:
 - An API error is shown as a banner on the page, with the API's message, instead of a stack trace.
 - `404` means the object does not exist **in your tenant** — a document in `tenant-b` looks missing
   to a `tenant-a` administrator, which is the intended answer, not a bug.
+
+## Model settings
+
+Open `/ModelSettings` as an administrator. The page shows the active model, the OpenCode CLI/provider
+route, whether the CLI executable is reachable, whether a model is configured, the latest
+connection-test status and timestamp, and a notice that hosted models send prompts to the provider
+and may have rate limits or changing free availability. Only models in the deployment allow-list
+can be chosen; provider credentials stay in the deployment-level OpenCode config/secret and are
+never shown. Changing the model applies to new runs only: every run snapshots its model so old
+history keeps the model it used. A failure never switches models automatically.
+
+`Test connection` sends one harmless fixed prompt with no user or project data under the configured
+timeout and reports success, rate limit, provider unavailable, malformed response or timeout. CLI
+reachability is shown separately and does not prove the provider answers. For offline use,
+configure a local provider in OpenCode instead of a hosted free model.
+
+Local host mode (`run.ps1 -Local`) sets `OpenCode__Model`/`OpenCode__AllowedModels__0`; the
+all-Docker stack maps `OPENCODE_MODEL` and optional `OPENCODE_ALLOWED_MODEL` in
+`infrastructure/.env`. Both default to `opencode/big-pickle`. See
+[operations](operations.md#model-settings-allow-list-and-provider-credentials).
+
+## Incident playbooks
+
+Administrators manage structured playbooks at `/Playbooks` and `/PlaybookEdit`;
+`New starter draft` creates a copy of the `payments-api` starter for review instead of editing the
+seeded published version. A playbook defines name, service, goal template (optional `{service}`
+placeholder), allowed tools, required evidence sources, approval expectations and post-action
+verification steps. It cannot contain scripts, executable expressions, URLs, credentials or provider
+configuration.
+
+- **Authoring** — drafts are editable; fields, lengths, tool names, evidence sources and
+  verification steps are validated server-side. Only tools from the deployment allow-list can be
+  selected; privileged tools always retain `require_approval`.
+- **Validation and dry-run** — `Validate` runs deterministic checks for known/allowed tools,
+  approval preservation, required evidence, read-only verification and safe content. `Dry-run
+  preview` reports resolved tools, forbidden tools, approval requirements and outcome checks with
+  `Writes executed: no`; it never calls a tool or the model. Output contains no prompts, secrets or
+  incident data. Publishing is blocked for unsafe tools, missing approval or unverifiable success.
+- **Publication and versioning** — `Publish` freezes the version; a published playbook cannot be
+  edited (`409`). `Create new draft version` copies it to the next draft version. `Retire` stops new
+  runs from starting it. Runs keep the exact published version and resolved configuration snapshot
+  they started with.
+- **Permissions and tenant scope** — only administrators can create, validate, publish, retire or
+  view all versions; employees see only published playbooks in their own tenant, and another
+  tenant's playbook appears as `404`.
+- **Safety boundaries** — a playbook narrows the global tool allow-list and never widens it. A
+  privileged write waits for approval and required evidence, and the runner rejects a final answer
+  or recovery claim after an action until the configured post-action verification observations
+  exist. Server-side four-eyes, exact-call binding, expiry, policy re-checks, execute-once dispatch
+  and outcome reconciliation stay in force.
 
 ## Incident workflow demo
 

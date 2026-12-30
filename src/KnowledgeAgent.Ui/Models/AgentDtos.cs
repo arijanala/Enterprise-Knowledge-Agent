@@ -11,7 +11,12 @@ public sealed record AgentRunDto(
     string CreatedBy,
     DateTimeOffset CreatedAt,
     DateTimeOffset? CompletedAt,
-    IReadOnlyList<string>? SharedGroups = null);
+    IReadOnlyList<string>? SharedGroups = null,
+    string? Model = null,
+    Guid? PlaybookId = null,
+    string? PlaybookName = null,
+    int? PlaybookVersion = null,
+    string? PlaybookSnapshot = null);
 
 public sealed record AgentStepDto(
     Guid Id,
@@ -91,3 +96,66 @@ public sealed record AgentRunDetailDto(
     IReadOnlyList<AgentStepDto> Steps,
     IReadOnlyList<ApprovalDto> Approvals,
     IReadOnlyList<ActionDto>? Actions = null);
+
+public sealed record ModelConnectionTestDto(
+    string Model,
+    string Route,
+    string Status,
+    string Message,
+    DateTimeOffset TestedAt);
+
+public sealed record ModelSettingsDto(
+    string ActiveModel,
+    string DefaultModel,
+    string ProviderRoute,
+    string CliRoute,
+    bool ModelConfigured,
+    bool UsingDefaultModel,
+    IReadOnlyList<string> AllowedModels,
+    ModelConnectionTestDto? LastTest,
+    bool CliReachable,
+    string? CliDetail,
+    bool ProviderConnectivityConfirmed,
+    string Notice);
+
+public sealed record PlaybookApprovalExpectationDto(string Tool, string Mode);
+
+public sealed record PlaybookVerificationStepDto(string Tool, string Evidence);
+
+public sealed record PlaybookDto(
+    Guid Id,
+    string Name,
+    int Version,
+    string Service,
+    string GoalTemplate,
+    IReadOnlyList<string> AllowedTools,
+    IReadOnlyList<string> RequiredEvidenceSources,
+    IReadOnlyList<PlaybookApprovalExpectationDto> ApprovalExpectations,
+    IReadOnlyList<PlaybookVerificationStepDto> VerificationSteps,
+    string Status,
+    string CreatedBy,
+    DateTimeOffset CreatedAt,
+    DateTimeOffset UpdatedAt,
+    DateTimeOffset? PublishedAt,
+    string? PublishedBy,
+    DateTimeOffset? RetiredAt,
+    string? ValidationSummary);
+
+public sealed record PlaybookValidationDto(
+    bool Valid,
+    IReadOnlyList<string> Errors,
+    IReadOnlyList<string> Checks);
+
+public sealed record PlaybookDryRunDto(
+    bool SafeToPublish,
+    bool WritesExecuted,
+    string ResolvedGoal,
+    IReadOnlyList<string> AllowedTools,
+    IReadOnlyList<string> ForbiddenTools,
+    IReadOnlyList<string> RequiredEvidenceSources,
+    IReadOnlyList<string> ApprovalRequiredTools,
+    IReadOnlyList<string> VerificationTools,
+    IReadOnlyList<string> Errors,
+    IReadOnlyList<string> Checks);
+
+public sealed record PlaybookToolDto(string Name, bool RequiresApproval, bool GloballyAllowed, string Description);

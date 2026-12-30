@@ -35,6 +35,13 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.ScopeRoles = run.ScopeRoles;
         row.ScopeIsAdministrator = run.ScopeIsAdministrator;
         row.SharedGroups = run.SharedGroups;
+        row.Model = run.Model;
+        row.PlaybookId = run.PlaybookId;
+        row.PlaybookName = run.PlaybookName;
+        row.PlaybookVersion = run.PlaybookVersion;
+        row.PlaybookSnapshot = run.Playbook is null
+            ? null
+            : System.Text.Json.JsonSerializer.Serialize(run.Playbook, SnapshotJsonOptions);
         await db.SaveChangesAsync(ct);
     }
 
@@ -726,8 +733,14 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
                 row.ObservedDesiredReplicas,
                 row.ObservedReadyReplicas));
 
+    private static readonly System.Text.Json.JsonSerializerOptions SnapshotJsonOptions = new(System.Text.Json.JsonSerializerDefaults.Web);
+
     private static AgentRun Map(AgentRunRow row) => new(
         row.Id, row.TenantId, row.CreatedBy, row.Goal, row.Status, row.StepsUsed, row.MaxSteps,
         row.CreatedAt, row.UpdatedAt, row.CompletedAt, row.Answer, row.FailureReason,
-        row.ScopeUserIds, row.ScopeGroups, row.ScopeRoles, row.ScopeIsAdministrator, row.SharedGroups);
+        row.ScopeUserIds, row.ScopeGroups, row.ScopeRoles, row.ScopeIsAdministrator, row.SharedGroups,
+        row.Model, row.PlaybookId, row.PlaybookName, row.PlaybookVersion,
+        string.IsNullOrWhiteSpace(row.PlaybookSnapshot)
+            ? null
+            : System.Text.Json.JsonSerializer.Deserialize<PlaybookSnapshot>(row.PlaybookSnapshot, SnapshotJsonOptions));
 }

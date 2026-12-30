@@ -16,6 +16,8 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
     public DbSet<ActionRecordRow> AgentActions => Set<ActionRecordRow>();
     public DbSet<ServiceHealthRow> ServiceHealth => Set<ServiceHealthRow>();
     public DbSet<IncidentTicketRow> IncidentTickets => Set<IncidentTicketRow>();
+    public DbSet<ModelSettingsRow> ModelSettings => Set<ModelSettingsRow>();
+    public DbSet<PlaybookRow> Playbooks => Set<PlaybookRow>();
 
     protected override void OnModelCreating(ModelBuilder b)
     {
@@ -86,6 +88,9 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.Property(x => x.ScopeGroups).HasColumnType("text[]");
             e.Property(x => x.ScopeRoles).HasColumnType("text[]");
             e.Property(x => x.SharedGroups).HasColumnType("text[]");
+            e.Property(x => x.Model).HasMaxLength(128);
+            e.Property(x => x.PlaybookName).HasMaxLength(128);
+            e.Property(x => x.PlaybookSnapshot).HasColumnType("text");
             e.HasIndex(x => new { x.TenantId, x.CreatedAt });
             e.HasIndex(x => new { x.TenantId, x.Status });
         });
@@ -151,6 +156,37 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.Property(x => x.Name).HasMaxLength(128).IsRequired();
             e.Property(x => x.Status).HasMaxLength(32).IsRequired();
             e.Property(x => x.Summary).HasMaxLength(1024).IsRequired();
+        });
+
+        b.Entity<ModelSettingsRow>(e =>
+        {
+            e.ToTable("model_settings");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.Id).HasMaxLength(64);
+            e.Property(x => x.SelectedModel).HasMaxLength(128);
+            e.Property(x => x.LastTestModel).HasMaxLength(128);
+            e.Property(x => x.LastTestRoute).HasMaxLength(64);
+            e.Property(x => x.LastTestMessage).HasColumnType("text");
+        });
+
+        b.Entity<PlaybookRow>(e =>
+        {
+            e.ToTable("playbooks");
+            e.HasKey(x => x.Id);
+            e.Property(x => x.TenantId).HasMaxLength(128).IsRequired();
+            e.Property(x => x.Name).HasMaxLength(128).IsRequired();
+            e.Property(x => x.Service).HasMaxLength(128).IsRequired();
+            e.Property(x => x.GoalTemplate).HasColumnType("text").IsRequired();
+            e.Property(x => x.AllowedTools).HasColumnType("text[]");
+            e.Property(x => x.RequiredEvidenceSources).HasColumnType("text[]");
+            e.Property(x => x.ApprovalExpectationsJson).HasColumnType("text").IsRequired();
+            e.Property(x => x.VerificationStepsJson).HasColumnType("text").IsRequired();
+            e.Property(x => x.Status).HasConversion<int>();
+            e.Property(x => x.CreatedBy).HasMaxLength(256).IsRequired();
+            e.Property(x => x.PublishedBy).HasMaxLength(256);
+            e.Property(x => x.ValidationSummary).HasColumnType("text");
+            e.HasIndex(x => new { x.TenantId, x.Name, x.Version }).IsUnique();
+            e.HasIndex(x => new { x.TenantId, x.Status });
         });
 
         b.Entity<IncidentTicketRow>(e =>
@@ -242,6 +278,11 @@ public sealed class AgentRunRow
     public string[]? ScopeRoles { get; set; }
     public bool ScopeIsAdministrator { get; set; }
     public string[]? SharedGroups { get; set; }
+    public string? Model { get; set; }
+    public Guid? PlaybookId { get; set; }
+    public string? PlaybookName { get; set; }
+    public int? PlaybookVersion { get; set; }
+    public string? PlaybookSnapshot { get; set; }
 }
 
 public sealed class AgentStepRow
@@ -308,6 +349,40 @@ public sealed class ServiceHealthRow
     public string Summary { get; set; } = "";
     public DateTimeOffset UpdatedAt { get; set; }
     public DateTimeOffset? LastRestartAt { get; set; }
+}
+
+public sealed class ModelSettingsRow
+{
+    public string Id { get; set; } = "default";
+    public string? SelectedModel { get; set; }
+    public string? LastTestModel { get; set; }
+    public string? LastTestRoute { get; set; }
+    public int? LastTestStatus { get; set; }
+    public string? LastTestMessage { get; set; }
+    public DateTimeOffset? LastTestAt { get; set; }
+    public DateTimeOffset? UpdatedAt { get; set; }
+}
+
+public sealed class PlaybookRow
+{
+    public Guid Id { get; set; }
+    public string TenantId { get; set; } = "";
+    public string Name { get; set; } = "";
+    public int Version { get; set; }
+    public string Service { get; set; } = "";
+    public string GoalTemplate { get; set; } = "";
+    public string[] AllowedTools { get; set; } = [];
+    public string[] RequiredEvidenceSources { get; set; } = [];
+    public string ApprovalExpectationsJson { get; set; } = "[]";
+    public string VerificationStepsJson { get; set; } = "[]";
+    public PlaybookStatus Status { get; set; }
+    public string CreatedBy { get; set; } = "";
+    public DateTimeOffset CreatedAt { get; set; }
+    public DateTimeOffset UpdatedAt { get; set; }
+    public DateTimeOffset? PublishedAt { get; set; }
+    public string? PublishedBy { get; set; }
+    public DateTimeOffset? RetiredAt { get; set; }
+    public string? ValidationSummary { get; set; }
 }
 
 public sealed class IncidentTicketRow

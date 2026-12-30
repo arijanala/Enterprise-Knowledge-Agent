@@ -37,7 +37,8 @@ public sealed class AgentRunner(
     IPromptRegistry? prompts = null,
     IApprovalPolicyEvaluator? approvalPolicies = null,
     IAuditLog? audit = null,
-    IOptions<IntegrationOptions>? integrations = null) : IAgentRunner
+    IOptions<IntegrationOptions>? integrations = null,
+    IModelSelectionService? modelSelection = null) : IAgentRunner
 {
     private IPromptRegistry Prompts => prompts ?? PromptRegistry.Default;
 
@@ -71,12 +72,19 @@ public sealed class AgentRunner(
                 $"A goal must be between {MinGoalLength} and {settings.MaxGoalChars} characters.");
 
         var now = clock.GetUtcNow();
+        var model = modelSelection is null ? null : await modelSelection.GetActiveModelAsync(ct);
+        var playbook = command.Playbook;
         var run = new AgentRun(Guid.NewGuid(), scope.TenantId, userId, goal, AgentRunStatus.Running,
             StepsUsed: 0, MaxSteps: settings.MaxSteps, CreatedAt: now, UpdatedAt: now,
             ScopeUserIds: scope.UserIds.ToArray(),
             ScopeGroups: scope.Groups.ToArray(),
             ScopeRoles: scope.Roles.ToArray(),
-            ScopeIsAdministrator: scope.IsAdministrator);
+            ScopeIsAdministrator: scope.IsAdministrator,
+            Model: model,
+            PlaybookId: playbook?.PlaybookId,
+            PlaybookName: playbook?.Name,
+            PlaybookVersion: playbook?.Version,
+            Playbook: playbook);
         await runs.SaveRunAsync(run, ct);
         AgentTelemetry.RunsStarted.Add(1);
         logger.LogInformation("Agent run {RunId} started (tenant {TenantId}, max steps {MaxSteps})",
@@ -160,7 +168,7 @@ public sealed class AgentRunner(
 
             var request = new AgentModelRequest(
                 AgentPromptBuilder.BuildSystemPrompt(
-                    ToolCatalog(settings), SpecialistCatalog(settings), Prompts.AgentSystem.Text),
+                    ToolCatalog(settings, run), SpecialistCatalog(settings, run), Prompts.AgentSystem.Text),
                 AgentPromptBuilder.BuildUserPrompt(run.Goal, steps, lastError));
 
             AgentModelResponse? response = null;
@@ -227,6 +235,17 @@ public sealed class AgentRunner(
 
             if (decision.Kind == AgentDecisionKind.Answer)
             {
+                var playbookProblem = ValidatePlaybookAnswer(run, steps);
+                if (playbookProblem is not null)
+                {
+                    RecordGuardrail(run.Playbook is null || playbookProblem.Contains("verification", StringComparison.OrdinalIgnoreCase)
+                        ? "playbook_verification_required"
+                        : "playbook_evidence_required");
+                    lastError = playbookProblem;
+                    await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, playbookProblem, null, null, null, steps, ct);
+                    continue;
+                }
+
                 var answer = decision.Answer!.Trim();
                 await AppendAsync(run, ++sequence, AgentStepKind.Answer, answer, null, null, null, steps, ct);
                 var completedAt = clock.GetUtcNow();
@@ -249,7 +268,7 @@ public sealed class AgentRunner(
             if (decision.Kind == AgentDecisionKind.ParallelTools)
             {
                 var calls = decision.Calls ?? [];
-                var problem = ValidateParallelCalls(calls, settings, out var batch);
+                var problem = ValidateParallelCalls(calls, run, settings, out var batch);
                 if (problem is not null)
                 {
                     RecordGuardrail("invalid_parallel_batch");
@@ -272,7 +291,7 @@ public sealed class AgentRunner(
 
             if (decision.Kind == AgentDecisionKind.Delegate)
             {
-                var specialist = SpecialistCatalog(settings)
+                var specialist = SpecialistCatalog(settings, run)
                     .FirstOrDefault(agent => string.Equals(agent.Name, decision.Agent, StringComparison.OrdinalIgnoreCase));
                 if (specialist is null)
                 {
@@ -324,10 +343,10 @@ public sealed class AgentRunner(
                 continue;
             }
 
-            if (!IsAllowed(settings, tool.Descriptor.Name))
+            if (!IsAllowed(settings, run, tool.Descriptor.Name))
             {
                 RecordGuardrail("tool_disabled");
-                lastError = $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+                lastError = $"Tool '{tool.Descriptor.Name}' is disabled for this environment or by the active playbook.";
                 await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
                     tool.Descriptor.Name, null, null, steps, ct);
                 continue;
@@ -343,6 +362,16 @@ public sealed class AgentRunner(
             {
                 RecordGuardrail("missing_arguments");
                 lastError = $"Missing required argument(s): {string.Join(", ", missing)}.";
+                await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
+                    tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
+                continue;
+            }
+
+            var missingEvidence = MissingPlaybookEvidence(run, steps);
+            if (tool.Descriptor.RequiresApproval && missingEvidence is not null)
+            {
+                RecordGuardrail("playbook_evidence_required");
+                lastError = missingEvidence;
                 await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, lastError,
                     tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
                 continue;
@@ -586,10 +615,10 @@ public sealed class AgentRunner(
             return (false, run, sequence, error);
         }
 
-        if (!ToolPolicy.IsAllowed(settings, tool.Descriptor.Name))
+        if (!IsAllowed(settings, run, tool.Descriptor.Name))
         {
             RecordGuardrail("tool_disabled");
-            var error = $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+            var error = $"Tool '{tool.Descriptor.Name}' is disabled for this environment or by the active playbook.";
             await AppendAsync(run, ++sequence, AgentStepKind.Guardrail, error,
                 tool.Descriptor.Name, null, null, steps, ct);
             return (false, run, sequence, error);
@@ -986,10 +1015,10 @@ public sealed class AgentRunner(
     private const int MaxDelegations = 2;
     private const int SubAgentMaxSteps = 3;
 
-    /// <summary>Specialists whose tools survive this environment's allow-list.</summary>
-    private static IReadOnlyList<SubAgentDescriptor> SpecialistCatalog(AgentOptions settings) =>
+    /// <summary>Specialists whose tools survive this environment's allow-list and the active playbook.</summary>
+    private static IReadOnlyList<SubAgentDescriptor> SpecialistCatalog(AgentOptions settings, AgentRun run) =>
         SubAgentCatalog.Defaults
-            .Where(agent => agent.Tools.Any(name => ToolPolicy.IsAllowed(settings, name)))
+            .Where(agent => agent.Tools.Any(name => IsAllowed(settings, run, name)))
             .ToArray();
 
     /// <summary>
@@ -998,6 +1027,7 @@ public sealed class AgentRunner(
     /// </summary>
     private string? ValidateParallelCalls(
         IReadOnlyList<AgentToolCall> calls,
+        AgentRun run,
         AgentOptions settings,
         out IReadOnlyList<(IAgentTool Tool, IReadOnlyDictionary<string, string> Arguments)> batch)
     {
@@ -1010,8 +1040,8 @@ public sealed class AgentRunner(
         {
             var tool = tools.Find(call.Tool);
             if (tool is null) return $"Unknown tool '{call.Tool}' in the batch.";
-            if (!IsAllowed(settings, tool.Descriptor.Name))
-                return $"Tool '{tool.Descriptor.Name}' is disabled for this environment.";
+            if (!IsAllowed(settings, run, tool.Descriptor.Name))
+                return $"Tool '{tool.Descriptor.Name}' is disabled for this environment or by the active playbook.";
             if (tool.Descriptor.RequiresApproval)
                 return $"Tool '{tool.Descriptor.Name}' requires approval and cannot run in a parallel batch.";
 
@@ -1105,7 +1135,7 @@ public sealed class AgentRunner(
             .Select(name => tools.Find(name))
             .Where(tool => tool is not null)
             .Cast<IAgentTool>()
-            .Where(tool => !tool.Descriptor.RequiresApproval && IsAllowed(settings, tool.Descriptor.Name))
+            .Where(tool => !tool.Descriptor.RequiresApproval && IsAllowed(settings, run, tool.Descriptor.Name))
             .ToArray();
 
         if (available.Length == 0)
@@ -1224,15 +1254,51 @@ public sealed class AgentRunner(
             "specialist_budget_exhausted", false);
     }
 
-    private IReadOnlyList<ToolDescriptor> ToolCatalog(AgentOptions settings) =>
-        IsAllowListEmpty(settings)
-            ? tools.List()
-            : tools.List().Where(descriptor => IsAllowed(settings, descriptor.Name)).ToArray();
+    private IReadOnlyList<ToolDescriptor> ToolCatalog(AgentOptions settings, AgentRun run) =>
+        tools.List().Where(descriptor => IsAllowed(settings, run, descriptor.Name)).ToArray();
 
-    private static bool IsAllowListEmpty(AgentOptions settings) => settings.AllowedTools.Length == 0;
+    private static bool IsAllowed(AgentOptions settings, AgentRun run, string name) =>
+        ToolPolicy.IsAllowed(settings, name) &&
+        (run.Playbook is null || run.Playbook.AllowedTools.Contains(name, StringComparer.OrdinalIgnoreCase));
 
-    private static bool IsAllowed(AgentOptions settings, string name) =>
-        ToolPolicy.IsAllowed(settings, name);
+    /// <summary>Required evidence sources must be observed before a privileged client write.</summary>
+    private static string? MissingPlaybookEvidence(AgentRun run, List<AgentStep> steps)
+    {
+        if (run.Playbook is null) return null;
+        var missing = run.Playbook.RequiredEvidenceSources
+            .Where(source => !steps.Any(step => step.Kind == AgentStepKind.Observation &&
+                string.Equals(step.ToolName, source, StringComparison.OrdinalIgnoreCase)))
+            .ToArray();
+        if (missing.Length == 0) return null;
+        return $"The active playbook requires evidence from {string.Join(", ", missing)} before a privileged action or final answer.";
+    }
+
+    /// <summary>
+    /// A playbook run may claim completion only after required evidence was observed, and after any
+    /// privileged action it must record every configured read-only verification observation. The
+    /// model cannot talk its way around a missing check.
+    /// </summary>
+    private static string? ValidatePlaybookAnswer(AgentRun run, List<AgentStep> steps)
+    {
+        if (run.Playbook is null) return null;
+        var evidence = MissingPlaybookEvidence(run, steps);
+        if (evidence is not null) return evidence;
+
+        var lastAction = steps.Where(step => step.Kind == AgentStepKind.ActionOutcome)
+            .Select(step => step.Sequence).DefaultIfEmpty(0).Max();
+        if (lastAction == 0) return null;
+
+        var missing = run.Playbook.VerificationSteps
+            .Where(step => !steps.Any(candidate =>
+                candidate.Kind == AgentStepKind.Observation &&
+                candidate.Sequence > lastAction &&
+                string.Equals(candidate.ToolName, step.Tool, StringComparison.OrdinalIgnoreCase)))
+            .Select(step => step.Tool)
+            .Distinct(StringComparer.OrdinalIgnoreCase)
+            .ToArray();
+        if (missing.Length == 0) return null;
+        return $"The active playbook requires post-action verification evidence from {string.Join(", ", missing)} before the run may claim recovery or complete.";
+    }
 
     /// <summary>
     /// Emits one observation per driving call (start or resume). Outcome and failure reason are the

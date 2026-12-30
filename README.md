@@ -104,7 +104,31 @@ Select a different model in one of these ways:
 The built-in free models are hosted, so they need internet access. For fully offline inference,
 configure a local provider in OpenCode (its configuration lives in the `opencode-config` volume)
 and set the model id to that provider/model. `/health/ready` checks that the OpenCode CLI starts and
-a model is configured, not that the provider answers. A provider failure is retried with a bounded
+a model is configured, not that the provider answers.
+
+### Administrator model settings
+
+Administrators can open `/ModelSettings` (or `GET/PUT /api/admin/model-settings`) to see the active
+model, its CLI/provider route, whether the CLI executable is reachable, whether a model is
+configured, and the latest bounded connection-test result with its timestamp. The page also states
+that hosted models send prompts to the configured provider and may have rate limits or changing
+free availability.
+
+- Only models in the deployment allow-list (`OpenCode:AllowedModels`, default
+  `opencode/big-pickle`) can be selected. In Compose the allow-list is
+  `OPENCODE_MODEL` plus the optional `OPENCODE_ALLOWED_MODEL`; in host mode it is the model passed
+  to `run.ps1` plus an optional `OpenCode__AllowedModels__1`. Arbitrary provider URLs and model IDs
+  are rejected, and selection never chooses a paid model.
+- Provider credentials and configuration stay in the deployment-level OpenCode configuration or
+  secret mechanism. The UI and API never display, log or persist credential values.
+- A failed or rate-limited model never switches automatically. The selection applies to new runs;
+  each run record snapshots the model it used so history is stable when the setting changes.
+- **Test connection** (`POST /api/admin/model-settings/test`) sends one harmless fixed prompt with
+  no user or project data under the configured timeout and reports success, rate limit, provider
+  unavailable, malformed response or timeout distinctly. CLI reachability only proves the
+  executable starts; it is not evidence of provider connectivity.
+- Timeouts, bounded retries, malformed-output recovery and action-execution safeguards are
+  unchanged by the setting. A provider failure is retried with a bounded
 number of attempts (`Agent:MaxModelCallAttempts`, default 2) and then fails the run as
 `model_unavailable`; malformed model output gets a bounded number of correction turns
 (`Agent:MaxMalformedResponseRetries`, default 2) and then fails as `model_invalid_response`. A
@@ -131,6 +155,35 @@ Prometheus, OpenCode and Keycloak.
 Manual Compose equivalents: `docker compose -f infrastructure/docker-compose.yml --profile app down`
 stops and keeps volumes; add `--volumes` to delete them. `--volumes` permanently removes the demo
 data, so use it only when you want a clean install.
+
+## Incident playbooks
+
+Administrators manage constrained IT incident playbooks at `/Playbooks` and `/PlaybookEdit`. A
+playbook is a structured template, not an executable canvas: it defines a name, immutable version,
+service, goal template (with optional `{service}` placeholder), allowed tools, required evidence
+sources, approval expectations and post-action verification steps. The worker seeds a published
+starter playbook `payments-api-incident-response` v1 for `tenant-a`. Employees start a run from any
+published playbook on `/Playbooks`; the run snapshots the exact playbook version and resolved
+configuration.
+
+Playbooks only narrow the safety model:
+
+- They can only narrow the deployment's global tool allow-list; they cannot add a globally disabled
+  tool or remove a privileged tool's approval requirement.
+- Server-side approval, exact-call binding, four-eyes review, approval expiry, policy re-checks,
+  execute-once dispatch, action-outcome reconciliation and tenant isolation still apply.
+- A privileged action waits until required evidence has been observed, and the runner will not accept
+  a final answer or recovery claim after an action until the configured post-action verification
+  observations exist.
+- Published versions are immutable; editing creates a new draft version. Runs keep the version they
+  started with.
+- Playbook fields reject scripts, executable expressions, URLs, credentials and provider
+  configuration; lengths, required fields, tool/evidence/verification names are validated on the
+  server before publication.
+- Validation and dry-run reuse the deterministic checks and never execute a tool or write. They
+  report expected/allowed and forbidden tools, approval requirements and outcome checks without
+  prompts, secrets or incident data. Publishing is blocked when validation finds an unsafe tool,
+  missing approval or unverifiable success condition.
 
 ## The scenario
 
@@ -262,6 +315,8 @@ runs on Docker and is enabled through its overlay.
 | Live sample-service health and deployment context with source, freshness and explicit degraded/stale/unavailable states | `Infrastructure/Integrations/HttpServiceHealthProbe.cs`, tools `get_service_health` / `get_incident_context` |
 | Bounded model recovery and explicit action outcome on failure | `Application/Agent/AgentRunner.cs`, `ActionOutcome` steps, `model_unavailable` / `model_invalid_response` |
 | Versioned prompts and answer-quality evaluation | `Application/Prompts/`, `Application/Evaluation/AnswerJudge.cs` |
+| Administrator model settings, deployment allow-list, bounded connection test and run model snapshot | `Application/ModelSettings.cs`, `Api/ModelSettingsEndpoints.cs`, UI `/ModelSettings` |
+| Constrained incident playbooks with validation, dry-run, immutable versions and run snapshots | `Application/Playbooks.cs`, `Api/PlaybookEndpoints.cs`, UI `/Playbooks`, `/PlaybookEdit` |
 
 ## Optional local Kubernetes demo
 
@@ -421,7 +476,15 @@ a rejection or a policy change before execution leaves no ticket behind. See
 
 | Method | Route | Access |
 | --- | --- | --- |
-| `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user |
+| `POST` | `/api/agent/runs` | Employee; starts a run, 10/min per user; optional `playbookId` |
+| `GET` | `/api/agent/playbooks` | Employee; published playbooks in the caller's tenant |
+| `POST` | `/api/agent/playbooks/{id}/runs` | Employee; starts a run from a published playbook and snapshots its version |
+| `GET`/`PUT` | `/api/admin/model-settings` | Administrator; show configuration/status or select an allow-listed model |
+| `POST` | `/api/admin/model-settings/test` | Administrator; bounded harmless connection test, distinct statuses and timestamp |
+| `GET`/`POST` | `/api/admin/playbooks` | Administrator; list or create a draft playbook |
+| `GET`/`PUT` | `/api/admin/playbooks/{id}` | Administrator; read a version or edit a draft (published versions are immutable) |
+| `POST` | `/api/admin/playbooks/{id}/validate`, `/dry-run`, `/publish`, `/new-version`, `/retire` | Administrator; validate, read-only preview, publish, create next draft version or retire |
+| `GET` | `/api/admin/playbooks/tools` | Administrator; registered tools with global allow-list and approval flags for the editor |
 | `GET` | `/api/agent/runs?status=&from=&to=&skip=&shared=` | Own runs (or with `shared=true`, runs shared with your teams); administrators see the tenant; filters by status and date, pages with `take` and `skip` |
 | `PUT` | `/api/agent/runs/{id}/share` | Owner; share a run read-only with teams the caller belongs to, or clear to make it private |
 | `GET` | `/api/agent/runs/count?status=&from=&to=` | Own runs; administrators see the tenant; the filtered total behind the run-list pager |
@@ -446,10 +509,13 @@ A run returns `Completed`, `WaitingForApproval`, or `Failed` with a reason
 ## Guardrails
 
 - **Goal bounds** — 5 to 2000 characters.
+- **Model selection** — only deployment-approved models can be selected; each run snapshots its
+  model, and a model failure never auto-switches or retries an approved action.
 - **Step and time budgets** — 8 decisions and 120 seconds by default; whichever is reached first
   fails the run with a reason.
 - **Tool registry** — only registered tools can be called; unknown names become guardrail steps.
-- **Allow-list** — `Agent:AllowedTools` can disable tools per environment.
+- **Allow-list** — `Agent:AllowedTools` can disable tools per environment. A playbook may only
+  narrow that list and cannot remove privilege approval.
 - **Required arguments** — validated before invocation.
 - **Approval gate** — privileged tools pause the run and store the exact arguments and their hash.
   `create_incident_ticket` is privileged like `restart_service` and `scale_deployment`, so ticket

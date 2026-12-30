@@ -73,6 +73,11 @@ public sealed class OpenCodeOptions
     /// <summary>Optional executable override. Empty auto-resolves PATH, OPENCODE_CLI_PATH, or the npm install.</summary>
     public string Executable { get; set; } = "";
     public string? Model { get; set; }
+    /// <summary>
+    /// Deployment-configured allow-list of models an administrator may select in the UI. The
+    /// default is the free hosted model. A user can never enter an arbitrary provider URL or model ID.
+    /// </summary>
+    public string[] AllowedModels { get; set; } = ["opencode/big-pickle"];
     public string Format { get; set; } = "json";
     public string LogLevel { get; set; } = "ERROR";
     public bool NoColor { get; set; } = true;

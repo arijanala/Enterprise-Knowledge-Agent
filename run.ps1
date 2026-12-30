@@ -341,6 +341,7 @@ if ($Local) {
     }
 
     $oldModel = $env:OpenCode__Model
+    $oldAllowedModel = $env:OpenCode__AllowedModels__0
     $oldExecutable = $env:OpenCode__Executable
     $oldStorageRoot = $env:Storage__RootPath
     $oldApiUrls = $env:ASPNETCORE_URLS
@@ -372,6 +373,9 @@ if ($Local) {
             }
         }
         $env:OpenCode__Model = $modelSettings.Model
+        # Host mode: the explicitly configured model is the first entry of the deployment allow-list.
+        # A second approved model can be supplied with OpenCode__AllowedModels__1.
+        $env:OpenCode__AllowedModels__0 = $modelSettings.Model
         $env:OpenCode__Executable = $modelSettings.Executable
         # Host mode reaches the Compose PostgreSQL through its published loopback port (5433).
         $postgresPassword = Get-EnvFileSetting 'POSTGRES_PASSWORD' 'local-development-only'
@@ -404,6 +408,7 @@ if ($Local) {
     }
     finally {
         if ($null -eq $oldModel) { Remove-Item Env:OpenCode__Model -ErrorAction SilentlyContinue } else { $env:OpenCode__Model = $oldModel }
+        if ($null -eq $oldAllowedModel) { Remove-Item Env:OpenCode__AllowedModels__0 -ErrorAction SilentlyContinue } else { $env:OpenCode__AllowedModels__0 = $oldAllowedModel }
         if ($null -eq $oldExecutable) { Remove-Item Env:OpenCode__Executable -ErrorAction SilentlyContinue } else { $env:OpenCode__Executable = $oldExecutable }
         if ($null -eq $oldStorageRoot) { Remove-Item Env:Storage__RootPath -ErrorAction SilentlyContinue } else { $env:Storage__RootPath = $oldStorageRoot }
         if ($null -eq $oldApiUrls) { Remove-Item Env:ASPNETCORE_URLS -ErrorAction SilentlyContinue } else { $env:ASPNETCORE_URLS = $oldApiUrls }

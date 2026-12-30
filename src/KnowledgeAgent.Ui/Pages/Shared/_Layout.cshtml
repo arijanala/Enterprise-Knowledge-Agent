@@ -28,6 +28,7 @@
                     <a asp-page="/Team" class="nav-link">Team</a>
                     <a asp-page="/Incidents" class="nav-link">Incidents</a>
                     <a asp-page="/Services" class="nav-link">Services</a>
+                    <a asp-page="/Playbooks" class="nav-link">Playbooks</a>
                     @if (isAdmin)
                     {
                         @* A disclosure rather than a scripted menu: no JavaScript needed to open it. *@
@@ -36,6 +37,8 @@
                             <div class="nav-group-menu">
                                 <a asp-page="/Approvals" class="nav-link">Approvals</a>
                                 <a asp-page="/Documents" class="nav-link">Documents</a>
+                                <a asp-page="/PlaybookEdit" class="nav-link">Playbook editor</a>
+                                <a asp-page="/ModelSettings" class="nav-link">Model settings</a>
                                 <a asp-page="/Audit" class="nav-link">Audit</a>
                             </div>
                         </details>

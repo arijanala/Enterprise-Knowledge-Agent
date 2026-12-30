@@ -227,6 +227,8 @@ if (app.Environment.IsDevelopment())
 app.MapKnowledgeApi();
 app.MapDocumentApi();
 app.MapAgentApi();
+app.MapModelSettingsApi();
+app.MapPlaybookApi();
 app.Run();
 
 static void NormalizeRealmRoles(ClaimsIdentity identity)

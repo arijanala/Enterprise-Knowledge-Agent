@@ -8,7 +8,7 @@ using Microsoft.Extensions.Options;
 
 namespace KnowledgeAgent.Api;
 
-public sealed record StartRunRequest(string Goal);
+public sealed record StartRunRequest(string Goal, Guid? PlaybookId = null);
 public sealed record DecideApprovalRequest(string Decision, string? Comment);
 public sealed record ShareRunRequest(string[]? Groups);
 
@@ -23,7 +23,12 @@ public sealed record AgentRunResponse(
     string CreatedBy,
     DateTimeOffset CreatedAt,
     DateTimeOffset? CompletedAt,
-    string[] SharedGroups);
+    string[] SharedGroups,
+    string? Model = null,
+    Guid? PlaybookId = null,
+    string? PlaybookName = null,
+    int? PlaybookVersion = null,
+    string? PlaybookSnapshot = null);
 
 public sealed record AgentStepResponse(
     Guid Id,
@@ -116,10 +121,10 @@ public static class AgentEndpoints
         // Runs execute synchronously so the response carries the first outcome. A model call can take
         // a minute, which is why the UI client timeout is three minutes rather than the default.
         api.MapPost("/runs", async (StartRunRequest body, ClaimsPrincipal user, IAgentRunner runner,
-            IAgentRunQueue queue, IOptions<AgentOptions> agentOptions,
+            IAgentRunQueue queue, IOptions<AgentOptions> agentOptions, PlaybookService playbooks,
             IAuditLog audit, HttpContext http, CancellationToken ct) =>
         {
-            if (string.IsNullOrWhiteSpace(body.Goal))
+            if (body.PlaybookId is null && string.IsNullOrWhiteSpace(body.Goal))
                 return Results.ValidationProblem(new Dictionary<string, string[]>
                 {
                     ["goal"] = ["A goal is required."]
@@ -127,14 +132,29 @@ public static class AgentEndpoints
 
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
+            var goal = (body.Goal ?? string.Empty).Trim();
+            PlaybookSnapshot? snapshot = null;
+            if (body.PlaybookId is { } playbookId)
+            {
+                snapshot = await playbooks.ResolvePublishedAsync(playbookId, scope.TenantId, ct);
+                if (snapshot is null)
+                    return Results.ValidationProblem(new Dictionary<string, string[]>
+                    {
+                        ["playbookId"] = ["No published playbook with that id exists in this tenant."]
+                    });
+                goal = snapshot.ResolveGoal();
+            }
             try
             {
+                var command = new StartAgentRun(goal, snapshot);
                 var queued = agentOptions.Value.QueueRuns;
                 var run = queued
-                    ? await queue.EnqueueAsync(new StartAgentRun(body.Goal), subject, scope, ct)
-                    : await runner.StartAsync(new StartAgentRun(body.Goal), subject, scope, ct);
+                    ? await queue.EnqueueAsync(command, subject, scope, ct)
+                    : await runner.StartAsync(command, subject, scope, ct);
                 await audit.RecordAsync(scope.TenantId, subject, "agent.run.start", "agent-run", run.Id.ToString(),
-                    $"status={run.Status};steps={run.StepsUsed}", http.TraceIdentifier, ct);
+                    $"status={run.Status};steps={run.StepsUsed}" +
+                    (snapshot is null ? string.Empty : $";playbook={snapshot.Name};version={snapshot.Version}"),
+                    http.TraceIdentifier, ct);
                 return queued
                     ? Results.Accepted($"/api/agent/runs/{run.Id}", ToResponse(run))
                     : Results.Created($"/api/agent/runs/{run.Id}", ToResponse(run));
@@ -587,7 +607,9 @@ public static class AgentEndpoints
 
     private static AgentRunResponse ToResponse(AgentRun run) => new(
         run.Id, run.Status.ToString(), run.Goal, run.Answer, run.FailureReason, run.StepsUsed, run.MaxSteps,
-        run.CreatedBy, run.CreatedAt, run.CompletedAt, run.SharedGroups ?? []);
+        run.CreatedBy, run.CreatedAt, run.CompletedAt, run.SharedGroups ?? [],
+        run.Model, run.PlaybookId, run.PlaybookName, run.PlaybookVersion,
+        run.Playbook is null ? null : PlaybookService.SnapshotJson(run.Playbook));
 
     private static AgentStepResponse ToResponse(AgentStep step) => new(
         step.Id, step.Sequence, step.Kind.ToString(), step.Summary, step.ToolName, step.ToolArguments,

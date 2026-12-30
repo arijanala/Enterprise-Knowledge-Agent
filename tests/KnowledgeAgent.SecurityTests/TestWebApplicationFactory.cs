@@ -64,6 +64,10 @@ public sealed class TestWebApplicationFactory(
     public FakeAgentModel AgentModel { get; } = new();
     public InMemoryServiceHealthStore ServiceHealth { get; } = new();
     public InMemoryIncidentTicketStore Tickets { get; } = new();
+    public InMemoryModelSettingsStore ModelSettings { get; } = new();
+    public InMemoryPlaybookStore Playbooks { get; } = new();
+    public FakeModelConnectionTester ModelTester { get; } = new();
+    public FakeModelCliProbe CliProbe { get; } = new();
 
     protected override void ConfigureWebHost(IWebHostBuilder builder)
     {
@@ -89,6 +93,10 @@ public sealed class TestWebApplicationFactory(
             services.RemoveAll<IAgentModel>();
             services.RemoveAll<IServiceHealthStore>();
             services.RemoveAll<IIncidentTicketStore>();
+            services.RemoveAll<IModelSettingsStore>();
+            services.RemoveAll<IPlaybookStore>();
+            services.RemoveAll<IModelConnectionTester>();
+            services.RemoveAll<IModelCliProbe>();
             if (ticketReader is not null)
             {
                 services.RemoveAll<ITicketReader>();
@@ -112,6 +120,10 @@ public sealed class TestWebApplicationFactory(
             services.AddSingleton<IAgentModel>(AgentModel);
             services.AddSingleton<IServiceHealthStore>(ServiceHealth);
             services.AddSingleton<IIncidentTicketStore>(Tickets);
+            services.AddSingleton<IModelSettingsStore>(ModelSettings);
+            services.AddSingleton<IPlaybookStore>(Playbooks);
+            services.AddSingleton<IModelConnectionTester>(ModelTester);
+            services.AddSingleton<IModelCliProbe>(CliProbe);
 
             // The JWT lane keeps the real bearer authentication from Program.cs so negative token
             // tests exercise the same validation configuration used in production.

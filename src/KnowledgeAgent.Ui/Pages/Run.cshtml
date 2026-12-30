@@ -28,6 +28,26 @@ else
                 Started by @run.CreatedBy · @run.StepsUsed of @run.MaxSteps steps ·
                 @run.CreatedAt.ToString("u")
             </p>
+            @if (!string.IsNullOrWhiteSpace(run.Model) || !string.IsNullOrWhiteSpace(run.PlaybookName))
+            {
+                <p class="muted">
+                    @if (!string.IsNullOrWhiteSpace(run.Model))
+                    {
+                        <text>Model <code>@run.Model</code></text>
+                    }
+                    @if (!string.IsNullOrWhiteSpace(run.PlaybookName))
+                    {
+                        <text> · Playbook <code>@run.PlaybookName</code> v@(run.PlaybookVersion?.ToString() ?? "?")</text>
+                    }
+                </p>
+            }
+            @if (!string.IsNullOrWhiteSpace(run.PlaybookSnapshot))
+            {
+                <details>
+                    <summary>Playbook configuration snapshot</summary>
+                    <pre>@run.PlaybookSnapshot</pre>
+                </details>
+            }
             @if (Model.SharedGroups.Count > 0)
             {
                 <p class="muted">

@@ -5,6 +5,7 @@ using System.Text;
 using System.Text.Json;
 using System.Text.RegularExpressions;
 using KnowledgeAgent.Application;
+using Microsoft.Extensions.DependencyInjection;
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Options;
 
@@ -71,21 +72,84 @@ public sealed class BgeEmbeddingClient(
 /// </summary>
 public sealed class OpenCodeCliClient(
     IOptions<OpenCodeOptions> options,
-    ILogger<OpenCodeCliClient> logger) : ILlmClient
+    ILogger<OpenCodeCliClient> logger,
+    Microsoft.Extensions.DependencyInjection.IServiceScopeFactory? scopes = null,
+    TimeProvider? clock = null) : ILlmClient, IModelConnectionTester
 {
     private readonly SemaphoreSlim _slots = new(Math.Clamp(options.Value.MaxConcurrency, 1, 16));
+    public const string ConnectionTestPrompt = "Reply with exactly the two letters OK. Do not use tools.";
 
     public async Task<LlmResponse> GenerateAsync(LlmRequest request, CancellationToken ct)
     {
         var model = options.Value.Model;
+        if (scopes is not null)
+        {
+            using var scope = scopes.CreateScope();
+            var selection = scope.ServiceProvider.GetService<IModelSelectionService>();
+            if (selection is not null) model = await selection.GetActiveModelAsync(ct);
+        }
         if (string.IsNullOrWhiteSpace(model))
             throw new LlmUnavailableException("OpenCode model is not configured.");
 
+        return await GenerateWithModelAsync(request.Prompt, model, ct);
+    }
+
+    /// <summary>
+    /// Bounded, harmless provider probe. It sends only a fixed prompt with no user or project data,
+    /// uses the configured timeout and classifies provider unavailable, rate-limited, malformed
+    /// response, timeout and success distinctly. CLI reachability alone is not this result.
+    /// </summary>
+    public async Task<ModelConnectionTestResult> TestAsync(string model, CancellationToken ct)
+    {
+        var testedAt = () => (clock ?? TimeProvider.System).GetUtcNow();
+        var route = model.Contains('/') ? model[..model.IndexOf('/')] : "opencode";
+        try
+        {
+            await GenerateWithModelAsync(ConnectionTestPrompt, model, ct);
+            return new ModelConnectionTestResult(model, route, ModelConnectionStatus.Success,
+                "The provider returned a usable response to the fixed connection-test prompt.", testedAt());
+        }
+        catch (TimeoutException)
+        {
+            return new ModelConnectionTestResult(model, route, ModelConnectionStatus.Timeout,
+                "The model connection test timed out.", testedAt());
+        }
+        catch (LlmUnavailableException ex)
+        {
+            var status = ClassifyFailure(ex);
+            var message = status switch
+            {
+                ModelConnectionStatus.RateLimited => "The provider is rate-limited or the free usage limit was reached.",
+                ModelConnectionStatus.MalformedResponse => "The provider returned a malformed or unusable response.",
+                _ => "The provider is unavailable or the CLI could not reach it."
+            };
+            return new ModelConnectionTestResult(model, route, status, message, testedAt());
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            throw;
+        }
+        catch (Exception)
+        {
+            return new ModelConnectionTestResult(model, route, ModelConnectionStatus.ProviderUnavailable,
+                "The provider is unavailable or the CLI could not reach it.", testedAt());
+        }
+    }
+
+    internal static ModelConnectionStatus ClassifyFailure(LlmUnavailableException ex) =>
+        ex.StatusCode == 429 || ex.Message.Contains("rate limit", StringComparison.OrdinalIgnoreCase)
+            ? ModelConnectionStatus.RateLimited
+            : ex.Message.Contains("no usable text", StringComparison.OrdinalIgnoreCase) ||
+              ex.Message.Contains("exceeded the configured limit", StringComparison.OrdinalIgnoreCase)
+                ? ModelConnectionStatus.MalformedResponse
+                : ModelConnectionStatus.ProviderUnavailable;
+
+    private async Task<LlmResponse> GenerateWithModelAsync(string prompt, string model, CancellationToken ct)
+    {
         await _slots.WaitAsync(ct);
         try
         {
             var executable = ResolveExecutable(options.Value.Executable);
-            var prompt = request.Prompt;
             var configuredDirectory = options.Value.WorkingDirectory;
             var baseDirectory = string.IsNullOrWhiteSpace(configuredDirectory)
                 ? Path.GetTempPath()

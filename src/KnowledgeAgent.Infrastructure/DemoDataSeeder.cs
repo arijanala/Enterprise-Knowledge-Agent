@@ -66,6 +66,38 @@ public sealed class DemoDataSeeder(
         {
             logger.LogError(ex, "Seeding the service catalog failed");
         }
+
+        try
+        {
+            await SeedPlaybookAsync(stoppingToken);
+        }
+        catch (Exception ex) when (ex is not OperationCanceledException)
+        {
+            logger.LogError(ex, "Seeding the starter playbook failed");
+        }
+    }
+
+    private async Task SeedPlaybookAsync(CancellationToken ct)
+    {
+        await using var scope = scopeFactory.CreateAsyncScope();
+        var store = scope.ServiceProvider.GetRequiredService<IPlaybookStore>();
+        var existing = await store.ListAsync(TenantId, publishedOnly: false, ct);
+        if (existing.Any(p => string.Equals(p.Name, PlaybookService.StarterName, StringComparison.OrdinalIgnoreCase)))
+            return;
+
+        var service = scope.ServiceProvider.GetRequiredService<PlaybookService>();
+        var now = scope.ServiceProvider.GetRequiredService<TimeProvider>().GetUtcNow();
+        var starter = PlaybookService.Starter(TenantId, "system", now);
+        var validation = scope.ServiceProvider.GetRequiredService<PlaybookValidator>().Validate(starter);
+        if (!validation.Valid)
+        {
+            logger.LogWarning("Starter playbook validation failed: {Errors}", string.Join("; ", validation.Errors));
+            return;
+        }
+
+        var created = await store.CreateDraftAsync(starter, ct);
+        await service.PublishAsync(created.Id, TenantId, "system", ct);
+        logger.LogInformation("Starter playbook {Name} v{Version} seeded", created.Name, created.Version);
     }
 
     private async Task SeedRunbookAsync(string fileName, string department, string[] roles, CancellationToken ct)

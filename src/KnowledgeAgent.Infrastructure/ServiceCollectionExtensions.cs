@@ -50,6 +50,15 @@ public static class ServiceCollectionExtensions
         services.AddOptions<OpenCodeOptions>().Bind(configuration.GetSection(OpenCodeOptions.SectionName))
             .Validate(o => o.TimeoutSeconds is >= 5 and <= 600 && o.MaxConcurrency is >= 1 and <= 16 && o.MaxOutputChars > 0 && (o.Format.Equals("json", StringComparison.OrdinalIgnoreCase) || o.Format.Equals("text", StringComparison.OrdinalIgnoreCase)),
                 "OpenCode timeout, concurrency, output limit or format is invalid.")
+            .Validate(o => o.AllowedModels.Length is > 0 and <= 16 &&
+                           o.AllowedModels.All(model => !string.IsNullOrWhiteSpace(model) &&
+                               model.Length <= 128 &&
+                               System.Text.RegularExpressions.Regex.IsMatch(model, @"^[A-Za-z0-9._-]+/[A-Za-z0-9._:-]+$")),
+                "OpenCode AllowedModels must contain one to sixteen provider/model identifiers; URLs and arbitrary model IDs are not allowed.")
+            .Validate(o => string.IsNullOrWhiteSpace(o.Model) ||
+                           o.AllowedModels.Length == 0 ||
+                           o.AllowedModels.Contains(o.Model.Trim(), StringComparer.OrdinalIgnoreCase),
+                "OpenCode Model must be one of the deployment-configured OpenCode AllowedModels.")
             .ValidateOnStart();
         services.AddOptions<StorageOptions>().Bind(configuration.GetSection(StorageOptions.SectionName));
         services.AddOptions<QdrantOptions>().Bind(configuration.GetSection(QdrantOptions.SectionName))
@@ -276,7 +285,16 @@ public static class ServiceCollectionExtensions
         services.AddScoped<IVectorAclWriter>(sp => sp.GetRequiredService<QdrantVectorStore>());
         services.AddScoped<IVectorIndexWriter>(sp => sp.GetRequiredService<QdrantVectorStore>());
 
-        services.AddSingleton<ILlmClient, OpenCodeCliClient>();
+        services.AddScoped<IModelSettingsStore, PostgresModelSettingsStore>();
+        services.AddScoped<IModelSelectionService, ModelSelectionService>();
+        services.AddSingleton<IModelCliProbe, OpenCodeCliProbe>();
+        services.AddSingleton<OpenCodeCliClient>();
+        services.AddSingleton<ILlmClient>(sp => sp.GetRequiredService<OpenCodeCliClient>());
+        services.AddSingleton<IModelConnectionTester>(sp => sp.GetRequiredService<OpenCodeCliClient>());
+        services.AddScoped<ModelSettingsService>();
+        services.AddScoped<IPlaybookStore, PostgresPlaybookStore>();
+        services.AddScoped<PlaybookValidator>();
+        services.AddScoped<PlaybookService>();
         services.AddHostedService<VectorStoreInitializer>();
         services.AddScoped<IRunbookSearch, RunbookSearch>();
         services.AddScoped<DocumentUploadService>();

@@ -12,7 +12,8 @@ namespace KnowledgeAgent.Infrastructure;
 public sealed class AgentRunQueue(
     IAgentRunStore runs,
     IOptions<AgentOptions> options,
-    TimeProvider clock) : IAgentRunQueue
+    TimeProvider clock,
+    IModelSelectionService? modelSelection = null) : IAgentRunQueue
 {
     public async Task<AgentRun> EnqueueAsync(
         StartAgentRun command, string userId, AccessScope scope, CancellationToken ct)
@@ -24,13 +25,20 @@ public sealed class AgentRunQueue(
                 $"A goal must be between {AgentRunner.MinGoalLength} and {settings.MaxGoalChars} characters.");
 
         var now = clock.GetUtcNow();
+        var model = modelSelection is null ? null : await modelSelection.GetActiveModelAsync(ct);
+        var playbook = command.Playbook;
         var run = new AgentRun(
             Guid.NewGuid(), scope.TenantId, userId, goal, AgentRunStatus.Queued,
             StepsUsed: 0, MaxSteps: settings.MaxSteps, CreatedAt: now, UpdatedAt: now,
             ScopeUserIds: scope.UserIds.ToArray(),
             ScopeGroups: scope.Groups.ToArray(),
             ScopeRoles: scope.Roles.ToArray(),
-            ScopeIsAdministrator: scope.IsAdministrator);
+            ScopeIsAdministrator: scope.IsAdministrator,
+            Model: model,
+            PlaybookId: playbook?.PlaybookId,
+            PlaybookName: playbook?.Name,
+            PlaybookVersion: playbook?.Version,
+            Playbook: playbook);
 
         await runs.SaveRunAsync(run, ct);
         AgentTelemetry.RunsStarted.Add(1);

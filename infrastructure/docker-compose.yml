@@ -38,6 +38,10 @@ services:
       Embedding__BaseUrl: "http://embeddings/"
       OpenCode__Executable: "/usr/local/bin/opencode"
       OpenCode__Model: "${OPENCODE_MODEL:-opencode/big-pickle}"
+      # Deployment allow-list for the admin model settings page. The configured default model is
+      # always allowed; add at most one extra approved model here (duplicates are deduplicated).
+      OpenCode__AllowedModels__0: "${OPENCODE_MODEL:-opencode/big-pickle}"
+      OpenCode__AllowedModels__1: "${OPENCODE_ALLOWED_MODEL:-opencode/big-pickle}"
       # Tokens are issued with the public host URL, but the API fetches metadata and
       # signing keys from inside the Compose network.
       Authentication__Authority: "${KEYCLOAK_ISSUER:-http://localhost:8180/realms/knowledge-agent}"

@@ -349,4 +349,4 @@ public interface IAgentRunQueue
 
 // ---------------------------------------------------------------- commands
 
-public sealed record StartAgentRun(string Goal);
+public sealed record StartAgentRun(string Goal, PlaybookSnapshot? Playbook = null);

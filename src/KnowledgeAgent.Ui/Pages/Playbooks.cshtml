@@ -1,0 +1,114 @@
+@page
+@model PlaybooksModel
+@{
+    ViewData["Title"] = "Playbooks";
+}
+
+@if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
+{
+    <div class="alert alert-error" role="alert">@Model.ErrorMessage</div>
+}
+
+<section class="page-heading">
+    <div>
+        <span class="eyebrow">Incident workflows</span>
+        <h1>Playbooks</h1>
+        <p class="muted">
+            Published playbooks are structured incident templates. Starting a run from a playbook
+            snapshots its exact version and narrows the tools the agent may use; server-side approval
+            and execute-once rules still apply.
+        </p>
+    </div>
+    @if (Model.IsAdministrator)
+    {
+        <div class="inline-form">
+            <a class="btn btn-quiet" asp-page="/PlaybookEdit">New playbook draft</a>
+            <form method="post" asp-page-handler="Starter" class="inline-form">
+                <button class="btn btn-quiet" type="submit">New starter draft</button>
+            </form>
+        </div>
+    }
+</section>
+
+<section class="card">
+    <h2>Published playbooks</h2>
+    @if (Model.Published.Count == 0)
+    {
+        <p class="muted">No playbook is published in this tenant yet.</p>
+    }
+    else
+    {
+        @foreach (var playbook in Model.Published)
+        {
+            <div class="card card-muted">
+                <div class="section-heading">
+                    <div>
+                        <h3>@playbook.Name <span class="badge">v@playbook.Version</span></h3>
+                        <p class="muted">Service <code>@playbook.Service</code> · published @(playbook.PublishedAt?.ToString("u") ?? "—")</p>
+                    </div>
+                    <form method="post" asp-page-handler="Start" asp-route-id="@playbook.Id" class="inline-form">
+                        <button class="btn btn-primary" type="submit">Start run</button>
+                    </form>
+                </div>
+                <p>@playbook.GoalTemplate</p>
+                <p class="muted">
+                    Allowed tools: @string.Join(", ", playbook.AllowedTools) ·
+                    evidence: @string.Join(", ", playbook.RequiredEvidenceSources) ·
+                    verification: @string.Join(", ", playbook.VerificationSteps.Select(step => step.Tool))
+                </p>
+                @if (playbook.ApprovalExpectations.Count > 0)
+                {
+                    <p class="muted">
+                        Approval expectations:
+                        @string.Join(", ", playbook.ApprovalExpectations.Select(expectation => $"{expectation.Tool}={expectation.Mode}"))
+                    </p>
+                }
+            </div>
+        }
+    }
+</section>
+
+@if (Model.IsAdministrator)
+{
+    <section class="card">
+        <h2>All playbook versions</h2>
+        @if (Model.All.Count == 0)
+        {
+            <p class="muted">No drafts or published playbooks yet. Create a draft or start from the starter template.</p>
+        }
+        else
+        {
+            <div class="table-wrap">
+                <table>
+                    <thead>
+                        <tr>
+                            <th>Name</th>
+                            <th>Version</th>
+                            <th>Service</th>
+                            <th>Status</th>
+                            <th>Updated</th>
+                            <th></th>
+                        </tr>
+                    </thead>
+                    <tbody>
+                        @foreach (var playbook in Model.All)
+                        {
+                            <tr>
+                                <td>@playbook.Name</td>
+                                <td>v@playbook.Version</td>
+                                <td>@playbook.Service</td>
+                                <td>
+                                    <span class="badge @(playbook.Status == "Published" ? "badge-ok" : playbook.Status == "Retired" ? "badge-danger" : "badge-warn")">
+                                        @playbook.Status
+                                    </span>
+                                </td>
+                                <td>@playbook.UpdatedAt.ToString("u")</td>
+                                <td><a asp-page="/PlaybookEdit" asp-route-id="@playbook.Id">Open →</a></td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+        }
+    </section>
+}
