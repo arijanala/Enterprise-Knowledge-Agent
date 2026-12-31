@@ -51,7 +51,7 @@ public static class ModelSettingsEndpoints
             try
             {
                 var selected = await settings.SelectAsync(body.Model, ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "model.settings.select", "model-settings", selected,
                     $"model={selected};route={settings.RouteFor(selected)}", http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(await settings.GetInfoAsync(ct)));
@@ -69,7 +69,7 @@ public static class ModelSettingsEndpoints
             IAuditLog audit, HttpContext http, CancellationToken ct) =>
         {
             var result = await settings.TestAsync(ct);
-            await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+            await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                 "model.settings.test", "model-settings", result.Model,
                 $"model={result.Model};status={result.Status};route={result.Route}", http.TraceIdentifier, ct);
             return Results.Ok(ToTestResponse(result));

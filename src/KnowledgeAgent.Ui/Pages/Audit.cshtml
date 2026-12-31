@@ -15,8 +15,11 @@
         <h1>Audit log</h1>
         <p class="muted">
             Every governed action recorded for this tenant: retrieval searches, runs and their
-            tool calls, approval decisions, document and grant changes. Actors are Keycloak subject
-            ids, never display names, and the correlation id matches the API trace id used in logs.
+            tool calls, approval decisions, document and grant changes. The Actor label is a snapshot
+            of the Keycloak display name or username captured when the event was recorded. The
+            stable subject id stays visible under it and is the authoritative audit identifier;
+            historical rows without a snapshot show Unknown user with a shortened id. The
+            correlation id matches the API trace id used in logs.
         </p>
     </div>
 </section>
@@ -80,7 +83,10 @@
                     {
                         <tr>
                             <td>@entry.CreatedAt.ToString("u")</td>
-                            <td><code>@entry.ActorId</code></td>
+                            <td>
+                                <div class="identity-label">@ActorDisplay.Label(entry.ActorId, entry.ActorDisplayName)</div>
+                                <div class="identity-id"><code title="@entry.ActorId">@entry.ActorId</code></div>
+                            </td>
                             <td><span class="badge">@entry.Action</span></td>
                             <td>
                                 <code>@entry.ResourceType</code>

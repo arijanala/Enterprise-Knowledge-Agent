@@ -66,7 +66,7 @@ public sealed class CreateIncidentTicketTool(
         }
 
         var ticket = await tickets.CreateAsync(context.TenantId, service, severity, summary,
-            context.UserId, clock.GetUtcNow(), ct);
+            context.UserId, clock.GetUtcNow(), ct, context.UserDisplayName);
 
         var builder = new StringBuilder(
             $"Opened {ticket.Reference} for {ticket.Service} at {ticket.Severity}: {ticket.Summary}");

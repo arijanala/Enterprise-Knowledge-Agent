@@ -2,8 +2,12 @@ using KnowledgeAgent.Domain;
 
 namespace KnowledgeAgent.Application;
 
-/// <summary>Append-only administrative audit event. Details never contain document or answer text.</summary>
-public sealed record AuditEntry(Guid Id, string ActorId, string Action, string ResourceType, string? ResourceId, string? Detail, string? CorrelationId, DateTimeOffset CreatedAt);
+/// <summary>
+/// Append-only administrative audit event. Details never contain document or answer text.
+/// <see cref="ActorDisplayName"/> is an optional display-only snapshot; <see cref="ActorId"/> is the
+/// authoritative subject id for audit correlation and authorization.
+/// </summary>
+public sealed record AuditEntry(Guid Id, string ActorId, string Action, string ResourceType, string? ResourceId, string? Detail, string? CorrelationId, DateTimeOffset CreatedAt, string? ActorDisplayName = null);
 
 /// <summary>One page of documents plus the unpaged match count for a pager.</summary>
 public sealed record DocumentPage(IReadOnlyList<DocumentRecord> Items, int TotalCount);
@@ -163,6 +167,15 @@ public interface IAuditLog
 {
     Task RecordAsync(string tenantId, string actorId, string action, string resourceType, string? resourceId,
         string? detail, string? correlationId, CancellationToken ct);
+
+    /// <summary>
+    /// Records an event with an optional display-only label captured from authenticated claims. The
+    /// default keeps stores that do not persist labels working; <paramref name="actorId"/> remains
+    /// the authoritative identity.
+    /// </summary>
+    Task RecordAsync(string tenantId, string actorId, string? actorDisplayName, string action, string resourceType,
+        string? resourceId, string? detail, string? correlationId, CancellationToken ct) =>
+        RecordAsync(tenantId, actorId, action, resourceType, resourceId, detail, correlationId, ct);
     Task<IReadOnlyList<AuditEntry>> ListAsync(string tenantId, int take, CancellationToken ct);
     Task PurgeAsync(DateTimeOffset olderThan, CancellationToken ct);
 }

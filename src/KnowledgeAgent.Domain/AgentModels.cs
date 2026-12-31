@@ -59,7 +59,12 @@ public sealed record AgentRun(
     Guid? PlaybookId = null,
     string? PlaybookName = null,
     int? PlaybookVersion = null,
-    PlaybookSnapshot? Playbook = null);
+    PlaybookSnapshot? Playbook = null,
+    /// <summary>
+    /// Safe display label captured from the starter's token claims when the run was created.
+    /// Display only; <see cref="CreatedBy"/> remains the authoritative subject id.
+    /// </summary>
+    string? CreatedByDisplayName = null);
 
 public static class AgentRunScope
 {
@@ -107,7 +112,11 @@ public sealed record ApprovalRequest(
     /// Fingerprint of the tool's approval policy when this request was created. A decision is only
     /// executed while the tool still has the same name, approval requirement and allow-list state.
     /// </summary>
-    string? PolicyFingerprint = null);
+    string? PolicyFingerprint = null,
+    /// <summary>Display label snapshot for the requester; <see cref="RequestedBy"/> stays authoritative.</summary>
+    string? RequestedByDisplayName = null,
+    /// <summary>Display label snapshot for the decider; <see cref="DecidedBy"/> stays authoritative.</summary>
+    string? DecidedByDisplayName = null);
 
 /// <summary>
 /// Read-only evidence collected after an ambiguous write. StateObserved means the target state
@@ -176,4 +185,8 @@ public sealed record IncidentTicket(
     string CreatedBy,
     DateTimeOffset CreatedAt,
     string? ResolvedBy = null,
-    DateTimeOffset? ResolvedAt = null);
+    DateTimeOffset? ResolvedAt = null,
+    /// <summary>Display-only snapshot captured when the ticket was created; never an authorization key.</summary>
+    string? CreatedByDisplayName = null,
+    /// <summary>Display-only snapshot captured when the ticket was resolved; never an authorization key.</summary>
+    string? ResolvedByDisplayName = null);

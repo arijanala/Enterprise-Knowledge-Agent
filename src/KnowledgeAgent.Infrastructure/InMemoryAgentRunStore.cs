@@ -302,7 +302,14 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
 
     public Task<bool> TryDecideApprovalAsync(
         Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
-        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct)
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct) =>
+        TryDecideApprovalAsync(approvalId, tenantId, decision, decidedBy, decidedAt, comment,
+            policyFingerprint, ct, null);
+
+    public Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct,
+        string? decidedByDisplayName)
     {
         lock (_gate)
         {
@@ -319,6 +326,7 @@ public sealed class InMemoryAgentRunStore : IAgentRunStore
             {
                 Decision = decision,
                 DecidedBy = decidedBy,
+                DecidedByDisplayName = decidedByDisplayName,
                 DecidedAt = decidedAt,
                 Comment = comment,
                 PolicyFingerprint = policyFingerprint

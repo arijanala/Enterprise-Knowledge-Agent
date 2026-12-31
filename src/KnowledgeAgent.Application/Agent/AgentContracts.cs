@@ -25,7 +25,8 @@ public sealed record ToolDescriptor(
 /// idempotency or correlation key when the downstream service supports one.
 /// </summary>
 public sealed record ToolInvocationContext(
-    string TenantId, string UserId, AccessScope Scope, Guid RunId, string? OperationId = null);
+    string TenantId, string UserId, AccessScope Scope, Guid RunId, string? OperationId = null,
+    string? UserDisplayName = null);
 
 /// <summary>
 /// Outcome of one tool call. OutcomeUnknown means the request may have reached the downstream
@@ -206,6 +207,17 @@ public interface IAgentRunStore
         DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct);
 
     /// <summary>
+    /// Same conditional decision, with an optional display-only label for the decider. The default
+    /// keeps wrappers and fakes that only implement the original method working.
+    /// </summary>
+    Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct,
+        string? decidedByDisplayName) =>
+        TryDecideApprovalAsync(approvalId, tenantId, decision, decidedBy, decidedAt, comment,
+            policyFingerprint, ct);
+
+    /// <summary>
     /// Voids a pending approval as rejected without checking the run status. Used only by the
     /// runner to clean up an approval it could not attach to a waiting run after a cancel or
     /// recovery race. An already decided approval is never overwritten.
@@ -327,6 +339,12 @@ public interface IIncidentTicketStore
         string tenantId, string service, string severity, string summary, string createdBy,
         DateTimeOffset now, CancellationToken ct);
 
+    /// <summary>Creates a ticket with an optional display-only creator label snapshot.</summary>
+    Task<IncidentTicket> CreateAsync(
+        string tenantId, string service, string severity, string summary, string createdBy,
+        DateTimeOffset now, CancellationToken ct, string? createdByDisplayName) =>
+        CreateAsync(tenantId, service, severity, summary, createdBy, now, ct);
+
     /// <summary>
     /// Moves one open ticket to resolved and records who closed it. Returns null when no open
     /// ticket with that id exists in the tenant, so a replayed resolve reports nothing changed
@@ -334,6 +352,12 @@ public interface IIncidentTicketStore
     /// </summary>
     Task<IncidentTicket?> ResolveAsync(
         Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct);
+
+    /// <summary>Resolves a ticket with an optional display-only resolver label snapshot.</summary>
+    Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct,
+        string? resolvedByDisplayName) =>
+        ResolveAsync(id, tenantId, resolvedBy, now, ct);
 }
 
 // ---------------------------------------------------------------- queue
@@ -349,4 +373,5 @@ public interface IAgentRunQueue
 
 // ---------------------------------------------------------------- commands
 
-public sealed record StartAgentRun(string Goal, PlaybookSnapshot? Playbook = null);
+public sealed record StartAgentRun(
+    string Goal, PlaybookSnapshot? Playbook = null, string? CreatedByDisplayName = null);

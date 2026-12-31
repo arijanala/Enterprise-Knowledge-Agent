@@ -65,6 +65,7 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.HasKey(x => x.Id);
             e.Property(x => x.TenantId).HasMaxLength(128).IsRequired();
             e.Property(x => x.ActorId).HasMaxLength(256).IsRequired();
+            e.Property(x => x.ActorDisplayName).HasMaxLength(256);
             e.Property(x => x.Action).HasMaxLength(64).IsRequired();
             e.Property(x => x.ResourceType).HasMaxLength(32).IsRequired();
             e.Property(x => x.ResourceId).HasMaxLength(256);
@@ -80,6 +81,7 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.HasKey(x => x.Id);
             e.Property(x => x.TenantId).HasMaxLength(128).IsRequired();
             e.Property(x => x.CreatedBy).HasMaxLength(256).IsRequired();
+            e.Property(x => x.CreatedByDisplayName).HasMaxLength(256);
             e.Property(x => x.Goal).HasColumnType("text").IsRequired();
             e.Property(x => x.Status).HasConversion<int>();
             e.Property(x => x.Answer).HasColumnType("text");
@@ -117,8 +119,10 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.Property(x => x.ArgumentsHash).HasMaxLength(64).IsRequired();
             e.Property(x => x.Arguments).HasColumnType("text").IsRequired();
             e.Property(x => x.RequestedBy).HasMaxLength(256).IsRequired();
+            e.Property(x => x.RequestedByDisplayName).HasMaxLength(256);
             e.Property(x => x.Decision).HasConversion<int>();
             e.Property(x => x.DecidedBy).HasMaxLength(256);
+            e.Property(x => x.DecidedByDisplayName).HasMaxLength(256);
             e.Property(x => x.Comment).HasMaxLength(1024);
             e.Property(x => x.PolicyFingerprint).HasMaxLength(64);
             e.HasOne<AgentRunRow>().WithMany().HasForeignKey(x => x.RunId).OnDelete(DeleteBehavior.Cascade);
@@ -200,7 +204,9 @@ public sealed class KnowledgeDbContext(DbContextOptions<KnowledgeDbContext> opti
             e.Property(x => x.Summary).HasMaxLength(1024).IsRequired();
             e.Property(x => x.Status).HasMaxLength(16).IsRequired();
             e.Property(x => x.CreatedBy).HasMaxLength(256).IsRequired();
+            e.Property(x => x.CreatedByDisplayName).HasMaxLength(256);
             e.Property(x => x.ResolvedBy).HasMaxLength(256);
+            e.Property(x => x.ResolvedByDisplayName).HasMaxLength(256);
             e.HasIndex(x => new { x.TenantId, x.Reference }).IsUnique();
             e.HasIndex(x => new { x.TenantId, x.Status, x.Service });
         });
@@ -251,6 +257,7 @@ public sealed class AuditEventRow
     public Guid Id { get; set; }
     public string TenantId { get; set; } = "";
     public string ActorId { get; set; } = "";
+    public string? ActorDisplayName { get; set; }
     public string Action { get; set; } = "";
     public string ResourceType { get; set; } = "";
     public string? ResourceId { get; set; }
@@ -264,6 +271,7 @@ public sealed class AgentRunRow
     public Guid Id { get; set; }
     public string TenantId { get; set; } = "";
     public string CreatedBy { get; set; } = "";
+    public string? CreatedByDisplayName { get; set; }
     public string Goal { get; set; } = "";
     public AgentRunStatus Status { get; set; }
     public int StepsUsed { get; set; }
@@ -307,9 +315,11 @@ public sealed class ApprovalRow
     public string ArgumentsHash { get; set; } = "";
     public string Arguments { get; set; } = "";
     public string RequestedBy { get; set; } = "";
+    public string? RequestedByDisplayName { get; set; }
     public ApprovalDecision Decision { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public string? DecidedBy { get; set; }
+    public string? DecidedByDisplayName { get; set; }
     public DateTimeOffset? DecidedAt { get; set; }
     public string? Comment { get; set; }
     public DateTimeOffset? ExecutedAt { get; set; }
@@ -395,7 +405,9 @@ public sealed class IncidentTicketRow
     public string Summary { get; set; } = "";
     public string Status { get; set; } = "";
     public string CreatedBy { get; set; } = "";
+    public string? CreatedByDisplayName { get; set; }
     public DateTimeOffset CreatedAt { get; set; }
     public string? ResolvedBy { get; set; }
+    public string? ResolvedByDisplayName { get; set; }
     public DateTimeOffset? ResolvedAt { get; set; }
 }

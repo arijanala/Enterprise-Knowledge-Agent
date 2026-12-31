@@ -56,7 +56,10 @@ public sealed class AgentRunner(
         AgentRun run, string actor, ApprovalPolicyCheck policy, string decision, string phase, CancellationToken ct)
     {
         if (audit is null) return;
-        await audit.RecordAsync(run.TenantId, actor, "agent.approval.policy", "agent_run", run.Id.ToString(),
+        var displayName = string.Equals(actor, run.CreatedBy, StringComparison.Ordinal)
+            ? run.CreatedByDisplayName
+            : null;
+        await audit.RecordAsync(run.TenantId, actor, displayName, "agent.approval.policy", "agent_run", run.Id.ToString(),
             $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision={decision};phase={phase}",
             null, ct);
     }
@@ -84,7 +87,8 @@ public sealed class AgentRunner(
             PlaybookId: playbook?.PlaybookId,
             PlaybookName: playbook?.Name,
             PlaybookVersion: playbook?.Version,
-            Playbook: playbook);
+            Playbook: playbook,
+            CreatedByDisplayName: command.CreatedByDisplayName);
         await runs.SaveRunAsync(run, ct);
         AgentTelemetry.RunsStarted.Add(1);
         logger.LogInformation("Agent run {RunId} started (tenant {TenantId}, max steps {MaxSteps})",
@@ -417,7 +421,8 @@ public sealed class AgentRunner(
                     var pending = new ApprovalRequest(Guid.NewGuid(), run.Id, scope.TenantId,
                         tool.Descriptor.Name, hash, Serialize(arguments), userId,
                         ApprovalDecision.Pending, clock.GetUtcNow(),
-                        PolicyFingerprint: FingerprintFor(tool.Descriptor, settings));
+                        PolicyFingerprint: FingerprintFor(tool.Descriptor, settings),
+                        RequestedByDisplayName: run.CreatedByDisplayName);
                     await runs.SaveApprovalAsync(pending, ct);
                     AgentTelemetry.ApprovalsRequested.Add(1,
                         new KeyValuePair<string, object?>("tool", tool.Descriptor.Name));
@@ -654,7 +659,8 @@ public sealed class AgentRunner(
                         Decision = ApprovalDecision.Denied,
                         DecidedBy = "policy",
                         DecidedAt = now,
-                        Comment = reason.Length <= 1024 ? reason : reason[..1024]
+                        Comment = reason.Length <= 1024 ? reason : reason[..1024],
+                        DecidedByDisplayName = null
                     }, ct);
                 }
                 await AuditPolicyAsync(run, "system", policy, "denied", "execution", ct);
@@ -694,7 +700,8 @@ public sealed class AgentRunner(
                     DecidedBy = null,
                     DecidedAt = null,
                     Comment = null,
-                    PolicyFingerprint = fingerprint
+                    PolicyFingerprint = fingerprint,
+                    DecidedByDisplayName = null
                 }, ct);
                 var message = $"The tool's approval policy changed; a person must approve it again. Policy: {policy.Summary}";
                 await AppendAsync(run, ++sequence, AgentStepKind.Approval, message,
@@ -802,7 +809,8 @@ public sealed class AgentRunner(
             tool.Descriptor.Name, Serialize(arguments), null, steps, ct);
 
         var invocationContext = new ToolInvocationContext(
-            scope.TenantId, userId, scope, run.Id, action?.OperationId);
+            scope.TenantId, userId, scope, run.Id, action?.OperationId,
+            string.Equals(userId, run.CreatedBy, StringComparison.Ordinal) ? run.CreatedByDisplayName : null);
         ToolResult result;
         OperationCanceledException? cancellation = null;
         var toolStartedAt = clock.GetUtcNow();
@@ -954,7 +962,8 @@ public sealed class AgentRunner(
     {
         var now = clock.GetUtcNow();
         var context = new ToolInvocationContext(
-            run.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId);
+            run.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId,
+            run.CreatedByDisplayName);
         var reconciliation = await ActionReconciliationRunner.ReconcileAsync(
             tools, action, context, clock, logger, ct);
         const string detail = "The worker stopped after dispatch started and before a result was recorded; recovery did not resend the write.";
@@ -1081,7 +1090,8 @@ public sealed class AgentRunner(
             try
             {
                 result = await WithHeartbeatAsync(run, scope, () => item.Tool.InvokeAsync(item.Arguments,
-                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id,
+                        UserDisplayName: run.CreatedByDisplayName), ct), ct);
             }
             catch (OperationCanceledException)
             {
@@ -1224,7 +1234,8 @@ public sealed class AgentRunner(
             try
             {
                 result = await WithHeartbeatAsync(run, scope, () => tool.InvokeAsync(arguments,
-                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id), ct), ct);
+                    new ToolInvocationContext(scope.TenantId, userId, scope, run.Id,
+                        UserDisplayName: run.CreatedByDisplayName), ct), ct);
             }
             catch (OperationCanceledException)
             {

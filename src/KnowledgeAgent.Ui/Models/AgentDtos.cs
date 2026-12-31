@@ -16,7 +16,8 @@ public sealed record AgentRunDto(
     Guid? PlaybookId = null,
     string? PlaybookName = null,
     int? PlaybookVersion = null,
-    string? PlaybookSnapshot = null);
+    string? PlaybookSnapshot = null,
+    string? CreatedByDisplayName = null);
 
 public sealed record AgentStepDto(
     Guid Id,
@@ -39,7 +40,9 @@ public sealed record ApprovalDto(
     string? DecidedBy,
     DateTimeOffset? DecidedAt,
     string? Comment,
-    DateTimeOffset? ExecutedAt);
+    DateTimeOffset? ExecutedAt,
+    string? RequestedByDisplayName = null,
+    string? DecidedByDisplayName = null);
 
 public sealed record ApprovalEvidenceDto(string Kind, string Title, string Detail);
 
@@ -66,7 +69,9 @@ public sealed record ApprovalContextDto(
     string? PolicyRule = null,
     string? PolicySummary = null,
     bool PolicyAllowed = true,
-    string? PolicyReason = null);
+    string? PolicyReason = null,
+    string? RequestedByDisplayName = null,
+    string? DecidedByDisplayName = null);
 
 public sealed record ActionReconciliationDto(
     bool StateObserved,

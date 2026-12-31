@@ -28,7 +28,8 @@ public sealed record AgentRunResponse(
     Guid? PlaybookId = null,
     string? PlaybookName = null,
     int? PlaybookVersion = null,
-    string? PlaybookSnapshot = null);
+    string? PlaybookSnapshot = null,
+    string? CreatedByDisplayName = null);
 
 public sealed record AgentStepResponse(
     Guid Id,
@@ -51,7 +52,9 @@ public sealed record ApprovalResponse(
     string? DecidedBy,
     DateTimeOffset? DecidedAt,
     string? Comment,
-    DateTimeOffset? ExecutedAt);
+    DateTimeOffset? ExecutedAt,
+    string? RequestedByDisplayName = null,
+    string? DecidedByDisplayName = null);
 
 public sealed record ActionReconciliationResponse(
     bool StateObserved,
@@ -110,7 +113,9 @@ public sealed record ApprovalContextResponse(
     string PolicyRule,
     string PolicySummary,
     bool PolicyAllowed,
-    string? PolicyReason);
+    string? PolicyReason,
+    string? RequestedByDisplayName = null,
+    string? DecidedByDisplayName = null);
 
 public static class AgentEndpoints
 {
@@ -132,6 +137,7 @@ public static class AgentEndpoints
 
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
+            var displayName = RequestScope.DisplayName(user);
             var goal = (body.Goal ?? string.Empty).Trim();
             PlaybookSnapshot? snapshot = null;
             if (body.PlaybookId is { } playbookId)
@@ -146,12 +152,12 @@ public static class AgentEndpoints
             }
             try
             {
-                var command = new StartAgentRun(goal, snapshot);
+                var command = new StartAgentRun(goal, snapshot, displayName);
                 var queued = agentOptions.Value.QueueRuns;
                 var run = queued
                     ? await queue.EnqueueAsync(command, subject, scope, ct)
                     : await runner.StartAsync(command, subject, scope, ct);
-                await audit.RecordAsync(scope.TenantId, subject, "agent.run.start", "agent-run", run.Id.ToString(),
+                await audit.RecordAsync(scope.TenantId, subject, displayName, "agent.run.start", "agent-run", run.Id.ToString(),
                     $"status={run.Status};steps={run.StepsUsed}" +
                     (snapshot is null ? string.Empty : $";playbook={snapshot.Name};version={snapshot.Version}"),
                     http.TraceIdentifier, ct);
@@ -234,8 +240,8 @@ public static class AgentEndpoints
                 if (cancelled is null)
                     return Conflict("The run changed state before it could be cancelled.", http);
 
-                await audit.RecordAsync(scope.TenantId, subject, "agent.run.cancel", "agent-run",
-                    id.ToString(), "status=cancelled", http.TraceIdentifier, ct);
+                await audit.RecordAsync(scope.TenantId, subject, RequestScope.DisplayName(user),
+                    "agent.run.cancel", "agent-run", id.ToString(), "status=cancelled", http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(cancelled));
             });
 
@@ -273,7 +279,8 @@ public static class AgentEndpoints
             var detail = groups.Length == 0
                 ? "status=private"
                 : $"groups={string.Join(',', groups)};status=shared";
-            await audit.RecordAsync(scope.TenantId, subject, "agent.run.share", "agent-run", id.ToString(),
+            await audit.RecordAsync(scope.TenantId, subject, RequestScope.DisplayName(user),
+                "agent.run.share", "agent-run", id.ToString(),
                 detail.Length > 1024 ? detail[..1024] : detail, http.TraceIdentifier, ct);
             return Results.Ok(ToResponse(updated));
         });
@@ -401,6 +408,7 @@ public static class AgentEndpoints
 
                 var tenant = RequestScope.Tenant(user);
                 var subject = RequestScope.Subject(user);
+                var displayName = RequestScope.DisplayName(user);
                 var approval = await runs.GetApprovalAsync(approvalId, tenant, ct);
                 if (approval is null || approval.RunId != runId) return Results.NotFound();
                 if (approval.Decision != ApprovalDecision.Pending)
@@ -426,7 +434,7 @@ public static class AgentEndpoints
                 var policyLabel = policy.Allowed ? "allowed" : "denied";
                 if (!policy.Allowed && decision == "approve")
                 {
-                    await audit.RecordAsync(tenant, subject, "agent.approval.policy", "agent_run",
+                    await audit.RecordAsync(tenant, subject, displayName, "agent.approval.policy", "agent_run",
                         runId.ToString(),
                         $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision=denied;phase=decision",
                         http.TraceIdentifier, ct);
@@ -438,7 +446,7 @@ public static class AgentEndpoints
                 if (decision == "approve" && approval.PolicyFingerprint is not null &&
                     approval.PolicyFingerprint != fingerprint)
                 {
-                    await audit.RecordAsync(tenant, subject, "agent.approval.policy", "agent_run",
+                    await audit.RecordAsync(tenant, subject, displayName, "agent.approval.policy", "agent_run",
                         runId.ToString(),
                         $"tool={policy.Tool};environment={policy.Environment};rule={policy.Rule};decision=denied;phase=decision;reason=policy_changed",
                         http.TraceIdentifier, ct);
@@ -453,6 +461,7 @@ public static class AgentEndpoints
                 {
                     Decision = decision == "approve" ? ApprovalDecision.Approved : ApprovalDecision.Rejected,
                     DecidedBy = subject,
+                    DecidedByDisplayName = displayName,
                     DecidedAt = clock.GetUtcNow(),
                     Comment = comment,
                     PolicyFingerprint = fingerprint
@@ -460,7 +469,7 @@ public static class AgentEndpoints
                 // Conditional store transition: both administrators can pass the pending check above,
                 // but only the request that still finds a pending row records the decision.
                 var recorded = await runs.TryDecideApprovalAsync(decided.Id, tenant, decided.Decision,
-                    subject, decided.DecidedAt!.Value, comment, fingerprint, ct);
+                    subject, decided.DecidedAt!.Value, comment, fingerprint, ct, displayName);
                 if (!recorded)
                 {
                     // Conditional write lost: either another administrator decided first, or the run
@@ -502,14 +511,14 @@ public static class AgentEndpoints
                     // just approved. The worker resumes with the approval already recorded.
                     if (!await runs.TryRequeueForResumeAsync(runId, tenant, clock.GetUtcNow(), ct))
                     {
-                        await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
+                        await audit.RecordAsync(tenant, subject, displayName, "agent.approval." + decision, "agent-run",
                             runId.ToString(),
                             $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status=not_waiting",
                             http.TraceIdentifier, ct);
                         return Conflict("The run is no longer waiting for approval.", http);
                     }
 
-                    await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run",
+                    await audit.RecordAsync(tenant, subject, displayName, "agent.approval." + decision, "agent-run",
                         runId.ToString(),
                         $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status=Queued",
                         http.TraceIdentifier, ct);
@@ -524,7 +533,7 @@ public static class AgentEndpoints
                     ? RequestScope.From(user)
                     : pendingRun.ToAccessScope();
                 var run = await runner.ResumeAsync(runId, pendingRun.CreatedBy, resumeScope, ct);
-                await audit.RecordAsync(tenant, subject, "agent.approval." + decision, "agent-run", runId.ToString(),
+                await audit.RecordAsync(tenant, subject, displayName, "agent.approval." + decision, "agent-run", runId.ToString(),
                     $"tool={approval.ToolName};environment={policy.Environment};rule={policy.Rule};policy={policyLabel};run_status={run.Status}",
                     http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(run));
@@ -609,7 +618,8 @@ public static class AgentEndpoints
         run.Id, run.Status.ToString(), run.Goal, run.Answer, run.FailureReason, run.StepsUsed, run.MaxSteps,
         run.CreatedBy, run.CreatedAt, run.CompletedAt, run.SharedGroups ?? [],
         run.Model, run.PlaybookId, run.PlaybookName, run.PlaybookVersion,
-        run.Playbook is null ? null : PlaybookService.SnapshotJson(run.Playbook));
+        run.Playbook is null ? null : PlaybookService.SnapshotJson(run.Playbook),
+        run.CreatedByDisplayName);
 
     private static AgentStepResponse ToResponse(AgentStep step) => new(
         step.Id, step.Sequence, step.Kind.ToString(), step.Summary, step.ToolName, step.ToolArguments,
@@ -618,7 +628,7 @@ public static class AgentEndpoints
     private static ApprovalResponse ToResponse(ApprovalRequest approval) => new(
         approval.Id, approval.RunId, approval.ToolName, approval.Arguments, approval.RequestedBy,
         approval.Decision.ToString(), approval.CreatedAt, approval.DecidedBy, approval.DecidedAt, approval.Comment,
-        approval.ExecutedAt);
+        approval.ExecutedAt, approval.RequestedByDisplayName, approval.DecidedByDisplayName);
 
     private static ActionResponse ToResponse(ActionRecord action) => new(
         action.Id, action.OperationId, action.ApprovalId, action.ToolName, action.State.ToString(),
@@ -643,5 +653,5 @@ public static class AgentEndpoints
         context.Approval.Decision.ToString(), context.Approval.DecidedBy, context.Approval.DecidedAt,
         context.Approval.Comment, context.Approval.ExecutedAt,
         context.PolicyEnvironment, context.PolicyRule, context.PolicySummary, context.PolicyAllowed,
-        context.PolicyReason);
+        context.PolicyReason, context.Approval.RequestedByDisplayName, context.Approval.DecidedByDisplayName);
 }

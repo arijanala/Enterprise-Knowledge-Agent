@@ -69,7 +69,8 @@ public sealed class AgentRunRecovery(
         if (run is null) return;
         var approval = await runs.GetApprovalAsync(action.ApprovalId, action.TenantId, ct);
         var context = new ToolInvocationContext(
-            action.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId);
+            action.TenantId, run.CreatedBy, run.ToAccessScope(), run.Id, action.OperationId,
+            run.CreatedByDisplayName);
         var reconciliation = await ActionReconciliationRunner.ReconcileAsync(
             tools, action, context, clock, logger, ct);
         var now = clock.GetUtcNow();

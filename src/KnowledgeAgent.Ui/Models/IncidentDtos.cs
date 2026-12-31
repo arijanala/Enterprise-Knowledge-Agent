@@ -23,4 +23,6 @@ public sealed record IncidentTicketDto(
     DateTimeOffset? CreatedAt,
     string? ResolvedBy,
     DateTimeOffset? ResolvedAt,
-    bool CanResolve);
+    bool CanResolve,
+    string? CreatedByDisplayName = null,
+    string? ResolvedByDisplayName = null);

@@ -9,4 +9,5 @@ public sealed record AuditEntryDto(
     string? ResourceId,
     string? Detail,
     string? CorrelationId,
-    DateTimeOffset CreatedAt);
+    DateTimeOffset CreatedAt,
+    string? ActorDisplayName = null);

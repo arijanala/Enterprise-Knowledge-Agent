@@ -141,7 +141,17 @@
                                 <td>@ticket.Summary</td>
                                 @if (!Model.IsExternal)
                                 {
-                                    <td><code>@(ticket.CreatedBy ?? "—")</code></td>
+                                    <td>
+                                        @if (string.IsNullOrWhiteSpace(ticket.CreatedBy))
+                                        {
+                                            <span class="muted">—</span>
+                                        }
+                                        else
+                                        {
+                                            <div class="identity-label">@ActorDisplay.Label(ticket.CreatedBy, ticket.CreatedByDisplayName)</div>
+                                            <div class="identity-id"><code title="@ticket.CreatedBy">@ticket.CreatedBy</code></div>
+                                        }
+                                    </td>
                                 }
                                 <td>@(ticket.CreatedAt is null ? "—" : ticket.CreatedAt.Value.ToString("u"))</td>
                                 <td><span class="badge @(ticket.Status == "resolved" ? "badge-ok" : "")">@ticket.Status</span></td>
@@ -154,7 +164,15 @@
                                         }
                                         else
                                         {
-                                            <div><code>@(ticket.ResolvedBy ?? "—")</code></div>
+                                            @if (string.IsNullOrWhiteSpace(ticket.ResolvedBy))
+                                            {
+                                                <div><span class="muted">—</span></div>
+                                            }
+                                            else
+                                            {
+                                                <div class="identity-label">@ActorDisplay.Label(ticket.ResolvedBy, ticket.ResolvedByDisplayName)</div>
+                                                <div class="identity-id"><code title="@ticket.ResolvedBy">@ticket.ResolvedBy</code></div>
+                                            }
                                             <div class="muted">@ticket.ResolvedAt.Value.ToString("u")</div>
                                         }
                                     </td>

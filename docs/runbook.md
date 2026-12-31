@@ -399,11 +399,16 @@ calls, approval decisions, document uploads and grant changes, incident resoluti
 recoveries.
 
 - **Show** loads 50, 100 or 200 rows; the default is 100.
-- The **filter** is a case-insensitive substring over action, actor, resource type, resource id,
-  detail and trace id, applied to the rows already loaded on the page. It does not search older
-  rows outside the loaded set (there is no archive feature), so widen `Show` before concluding an
-  event is missing.
-- `Actor` is a Keycloak subject id; `system` marks a sweep rather than a person.
+- The **filter** is a case-insensitive substring over action, actor (label or subject id), resource
+  type, resource id, detail and trace id, applied to the rows already loaded on the page. It does
+  not search older rows outside the loaded set (there is no archive feature), so widen `Show`
+  before concluding an event is missing.
+- `Actor` shows a readable label first: the Keycloak `name` claim when present, otherwise
+  `preferred_username`, captured as an optional snapshot when the event was recorded. The stable
+  Keycloak subject id remains the authoritative audit and authorization identifier and is shown
+  under the label. Historical events with only a subject id show `Unknown user` with a shortened id;
+  `system` shows `System`. Names are display only and are never used for authorization or tenant
+  filtering.
 - `Trace` is the API trace id, the same value in the API's logs — quote it in an escalation.
 
 Actions to look for while triaging:
@@ -421,8 +426,12 @@ Actions to look for while triaging:
 | `document.delete` | A document is deleted |
 | `incident.resolve` | An incident ticket is closed |
 
-Entries are identifiers only — actor, action, resource, trace — never document text, goals or tool
-arguments, and retention purges them after `Retention:AuditDays` (365 by default).
+Entries contain identifiers plus an optional display label — actor subject id, display label,
+action, resource, trace — never document text, goals or tool arguments, and retention purges them
+after `Retention:AuditDays` (365 by default). The stored subject id stays authoritative for audit
+correlation even when a person's display name changes later. The same display rule applies to the
+Opened by and Resolved columns on `/Incidents`, the requester and decider on approvals, and the run
+starter on `/Run/{id}` and `/Team`.
 
 ## Retention, recovery and retries
 
@@ -476,6 +485,10 @@ The page shows tickets from one source at a time and labels that source clearly:
   confirmation, records who resolved it and when, and writes an `incident.resolve` audit event. The
   resolved ticket leaves the open queue; its history is still under `resolved`. External tickets
   have no resolve button, even for an administrator, because no external resolve operation exists.
+- **Opened by** and **Resolved** show a readable label (display name, else username) with the stable
+  subject id as secondary detail. Tickets created before display snapshots existed show
+  `Unknown user` with a shortened id. The stored creator/resolver subject id is unchanged and is
+  not used as a name or authorization key.
 - The resolve action is not a place to add commentary: the reason belongs in the linked run or the
   tracker.
 - An API error (for example the API itself is unreachable) shows the existing error banner instead

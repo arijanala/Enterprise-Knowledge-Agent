@@ -83,18 +83,19 @@ public static class PlaybookEndpoints
         {
             var scope = RequestScope.From(user);
             var subject = RequestScope.Subject(user);
+            var displayName = RequestScope.DisplayName(user);
             var snapshot = await playbooks.ResolvePublishedAsync(id, scope.TenantId, ct);
             if (snapshot is null)
                 return Results.Problem("No published playbook with that id exists in this tenant.",
                     statusCode: StatusCodes.Status404NotFound);
             try
             {
-                var command = new StartAgentRun(snapshot.ResolveGoal(), snapshot);
+                var command = new StartAgentRun(snapshot.ResolveGoal(), snapshot, displayName);
                 var queued = agentOptions.Value.QueueRuns;
                 var run = queued
                     ? await queue.EnqueueAsync(command, subject, scope, ct)
                     : await runner.StartAsync(command, subject, scope, ct);
-                await audit.RecordAsync(scope.TenantId, subject, "agent.run.start", "agent-run", run.Id.ToString(),
+                await audit.RecordAsync(scope.TenantId, subject, displayName, "agent.run.start", "agent-run", run.Id.ToString(),
                     $"status={run.Status};steps={run.StepsUsed};playbook={snapshot.Name};version={snapshot.Version}",
                     http.TraceIdentifier, ct);
                 return queued
@@ -140,7 +141,7 @@ public static class PlaybookEndpoints
                 var draft = ToDraft(body);
                 var (created, _) = await playbooks.CreateDraftAsync(
                     RequestScope.Tenant(user), RequestScope.Subject(user), draft, ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.create", "playbook", created!.Id.ToString(),
                     $"name={created.Name};version={created.Version};status=draft", http.TraceIdentifier, ct);
                 return Results.Created($"/api/admin/playbooks/{created.Id}", ToResponse(created));
@@ -162,7 +163,7 @@ public static class PlaybookEndpoints
             {
                 var updated = await playbooks.UpdateDraftAsync(id, RequestScope.Tenant(user), ToDraft(body), ct);
                 if (updated is null) return Results.NotFound();
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.update", "playbook", updated.Id.ToString(),
                     $"name={updated.Name};version={updated.Version};status=draft", http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(updated));
@@ -184,7 +185,7 @@ public static class PlaybookEndpoints
             {
                 var draft = await playbooks.CreateNewVersionDraftAsync(
                     id, RequestScope.Tenant(user), RequestScope.Subject(user), ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.newversion", "playbook", draft.Id.ToString(),
                     $"name={draft.Name};version={draft.Version};status=draft", http.TraceIdentifier, ct);
                 return Results.Created($"/api/admin/playbooks/{draft.Id}", ToResponse(draft));
@@ -205,7 +206,7 @@ public static class PlaybookEndpoints
             try
             {
                 var result = await playbooks.ValidateAsync(id, RequestScope.Tenant(user), ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.validate", "playbook", id.ToString(),
                     $"valid={result.Valid};errors={result.Errors.Count}", http.TraceIdentifier, ct);
                 return Results.Ok(ToValidationResponse(result));
@@ -222,7 +223,7 @@ public static class PlaybookEndpoints
             try
             {
                 var preview = await playbooks.PreviewAsync(id, RequestScope.Tenant(user), ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.dryrun", "playbook", id.ToString(),
                     $"safe={preview.SafeToPublish};writes=0;errors={preview.Errors.Count}", http.TraceIdentifier, ct);
                 return Results.Ok(new PlaybookDryRunResponse(
@@ -248,7 +249,7 @@ public static class PlaybookEndpoints
                         ["playbook"] = result.Errors.ToArray()
                     });
                 var published = await playbooks.GetAsync(id, RequestScope.Tenant(user), ct);
-                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+                await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                     "playbook.publish", "playbook", id.ToString(),
                     $"name={published?.Name};version={published?.Version};status=published",
                     http.TraceIdentifier, ct);
@@ -269,7 +270,7 @@ public static class PlaybookEndpoints
         {
             var retired = await playbooks.RetireAsync(id, RequestScope.Tenant(user), ct);
             if (!retired) return Results.NotFound();
-            await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user),
+            await audit.RecordAsync(RequestScope.Tenant(user), RequestScope.Subject(user), RequestScope.DisplayName(user),
                 "playbook.retire", "playbook", id.ToString(), "status=retired", http.TraceIdentifier, ct);
             var updated = await playbooks.GetAsync(id, RequestScope.Tenant(user), ct);
             return updated is null ? Results.NotFound() : Results.Ok(ToResponse(updated));
@@ -282,6 +283,7 @@ public static class PlaybookEndpoints
             var tenant = RequestScope.Tenant(user);
             var existing = await store.ListAsync(tenant, publishedOnly: false, ct);
             var starter = PlaybookService.Starter(tenant, RequestScope.Subject(user), clock.GetUtcNow());
+            var starterDisplayName = RequestScope.DisplayName(user);
             var validation = validator.Validate(starter);
             if (!validation.Valid)
                 return Results.ValidationProblem(new Dictionary<string, string[]>
@@ -295,7 +297,7 @@ public static class PlaybookEndpoints
                     Version = await store.NextVersionAsync(tenant, starter.Name, ct)
                 };
             var created = await store.CreateDraftAsync(starter, ct);
-            await audit.RecordAsync(tenant, RequestScope.Subject(user), "playbook.create", "playbook",
+            await audit.RecordAsync(tenant, RequestScope.Subject(user), starterDisplayName, "playbook.create", "playbook",
                 created.Id.ToString(), $"name={created.Name};version={created.Version};status=draft",
                 http.TraceIdentifier, ct);
             return Results.Created($"/api/admin/playbooks/{created.Id}", ToResponse(created));
@@ -328,7 +330,8 @@ public static class PlaybookEndpoints
         run.Id, run.Status.ToString(), run.Goal, run.Answer, run.FailureReason, run.StepsUsed, run.MaxSteps,
         run.CreatedBy, run.CreatedAt, run.CompletedAt, run.SharedGroups ?? [],
         run.Model, run.PlaybookId, run.PlaybookName, run.PlaybookVersion,
-        run.Playbook is null ? null : PlaybookService.SnapshotJson(run.Playbook));
+        run.Playbook is null ? null : PlaybookService.SnapshotJson(run.Playbook),
+        run.CreatedByDisplayName);
 
     private static IResult Conflict(string detail, HttpContext http) =>
         Results.Conflict(new ProblemDetails

@@ -683,3 +683,14 @@ textarea {
 .approval-meta {
     margin-top: 0.75rem;
 }
+
+/* Actor labels: readable name first, stable subject id as secondary detail. */
+.identity-label {
+    font-weight: 600;
+}
+
+.identity-id {
+    color: var(--muted);
+    font-size: 0.82em;
+    margin-top: 0.15rem;
+}

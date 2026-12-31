@@ -57,6 +57,8 @@ public sealed class AuditModel(ApiClient api) : PageModel
     private static bool Matches(AuditEntryDto entry, string term) =>
         Contains(entry.Action, term) ||
         Contains(entry.ActorId, term) ||
+        Contains(entry.ActorDisplayName, term) ||
+        Contains(ActorDisplay.Label(entry.ActorId, entry.ActorDisplayName), term) ||
         Contains(entry.ResourceType, term) ||
         Contains(entry.ResourceId, term) ||
         Contains(entry.Detail, term) ||

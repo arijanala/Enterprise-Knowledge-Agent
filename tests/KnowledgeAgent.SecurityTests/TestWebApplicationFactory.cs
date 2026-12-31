@@ -34,9 +34,17 @@ public sealed class TestAuthHandler(
         var claims = new List<Claim>
         {
             new("sub", subject.ToString()),
-            new("tenant_id", tenant),
-            new("preferred_username", subject.ToString())
+            new("tenant_id", tenant)
         };
+        var name = Request.Headers["X-Test-Name"].ToString();
+        if (!string.IsNullOrWhiteSpace(name)) claims.Add(new Claim("name", name));
+        if (Request.Headers["X-Test-No-Username"].ToString() != "1")
+        {
+            var username = Request.Headers.TryGetValue("X-Test-Username", out var configured)
+                ? configured.ToString()
+                : subject.ToString();
+            if (!string.IsNullOrWhiteSpace(username)) claims.Add(new Claim("preferred_username", username));
+        }
         claims.AddRange(roles.Select(role => new Claim("roles", role)));
         claims.AddRange(groups.Select(group => new Claim("groups", group)));
         var identity = new ClaimsIdentity(claims, SchemeName, "preferred_username", "roles");
@@ -135,13 +143,17 @@ public sealed class TestWebApplicationFactory(
         });
     }
 
-    public HttpClient Client(string subject = "alice", string tenant = "tenant-a", string roles = "employee", string groups = "")
+    public HttpClient Client(string subject = "alice", string tenant = "tenant-a", string roles = "employee", string groups = "",
+        string? name = null, string? username = null, bool includeUsername = true)
     {
         var client = CreateClient();
         client.DefaultRequestHeaders.Add("X-Test-Sub", subject);
         client.DefaultRequestHeaders.Add("X-Test-Tenant", tenant);
         client.DefaultRequestHeaders.Add("X-Test-Roles", roles);
         if (!string.IsNullOrWhiteSpace(groups)) client.DefaultRequestHeaders.Add("X-Test-Groups", groups);
+        if (name is not null) client.DefaultRequestHeaders.Add("X-Test-Name", name);
+        if (username is not null) client.DefaultRequestHeaders.Add("X-Test-Username", username);
+        if (!includeUsername) client.DefaultRequestHeaders.Add("X-Test-No-Username", "1");
         return client;
     }
 }
@@ -224,12 +236,16 @@ public sealed class InMemoryAuditLog : IAuditLog
     }
 
     public Task RecordAsync(string tenantId, string actorId, string action, string resourceType,
-        string? resourceId, string? detail, string? correlationId, CancellationToken ct)
+        string? resourceId, string? detail, string? correlationId, CancellationToken ct) =>
+        RecordAsync(tenantId, actorId, null, action, resourceType, resourceId, detail, correlationId, ct);
+
+    public Task RecordAsync(string tenantId, string actorId, string? actorDisplayName, string action,
+        string resourceType, string? resourceId, string? detail, string? correlationId, CancellationToken ct)
     {
         lock (_entries)
         {
             _entries.Add((tenantId, new AuditEntry(Guid.NewGuid(), actorId, action, resourceType,
-                resourceId, detail, correlationId, DateTimeOffset.UtcNow)));
+                resourceId, detail, correlationId, DateTimeOffset.UtcNow, actorDisplayName)));
         }
         return Task.CompletedTask;
     }

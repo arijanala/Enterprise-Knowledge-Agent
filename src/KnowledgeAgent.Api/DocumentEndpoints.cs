@@ -93,12 +93,13 @@ public static class DocumentEndpoints
 
             var tenant = RequestScope.Tenant(user);
             var subject = RequestScope.Subject(user);
+            var displayName = RequestScope.DisplayName(user);
             await using var content = file.OpenReadStream();
             try
             {
                 var uploaded = await documents.UploadAsync(tenant, file.FileName, form["department"],
                     file.ContentType, content, file.Length, ct);
-                await audit.RecordAsync(tenant, subject, "document.upload", "document",
+                await audit.RecordAsync(tenant, subject, displayName, "document.upload", "document",
                     uploaded.Document.Id.ToString(), $"state={uploaded.Document.State}", http.TraceIdentifier, ct);
                 return Results.Created($"/api/admin/documents/{uploaded.Document.Id}", ToResponse(uploaded));
             }
@@ -124,8 +125,8 @@ public static class DocumentEndpoints
             try
             {
                 await documents.DeleteAsync(id, tenant, ct);
-                await audit.RecordAsync(tenant, RequestScope.Subject(user), "document.delete", "document",
-                    id.ToString(), "state=deleting", http.TraceIdentifier, ct);
+                await audit.RecordAsync(tenant, RequestScope.Subject(user), RequestScope.DisplayName(user),
+                    "document.delete", "document", id.ToString(), "state=deleting", http.TraceIdentifier, ct);
                 return Results.NoContent();
             }
             catch (ResourceNotFoundException)
@@ -166,8 +167,8 @@ public static class DocumentEndpoints
             try
             {
                 var updated = await documents.ReplaceGrantsAsync(id, tenant, grants, ct);
-                await audit.RecordAsync(tenant, RequestScope.Subject(user), "document.grants", "document",
-                    id.ToString(), $"grants={updated.Grants.Count}", http.TraceIdentifier, ct);
+                await audit.RecordAsync(tenant, RequestScope.Subject(user), RequestScope.DisplayName(user),
+                    "document.grants", "document", id.ToString(), $"grants={updated.Grants.Count}", http.TraceIdentifier, ct);
                 return Results.Ok(ToResponse(updated));
             }
             catch (ResourceNotFoundException)

@@ -25,7 +25,9 @@ else
             <span class="eyebrow">@run.Status</span>
             <h1>Run timeline</h1>
             <p class="muted">
-                Started by @run.CreatedBy · @run.StepsUsed of @run.MaxSteps steps ·
+                Started by @ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)
+                <span class="identity-id">(<code title="@run.CreatedBy">@run.CreatedBy</code>)</span>
+                · @run.StepsUsed of @run.MaxSteps steps ·
                 @run.CreatedAt.ToString("u")
             </p>
             @if (!string.IsNullOrWhiteSpace(run.Model) || !string.IsNullOrWhiteSpace(run.PlaybookName))
@@ -233,7 +235,9 @@ else
             {
                 <div class="card card-muted">
                     <p>
-                        <strong>@approval.ToolName</strong> requested by <code>@approval.RequestedBy</code>
+                        <strong>@approval.ToolName</strong> requested by
+                        @ActorDisplay.Label(approval.RequestedBy, approval.RequestedByDisplayName)
+                        <span class="identity-id">(<code title="@approval.RequestedBy">@approval.RequestedBy</code>)</span>
                         at @approval.CreatedAt.ToString("u")
                     </p>
                     <pre>@approval.Arguments</pre>

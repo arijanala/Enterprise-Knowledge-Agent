@@ -108,16 +108,27 @@ public sealed class InMemoryIncidentTicketStore : IIncidentTicketStore
 
     public Task<IncidentTicket> CreateAsync(
         string tenantId, string service, string severity, string summary, string createdBy,
-        DateTimeOffset now, CancellationToken ct)
+        DateTimeOffset now, CancellationToken ct) =>
+        CreateAsync(tenantId, service, severity, summary, createdBy, now, ct, null);
+
+    public Task<IncidentTicket> CreateAsync(
+        string tenantId, string service, string severity, string summary, string createdBy,
+        DateTimeOffset now, CancellationToken ct, string? createdByDisplayName)
     {
         var ticket = new IncidentTicket(Guid.NewGuid(), tenantId, $"INC-{_tickets.Count + 1:0000}",
-            service, severity, summary, "open", createdBy, now);
+            service, severity, summary, "open", createdBy, now,
+            CreatedByDisplayName: createdByDisplayName);
         _tickets.Add(ticket);
         return Task.FromResult(ticket);
     }
 
     public Task<IncidentTicket?> ResolveAsync(
-        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct)
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct) =>
+        ResolveAsync(id, tenantId, resolvedBy, now, ct, null);
+
+    public Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct,
+        string? resolvedByDisplayName)
     {
         var index = _tickets.FindIndex(ticket =>
             ticket.Id == id && ticket.TenantId == tenantId && ticket.Status == "open");
@@ -127,6 +138,7 @@ public sealed class InMemoryIncidentTicketStore : IIncidentTicketStore
         {
             Status = "resolved",
             ResolvedBy = resolvedBy,
+            ResolvedByDisplayName = resolvedByDisplayName,
             ResolvedAt = now
         };
         return Task.FromResult<IncidentTicket?>(_tickets[index]);

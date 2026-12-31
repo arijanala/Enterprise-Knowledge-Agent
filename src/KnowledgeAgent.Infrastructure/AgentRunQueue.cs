@@ -38,7 +38,8 @@ public sealed class AgentRunQueue(
             PlaybookId: playbook?.PlaybookId,
             PlaybookName: playbook?.Name,
             PlaybookVersion: playbook?.Version,
-            Playbook: playbook);
+            Playbook: playbook,
+            CreatedByDisplayName: command.CreatedByDisplayName);
 
         await runs.SaveRunAsync(run, ct);
         AgentTelemetry.RunsStarted.Add(1);

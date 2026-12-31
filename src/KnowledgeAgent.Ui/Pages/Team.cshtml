@@ -96,7 +96,10 @@
                         {
                             <tr>
                                 <td>@run.CreatedAt.ToString("u")</td>
-                                <td><code>@run.CreatedBy</code></td>
+                                <td>
+                                    <div class="identity-label">@ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)</div>
+                                    <div class="identity-id"><code title="@run.CreatedBy">@run.CreatedBy</code></div>
+                                </td>
                                 <td>
                                     @foreach (var group in run.SharedGroups ?? Array.Empty<string>())
                                     {

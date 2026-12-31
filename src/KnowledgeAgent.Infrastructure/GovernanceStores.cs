@@ -9,14 +9,19 @@ namespace KnowledgeAgent.Infrastructure;
 /// </summary>
 public sealed class PostgresAuditLog(KnowledgeDbContext db, TimeProvider clock) : IAuditLog
 {
-    public async Task RecordAsync(string tenantId, string actorId, string action, string resourceType,
-        string? resourceId, string? detail, string? correlationId, CancellationToken ct)
+    public Task RecordAsync(string tenantId, string actorId, string action, string resourceType,
+        string? resourceId, string? detail, string? correlationId, CancellationToken ct) =>
+        RecordAsync(tenantId, actorId, null, action, resourceType, resourceId, detail, correlationId, ct);
+
+    public async Task RecordAsync(string tenantId, string actorId, string? actorDisplayName, string action,
+        string resourceType, string? resourceId, string? detail, string? correlationId, CancellationToken ct)
     {
         db.AuditEvents.Add(new AuditEventRow
         {
             Id = Guid.NewGuid(),
             TenantId = tenantId,
             ActorId = actorId,
+            ActorDisplayName = Truncate(actorDisplayName, 256),
             Action = action.Length <= 64 ? action : action[..64],
             ResourceType = resourceType.Length <= 32 ? resourceType : resourceType[..32],
             ResourceId = Truncate(resourceId, 256),
@@ -32,7 +37,7 @@ public sealed class PostgresAuditLog(KnowledgeDbContext db, TimeProvider clock) 
             .Where(e => e.TenantId == tenantId)
             .OrderByDescending(e => e.CreatedAt)
             .Take(take)
-            .Select(e => new AuditEntry(e.Id, e.ActorId, e.Action, e.ResourceType, e.ResourceId, e.Detail, e.CorrelationId, e.CreatedAt))
+            .Select(e => new AuditEntry(e.Id, e.ActorId, e.Action, e.ResourceType, e.ResourceId, e.Detail, e.CorrelationId, e.CreatedAt, e.ActorDisplayName))
             .ToListAsync(ct);
 
     public async Task PurgeAsync(DateTimeOffset olderThan, CancellationToken ct) =>

@@ -67,16 +67,23 @@ public sealed class PostgresIncidentTicketStore(KnowledgeDbContext db) : IIncide
             .OrderByDescending(x => x.CreatedAt)
             .Take(Math.Clamp(take, 1, 200))
             .Select(x => new IncidentTicket(x.Id, x.TenantId, x.Reference, x.Service, x.Severity,
-                x.Summary, x.Status, x.CreatedBy, x.CreatedAt, x.ResolvedBy, x.ResolvedAt))
+                x.Summary, x.Status, x.CreatedBy, x.CreatedAt, x.ResolvedBy, x.ResolvedAt,
+                x.CreatedByDisplayName, x.ResolvedByDisplayName))
             .ToListAsync(ct);
     }
 
+    public Task<IncidentTicket> CreateAsync(
+        string tenantId, string service, string severity, string summary, string createdBy,
+        DateTimeOffset now, CancellationToken ct) =>
+        CreateAsync(tenantId, service, severity, summary, createdBy, now, ct, null);
+
     public async Task<IncidentTicket> CreateAsync(
         string tenantId, string service, string severity, string summary, string createdBy,
-        DateTimeOffset now, CancellationToken ct)
+        DateTimeOffset now, CancellationToken ct, string? createdByDisplayName)
     {
         var ticket = new IncidentTicket(
-            Guid.NewGuid(), tenantId, Reference(now), service, severity, summary, "open", createdBy, now);
+            Guid.NewGuid(), tenantId, Reference(now), service, severity, summary, "open", createdBy, now,
+            CreatedByDisplayName: createdByDisplayName);
         db.IncidentTickets.Add(new IncidentTicketRow
         {
             Id = ticket.Id,
@@ -87,14 +94,20 @@ public sealed class PostgresIncidentTicketStore(KnowledgeDbContext db) : IIncide
             Summary = ticket.Summary,
             Status = ticket.Status,
             CreatedBy = ticket.CreatedBy,
+            CreatedByDisplayName = ticket.CreatedByDisplayName,
             CreatedAt = ticket.CreatedAt
         });
         await db.SaveChangesAsync(ct);
         return ticket;
     }
 
+    public Task<IncidentTicket?> ResolveAsync(
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct) =>
+        ResolveAsync(id, tenantId, resolvedBy, now, ct, null);
+
     public async Task<IncidentTicket?> ResolveAsync(
-        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct)
+        Guid id, string tenantId, string resolvedBy, DateTimeOffset now, CancellationToken ct,
+        string? resolvedByDisplayName)
     {
         // Conditional update: a ticket another request already resolved no longer matches, so the
         // second caller learns nothing changed instead of overwriting the closure.
@@ -103,13 +116,15 @@ public sealed class PostgresIncidentTicketStore(KnowledgeDbContext db) : IIncide
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Status, "resolved")
                 .SetProperty(x => x.ResolvedBy, (string?)resolvedBy)
+                .SetProperty(x => x.ResolvedByDisplayName, resolvedByDisplayName)
                 .SetProperty(x => x.ResolvedAt, (DateTimeOffset?)now), ct);
         if (affected == 0) return null;
 
         var row = await db.IncidentTickets.AsNoTracking()
             .SingleAsync(x => x.Id == id && x.TenantId == tenantId, ct);
         return new IncidentTicket(row.Id, row.TenantId, row.Reference, row.Service, row.Severity,
-            row.Summary, row.Status, row.CreatedBy, row.CreatedAt, row.ResolvedBy, row.ResolvedAt);
+            row.Summary, row.Status, row.CreatedBy, row.CreatedAt, row.ResolvedBy, row.ResolvedAt,
+            row.CreatedByDisplayName, row.ResolvedByDisplayName);
     }
 
     private static string Reference(DateTimeOffset now) =>

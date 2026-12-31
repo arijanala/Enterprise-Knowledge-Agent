@@ -28,6 +28,26 @@ public static class RequestScope
         return subject;
     }
 
+    /// <summary>
+    /// A safe display label captured from validated claims: the token's <c>name</c> first, then
+    /// <c>preferred_username</c>. Display only; callers keep storing the subject id as the identity.
+    /// Returns null when neither claim has usable text.
+    /// </summary>
+    public static string? DisplayName(ClaimsPrincipal principal)
+    {
+        var name = Clean(principal.FindFirst("name")?.Value);
+        if (name is not null) return name;
+        return Clean(principal.FindFirst("preferred_username")?.Value);
+    }
+
+    private static string? Clean(string? value)
+    {
+        if (string.IsNullOrWhiteSpace(value)) return null;
+        var cleaned = new string(value.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (cleaned.Length == 0) return null;
+        return cleaned.Length <= 256 ? cleaned : cleaned[..256];
+    }
+
     public static AccessScope From(ClaimsPrincipal principal)
     {
         var tenant = Tenant(principal);

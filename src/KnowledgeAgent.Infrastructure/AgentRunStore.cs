@@ -21,6 +21,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
 
         row.TenantId = run.TenantId;
         row.CreatedBy = run.CreatedBy;
+        row.CreatedByDisplayName = run.CreatedByDisplayName;
         row.Goal = run.Goal;
         row.Status = run.Status;
         row.StepsUsed = run.StepsUsed;
@@ -317,9 +318,11 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.ArgumentsHash = request.ArgumentsHash;
         row.Arguments = request.Arguments;
         row.RequestedBy = request.RequestedBy;
+        row.RequestedByDisplayName = request.RequestedByDisplayName;
         row.Decision = request.Decision;
         row.CreatedAt = request.CreatedAt;
         row.DecidedBy = request.DecidedBy;
+        row.DecidedByDisplayName = request.DecidedByDisplayName;
         row.DecidedAt = request.DecidedAt;
         row.Comment = request.Comment;
         row.ExecutedAt = request.ExecutedAt;
@@ -327,9 +330,16 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         await db.SaveChangesAsync(ct);
     }
 
+    public Task<bool> TryDecideApprovalAsync(
+        Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct) =>
+        TryDecideApprovalAsync(approvalId, tenantId, decision, decidedBy, decidedAt, comment,
+            policyFingerprint, ct, null);
+
     public async Task<bool> TryDecideApprovalAsync(
         Guid approvalId, string tenantId, ApprovalDecision decision, string decidedBy,
-        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct)
+        DateTimeOffset decidedAt, string? comment, string? policyFingerprint, CancellationToken ct,
+        string? decidedByDisplayName)
     {
         // Conditional update: the pending check in the endpoint happens before this write, so two
         // administrators can both pass it, and a cancel/recovery can terminate the run meanwhile.
@@ -355,6 +365,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
             .ExecuteUpdateAsync(setters => setters
                 .SetProperty(x => x.Decision, decision)
                 .SetProperty(x => x.DecidedBy, decidedBy)
+                .SetProperty(x => x.DecidedByDisplayName, decidedByDisplayName)
                 .SetProperty(x => x.DecidedAt, (DateTimeOffset?)decidedAt)
                 .SetProperty(x => x.Comment, comment)
                 .SetProperty(x => x.PolicyFingerprint, policyFingerprint), ct);
@@ -716,7 +727,7 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
     private static ApprovalRequest Map(ApprovalRow row) => new(
         row.Id, row.RunId, row.TenantId, row.ToolName, row.ArgumentsHash, row.Arguments, row.RequestedBy,
         row.Decision, row.CreatedAt, row.DecidedBy, row.DecidedAt, row.Comment, row.ExecutedAt,
-        row.PolicyFingerprint);
+        row.PolicyFingerprint, row.RequestedByDisplayName, row.DecidedByDisplayName);
 
     private static ActionRecord Map(ActionRecordRow row) => new(
         row.Id, row.RunId, row.TenantId, row.ApprovalId, row.ToolName, row.Arguments, row.ArgumentsHash,
@@ -742,5 +753,6 @@ public sealed class PostgresAgentRunStore(KnowledgeDbContext db) : IAgentRunStor
         row.Model, row.PlaybookId, row.PlaybookName, row.PlaybookVersion,
         string.IsNullOrWhiteSpace(row.PlaybookSnapshot)
             ? null
-            : System.Text.Json.JsonSerializer.Deserialize<PlaybookSnapshot>(row.PlaybookSnapshot, SnapshotJsonOptions));
+            : System.Text.Json.JsonSerializer.Deserialize<PlaybookSnapshot>(row.PlaybookSnapshot, SnapshotJsonOptions),
+        row.CreatedByDisplayName);
 }

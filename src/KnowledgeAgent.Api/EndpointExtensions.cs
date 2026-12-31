@@ -45,7 +45,9 @@ public sealed record IncidentTicketResponse(
     DateTimeOffset? CreatedAt,
     string? ResolvedBy,
     DateTimeOffset? ResolvedAt,
-    bool CanResolve);
+    bool CanResolve,
+    string? CreatedByDisplayName = null,
+    string? ResolvedByDisplayName = null);
 
 public static class EndpointExtensions
 {
@@ -69,8 +71,9 @@ public static class EndpointExtensions
             var scope = RequestScope.From(user);
             var result = await runbooks.SearchAsync(q, scope, limit, ct);
             // Record who asked what was retrieved, counts only; passage text never reaches the log.
-            await audit.RecordAsync(scope.TenantId, RequestScope.Subject(user), "runbooks.search", "runbook",
-                null, $"passages={result.Passages.Count};rejected={result.RejectedCandidates}", http.TraceIdentifier, ct);
+            await audit.RecordAsync(scope.TenantId, RequestScope.Subject(user), RequestScope.DisplayName(user),
+                "runbooks.search", "runbook", null,
+                $"passages={result.Passages.Count};rejected={result.RejectedCandidates}", http.TraceIdentifier, ct);
             return Results.Ok(new RunbookSearchResponse(result.Passages, result.RetrievedCandidates, result.RejectedCandidates));
         }).RequireRateLimiting("search");
 
@@ -140,12 +143,13 @@ public static class EndpointExtensions
             {
                 var tenant = RequestScope.Tenant(user);
                 var subject = RequestScope.Subject(user);
-                var resolved = await tickets.ResolveAsync(id, tenant, subject, clock.GetUtcNow(), ct);
+                var displayName = RequestScope.DisplayName(user);
+                var resolved = await tickets.ResolveAsync(id, tenant, subject, clock.GetUtcNow(), ct, displayName);
                 if (resolved is null)
                     return Results.Problem("No open incident ticket with that id exists in this tenant.",
                         statusCode: StatusCodes.Status404NotFound);
 
-                await audit.RecordAsync(tenant, subject, "incident.resolve", "incident-ticket",
+                await audit.RecordAsync(tenant, subject, displayName, "incident.resolve", "incident-ticket",
                     resolved.Id.ToString(),
                     $"reference={resolved.Reference};service={resolved.Service};status=resolved",
                     http.TraceIdentifier, ct);
@@ -164,7 +168,7 @@ public static class EndpointExtensions
     private static IncidentTicketResponse ToResponse(IncidentTicket ticket) => new(
         LocalSource, ticket.Id, ticket.Reference, ticket.Service, ticket.Severity, ticket.Summary,
         ticket.Status, ticket.CreatedBy, ticket.CreatedAt, ticket.ResolvedBy, ticket.ResolvedAt,
-        CanResolve: ticket.Status == "open");
+        CanResolve: ticket.Status == "open", ticket.CreatedByDisplayName, ticket.ResolvedByDisplayName);
 
     private static IncidentTicketResponse ToResponse(TicketSummary ticket) => new(
         ExternalSource, null, ticket.Reference, ticket.Service, ticket.Severity, ticket.Summary,

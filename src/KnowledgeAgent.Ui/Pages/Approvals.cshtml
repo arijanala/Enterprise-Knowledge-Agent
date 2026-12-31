@@ -37,7 +37,9 @@ else
                     <span class="eyebrow">Privileged action</span>
                     <h2><code>@approval.ToolName</code></h2>
                     <p class="muted">
-                        Requested by <code>@approval.RequestedBy</code> · @approval.RequestedAt.ToString("u")
+                        Requested by @ActorDisplay.Label(approval.RequestedBy, approval.RequestedByDisplayName)
+                        <span class="identity-id">(<code title="@approval.RequestedBy">@approval.RequestedBy</code>)</span>
+                        · @approval.RequestedAt.ToString("u")
                     </p>
                 </div>
                 <span class="badge @(approval.Reversible ? "badge-ok" : "badge-danger")">
