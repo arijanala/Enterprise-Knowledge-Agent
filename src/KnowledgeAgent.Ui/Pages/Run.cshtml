@@ -13,6 +13,7 @@
 @if (run is null)
 {
     <section class="card">
+        <span class="eyebrow">Run</span>
         <h1>Run not found</h1>
         <p class="muted">It may belong to another tenant or another user, or it was not shared with your team.</p>
         <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
@@ -20,29 +21,68 @@
 }
 else
 {
-    <section class="page-heading">
-        <div>
-            <span class="eyebrow">@run.Status</span>
-            <h1>Run timeline</h1>
-            <p class="muted">
-                Started by @ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)
-                <span class="identity-id">(<code title="@run.CreatedBy">@run.CreatedBy</code>)</span>
-                · @run.StepsUsed of @run.MaxSteps steps ·
-                @run.CreatedAt.ToString("u")
-            </p>
-            @if (!string.IsNullOrWhiteSpace(run.Model) || !string.IsNullOrWhiteSpace(run.PlaybookName))
-            {
-                <p class="muted">
-                    @if (!string.IsNullOrWhiteSpace(run.Model))
+    var runTone = UiStatus.RunTone(run.Status);
+    var runLabel = UiStatus.RunLabel(run.Status);
+
+    <div class="stack">
+        <section class="card status-header tone-@runTone">
+            <div class="status-header-top">
+                <div>
+                    <span class="eyebrow">Run timeline</span>
+                    <div class="status-title">
+                        <h1>Run timeline</h1>
+                        <span class="@UiStatus.BadgeClass(runTone) badge-lg">@runLabel</span>
+                    </div>
+                    <p class="meta-line">Run <code title="@run.Id">@run.Id</code></p>
+                </div>
+                <div class="page-heading-actions">
+                    @if (Model.CanCancel)
                     {
-                        <text>Model <code>@run.Model</code></text>
+                        <form method="post" asp-page-handler="Cancel" asp-route-id="@run.Id">
+                            <button class="btn btn-danger" type="submit">Cancel run</button>
+                        </form>
                     }
-                    @if (!string.IsNullOrWhiteSpace(run.PlaybookName))
-                    {
-                        <text> · Playbook <code>@run.PlaybookName</code> v@(run.PlaybookVersion?.ToString() ?? "?")</text>
-                    }
-                </p>
-            }
+                    <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
+                </div>
+            </div>
+
+            <p class="status-goal">@run.Goal</p>
+
+            <div class="meta-grid">
+                <div class="meta-item">
+                    <div class="meta-label">Started by</div>
+                    <div class="meta-value">
+                        <div class="identity-label">@ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)</div>
+                        <div class="identity-id"><code title="@run.CreatedBy">@run.CreatedBy</code></div>
+                    </div>
+                </div>
+                <div class="meta-item">
+                    <div class="meta-label">Started</div>
+                    <div class="meta-value">@run.CreatedAt.ToString("u")</div>
+                </div>
+                <div class="meta-item">
+                    <div class="meta-label">Steps</div>
+                    <div class="meta-value">@run.StepsUsed of @run.MaxSteps</div>
+                </div>
+                <div class="meta-item">
+                    <div class="meta-label">Model / playbook</div>
+                    <div class="meta-value">
+                        @if (!string.IsNullOrWhiteSpace(run.Model))
+                        {
+                            <div>Model <code>@run.Model</code></div>
+                        }
+                        @if (!string.IsNullOrWhiteSpace(run.PlaybookName))
+                        {
+                            <div>Playbook <code>@run.PlaybookName</code> v@(run.PlaybookVersion?.ToString() ?? "?")</div>
+                        }
+                        @if (string.IsNullOrWhiteSpace(run.Model) && string.IsNullOrWhiteSpace(run.PlaybookName))
+                        {
+                            <span class="muted">—</span>
+                        }
+                    </div>
+                </div>
+            </div>
+
             @if (!string.IsNullOrWhiteSpace(run.PlaybookSnapshot))
             {
                 <details>
@@ -52,40 +92,20 @@ else
             }
             @if (Model.SharedGroups.Count > 0)
             {
-                <p class="muted">
+                <p class="muted small">
                     Shared with:
                     @foreach (var group in Model.SharedGroups)
                     {
-                        <span class="badge">@group</span>
+                        <span class="badge badge-plain">@group</span>
                     }
                 </p>
             }
-        </div>
-        <div>
-            @if (Model.CanCancel)
-            {
-                <form method="post" asp-page-handler="Cancel" asp-route-id="@run.Id">
-                    <button class="btn btn-quiet" type="submit">Cancel run</button>
-                </form>
-            }
-            <a class="btn btn-quiet" asp-page="/Index">Back to workspace</a>
-        </div>
-    </section>
-
-    <section class="card">
-        <h2>Goal</h2>
-        <p>@run.Goal</p>
-
-        @if (!string.IsNullOrWhiteSpace(run.Answer))
-        {
-            <h2>Answer</h2>
-            <p>@run.Answer</p>
-        }
+        </section>
 
         @if (!string.IsNullOrWhiteSpace(run.FailureReason))
         {
             <div class="alert alert-error" role="alert">
-                The run stopped: <strong>@run.FailureReason</strong>
+                <span class="alert-title">The run stopped: @run.FailureReason</span>
                 @if (Model.HasUnknownOutcome)
                 {
                     <p>An approved action has an <strong>outcome unknown</strong>. The approval was consumed and no automatic retry was performed. An operator or human decision is required before any new write.</p>
@@ -96,208 +116,260 @@ else
                 }
             </div>
         }
-    </section>
 
-    @if (Model.HasUnknownOutcome)
-    {
-        <section class="card" id="outcome-unknown" role="alert">
-            <h2>Outcome unknown</h2>
-            <p>
-                At least one approved action was dispatched, but the system could not confirm whether the downstream
-                change took effect. The approval was consumed and the write was not retried automatically. Verify the
-                target state before an operator or human starts a new write.
-            </p>
-            @foreach (var action in Model.UnknownActions)
-            {
-                <div class="card card-muted">
-                    <p><strong>@action.ToolName</strong> · operation <code>@action.OperationId</code></p>
-                    <p class="muted">
-                        Approval <code>@action.ApprovalId</code> · dispatch started
-                        @(action.DispatchStartedAt?.ToString("u") ?? "unknown")
-                    </p>
-                    <p>Returned result: @action.ResultSummary</p>
-                    @if (action.Reconciliation is { } reconciliation)
-                    {
-                        <div class="evidence">
-                            <div class="evidence-title">
-                                Reconciliation evidence · @reconciliation.Source · observed
-                                @reconciliation.ObservedAt.ToString("u")
-                            </div>
-                            <p>@reconciliation.Summary</p>
-                            @if (reconciliation.RequestedStateObserved is not null)
-                            {
-                                <p>
-                                    Requested desired state observed:
-                                    <strong>@(reconciliation.RequestedStateObserved.Value ? "yes" : "no")</strong>.
-                                    Observed desired replicas:
-                                    @(reconciliation.DesiredReplicas?.ToString() ?? "unknown"); ready replicas:
-                                    @(reconciliation.ReadyReplicas?.ToString() ?? "unknown") (ready state is separate).
-                                    A matching target state after an ambiguous result does not prove the original call succeeded.
-                                </p>
-                            }
-                        </div>
-                    }
-                    else
-                    {
-                        <p class="muted">No reconciliation evidence was recorded. The outcome remains unknown.</p>
-                    }
-                </div>
-            }
-        </section>
-    }
-
-    @if (Model.Actions.Count > 0)
-    {
-        <section class="card" id="action-records">
-            <h2>Privileged action records</h2>
-            @foreach (var action in Model.Actions)
-            {
-                <div class="card card-muted action-record">
-                    <p>
-                        <strong>@action.ToolName</strong>
-                        <span class="badge @(action.State == "OutcomeUnknown" ? "badge-danger" : "badge-ok")">
-                            @RunModel.ActionStateLabel(action.State)
-                        </span>
-                    </p>
-                    <p class="muted">
-                        Approval <code>@action.ApprovalId</code> · operation <code>@action.OperationId</code> ·
-                        created @action.CreatedAt.ToString("u") · dispatch started
-                        @(action.DispatchStartedAt?.ToString("u") ?? "not started") · completed
-                        @(action.CompletedAt?.ToString("u") ?? "not completed")
-                    </p>
-                    @if (!string.IsNullOrWhiteSpace(action.ResultSummary))
-                    {
-                        <p>Result: @action.ResultSummary</p>
-                    }
-                    @if (action.Reconciliation is { } evidence)
-                    {
-                        <div class="evidence">
-                            <div class="evidence-title">
-                                Reconciliation · @evidence.Source · @evidence.ObservedAt.ToString("u")
-                            </div>
-                            <p>@evidence.Summary</p>
-                            @if (evidence.RequestedStateObserved is not null)
-                            {
-                                <p class="muted">
-                                    Requested desired state observed: @(evidence.RequestedStateObserved.Value ? "yes" : "no") ·
-                                    desired @(evidence.DesiredReplicas?.ToString() ?? "unknown") ·
-                                    ready @(evidence.ReadyReplicas?.ToString() ?? "unknown") (separate from desired)
-                                </p>
-                            }
-                        </div>
-                    }
-                </div>
-            }
-        </section>
-    }
-
-    @if (Model.IsOwner)
-    {
-        <section class="card">
-            <h2>Team sharing</h2>
-            <p class="muted">
-                Share this run read-only with a team you belong to. Team members can read the full
-                transcript, including the goal, recorded tool observations, runbook passages and
-                incident context the agent saw. Observations are shown as recorded and are not
-                re-filtered against the viewer's document grants, so share only with a team that may
-                read that material. They cannot cancel the run, change sharing or decide approvals.
-            </p>
-            @if (Model.MyGroups.Count == 0)
-            {
-                <p class="muted">You are not in a team, so there is no team to share with.</p>
-            }
-            else
-            {
-                <form method="post" asp-page-handler="Share" asp-route-id="@run.Id">
-                    @foreach (var group in Model.MyGroups)
-                    {
-                        <label class="inline-form">
-                            <input type="checkbox" name="groups" value="@group"
-                                   checked="@Model.SharedGroups.Contains(group)" />
-                            @group
-                        </label>
-                    }
-                    <button class="btn btn-quiet" type="submit">Save sharing</button>
-                </form>
-            }
-        </section>
-    }
-
-    @if (Model.PendingApprovals.Count > 0)
-    {
-        <section class="card">
-            <h2>Approval required</h2>
-            <p class="muted">
-                A privileged tool call is blocked until a second person decides. The approved
-                arguments are exactly the ones recorded here.
-            </p>
-            @foreach (var approval in Model.PendingApprovals)
-            {
-                <div class="card card-muted">
-                    <p>
-                        <strong>@approval.ToolName</strong> requested by
-                        @ActorDisplay.Label(approval.RequestedBy, approval.RequestedByDisplayName)
-                        <span class="identity-id">(<code title="@approval.RequestedBy">@approval.RequestedBy</code>)</span>
-                        at @approval.CreatedAt.ToString("u")
-                    </p>
-                    <pre>@approval.Arguments</pre>
-                    @if (Model.IsAdministrator)
-                    {
-                        <form method="post" asp-page-handler="Decide" asp-route-id="@run.Id"
-                              asp-route-approvalId="@approval.Id">
-                            <input type="text" name="comment" maxlength="1024" placeholder="Reason (optional)" />
-                            <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
-                            <button class="btn btn-quiet" type="submit" name="decision" value="reject">Reject</button>
-                        </form>
-                    }
-                    else
-                    {
-                        <p class="muted">An administrator must decide this request.</p>
-                    }
-                </div>
-            }
-        </section>
-    }
-
-    <section class="card">
-        <h2>Steps</h2>
-        @if (Model.Detail!.Steps.Count == 0)
+        @if (Model.HasUnknownOutcome)
         {
-            <p class="muted">No steps recorded yet.</p>
-        }
-        else
-        {
-            <div class="table-wrap">
-                <table id="steps">
-                    <thead>
-                        <tr>
-                            <th>#</th>
-                            <th>Step</th>
-                            <th>Detail</th>
-                            <th>When</th>
-                        </tr>
-                    </thead>
-                    <tbody id="steps-body">
-                        @foreach (var step in Model.Detail.Steps)
+            <section class="card outcome-box" id="outcome-unknown" role="alert">
+                <h2>Outcome unknown</h2>
+                <p>
+                    At least one approved action was dispatched, but the system could not confirm whether the downstream
+                    change took effect. The approval was consumed and the write was not retried automatically. Verify the
+                    target state before an operator or human starts a new write.
+                </p>
+                @foreach (var action in Model.UnknownActions)
+                {
+                    <div class="card card-muted">
+                        <div class="action-record-head">
+                            <strong>@action.ToolName</strong>
+                            <span class="@UiStatus.BadgeClass(UiStatus.ActionTone(action.State))">@UiStatus.ActionLabel(action.State)</span>
+                        </div>
+                        <p class="meta-line">Operation <code>@action.OperationId</code> · approval <code>@action.ApprovalId</code> · dispatch started @(action.DispatchStartedAt?.ToString("u") ?? "unknown")</p>
+                        <p>Returned result: @action.ResultSummary</p>
+                        @if (action.Reconciliation is { } reconciliation)
                         {
-                            <tr>
-                                <td>@step.Sequence</td>
-                                <td>
-                                    @step.Kind
-                                    @if (!string.IsNullOrWhiteSpace(step.ToolName))
-                                    {
-                                        <span> · @step.ToolName</span>
-                                    }
-                                </td>
-                                <td><pre>@step.Summary</pre></td>
-                                <td>@step.CreatedAt.ToString("u")</td>
-                            </tr>
+                            <div class="evidence">
+                                <div class="evidence-title">
+                                    Reconciliation evidence · @reconciliation.Source · observed
+                                    @reconciliation.ObservedAt.ToString("u")
+                                </div>
+                                <p>@reconciliation.Summary</p>
+                                @if (reconciliation.RequestedStateObserved is not null)
+                                {
+                                    <p>
+                                        Requested desired state observed:
+                                        <strong>@(reconciliation.RequestedStateObserved.Value ? "yes" : "no")</strong>.
+                                        Observed desired replicas:
+                                        @(reconciliation.DesiredReplicas?.ToString() ?? "unknown"); ready replicas:
+                                        @(reconciliation.ReadyReplicas?.ToString() ?? "unknown") (ready state is separate).
+                                        A matching target state after an ambiguous result does not prove the original call succeeded.
+                                    </p>
+                                }
+                            </div>
                         }
-                    </tbody>
-                </table>
-            </div>
+                        else
+                        {
+                            <p class="muted">No reconciliation evidence was recorded. The outcome remains unknown.</p>
+                        }
+                    </div>
+                }
+            </section>
         }
-    </section>
+
+        @if (!string.IsNullOrWhiteSpace(run.Answer))
+        {
+            <section class="card">
+                <div class="section-heading">
+                    <div>
+                        <h2>Answer</h2>
+                        <p class="section-lead">What the agent concluded from the recorded steps.</p>
+                    </div>
+                </div>
+                <p>@run.Answer</p>
+            </section>
+        }
+
+        @if (Model.PendingApprovals.Count > 0)
+        {
+            <section class="card">
+                <div class="section-heading">
+                    <div>
+                        <h2>Approval required</h2>
+                        <p class="section-lead">
+                            A privileged tool call is blocked until a second person decides. The approved
+                            arguments are exactly the ones recorded here.
+                        </p>
+                    </div>
+                    <span class="badge badge-warn badge-lg">Waiting for a decision</span>
+                </div>
+                @foreach (var approval in Model.PendingApprovals)
+                {
+                    <div class="card card-muted approval-card">
+                        <div class="section-heading">
+                            <div>
+                                <h3 class="approval-tool">@approval.ToolName</h3>
+                                <p class="meta-line">
+                                    Requested by
+                                    @ActorDisplay.Label(approval.RequestedBy, approval.RequestedByDisplayName)
+                                    <span class="identity-id">(<code title="@approval.RequestedBy">@ActorDisplay.ShortId(approval.RequestedBy)</code>)</span>
+                                    at @approval.CreatedAt.ToString("u")
+                                </p>
+                            </div>
+                            <span class="badge badge-warn">Pending</span>
+                        </div>
+                        <div class="approval-section">
+                            <h3>Exact call arguments</h3>
+                            <pre>@approval.Arguments</pre>
+                        </div>
+                        @if (Model.IsAdministrator)
+                        {
+                            <form method="post" asp-page-handler="Decide" asp-route-id="@run.Id"
+                                  asp-route-approvalId="@approval.Id" class="decision-form">
+                                <div class="field">
+                                    <label for="run-comment-@approval.Id">Reason (optional)</label>
+                                    <input id="run-comment-@approval.Id" type="text" name="comment" maxlength="1024"
+                                           placeholder="Reason (optional)" />
+                                </div>
+                                <button class="btn btn-primary" type="submit" name="decision" value="approve">Approve</button>
+                                <button class="btn btn-danger" type="submit" name="decision" value="reject">Reject</button>
+                            </form>
+                        }
+                        else
+                        {
+                            <p class="muted">An administrator must decide this request.</p>
+                        }
+                    </div>
+                }
+            </section>
+        }
+
+        @if (Model.Actions.Count > 0)
+        {
+            <section class="card" id="action-records">
+                <div class="section-heading">
+                    <div>
+                        <h2>Privileged action records</h2>
+                        <p class="section-lead">
+                            Accepted, executed, failed and unknown outcomes are separate states. Only
+                            confirmed success means the downstream change was verified.
+                        </p>
+                    </div>
+                </div>
+                @foreach (var action in Model.Actions)
+                {
+                    <div class="card card-muted action-record">
+                        <div class="action-record-head">
+                            <strong>@action.ToolName</strong>
+                            <span class="@UiStatus.BadgeClass(UiStatus.ActionTone(action.State))">
+                                @UiStatus.ActionLabel(action.State)
+                            </span>
+                        </div>
+                        <p class="meta-line">
+                            Approval <code>@action.ApprovalId</code> · operation <code>@action.OperationId</code> ·
+                            created @action.CreatedAt.ToString("u") · dispatch started
+                            @(action.DispatchStartedAt?.ToString("u") ?? "not started") · completed
+                            @(action.CompletedAt?.ToString("u") ?? "not completed")
+                        </p>
+                        @if (!string.IsNullOrWhiteSpace(action.ResultSummary))
+                        {
+                            <p>Result: @action.ResultSummary</p>
+                        }
+                        @if (action.Reconciliation is { } evidence)
+                        {
+                            <div class="evidence">
+                                <div class="evidence-title">
+                                    Reconciliation · @evidence.Source · @evidence.ObservedAt.ToString("u")
+                                </div>
+                                <p>@evidence.Summary</p>
+                                @if (evidence.RequestedStateObserved is not null)
+                                {
+                                    <p class="muted">
+                                        Requested desired state observed: @(evidence.RequestedStateObserved.Value ? "yes" : "no") ·
+                                        desired @(evidence.DesiredReplicas?.ToString() ?? "unknown") ·
+                                        ready @(evidence.ReadyReplicas?.ToString() ?? "unknown") (separate from desired)
+                                    </p>
+                                }
+                            </div>
+                        }
+                    </div>
+                }
+            </section>
+        }
+
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Timeline</h2>
+                    <p class="section-lead">Plans, tool calls, observations, approvals, guardrails and action outcomes in order.</p>
+                </div>
+            </div>
+            @if (Model.Detail!.Steps.Count == 0)
+            {
+                <div class="empty-state">
+                    <div class="empty-state-title">No steps recorded yet</div>
+                    <p>Steps appear here as the agent works. This page updates while the run is active.</p>
+                </div>
+            }
+            <ol class="timeline" id="steps-body">
+                @foreach (var step in Model.Detail.Steps)
+                {
+                    <li class="timeline-item @UiStatus.StepClass(step.Kind)">
+                        <div class="timeline-marker" aria-hidden="true">@step.Sequence</div>
+                        <div class="timeline-body">
+                            <div class="timeline-head">
+                                <span class="@UiStatus.BadgeClass(UiStatus.StepTone(step.Kind))">@UiStatus.StepLabel(step.Kind)</span>
+                                @if (!string.IsNullOrWhiteSpace(step.ToolName))
+                                {
+                                    <span class="timeline-tool"><code>@step.ToolName</code></span>
+                                }
+                                <span class="timeline-time">@step.CreatedAt.ToString("u")</span>
+                            </div>
+                            <div class="timeline-summary"><pre>@step.Summary</pre></div>
+                        </div>
+                    </li>
+                }
+            </ol>
+        </section>
+
+        @if (Model.IsOwner)
+        {
+            <section class="card">
+                <div class="section-heading">
+                    <div>
+                        <h2>Team sharing</h2>
+                        <p class="section-lead">
+                            Share this run read-only with a team you belong to. You can change or remove
+                            sharing at any time.
+                        </p>
+                    </div>
+                    @if (Model.SharedGroups.Count > 0)
+                    {
+                        <span class="badge badge-info">Shared with @Model.SharedGroups.Count team@(Model.SharedGroups.Count == 1 ? "" : "s")</span>
+                    }
+                </div>
+                <div class="transcript-disclosure">
+                    <strong>Full-transcript disclosure.</strong>
+                    Team members can read the full transcript, including the goal, recorded tool
+                    observations, runbook passages and incident context the agent saw. Observations
+                    are shown as recorded and are not re-filtered against the viewer's document grants,
+                    so share only with a team that may read that material. They cannot cancel the run,
+                    change sharing or decide approvals.
+                </div>
+                @if (Model.MyGroups.Count == 0)
+                {
+                    <div class="empty-state">
+                        <div class="empty-state-title">No team to share with</div>
+                        <p>You are not in a team, so there is no team to share with.</p>
+                    </div>
+                }
+                else
+                {
+                    <form method="post" asp-page-handler="Share" asp-route-id="@run.Id">
+                        <div class="check-list">
+                            @foreach (var group in Model.MyGroups)
+                            {
+                                <label class="check-item">
+                                    <input type="checkbox" name="groups" value="@group"
+                                           checked="@Model.SharedGroups.Contains(group)" />
+                                    @group
+                                </label>
+                            }
+                        </div>
+                        <button class="btn btn-quiet" type="submit">Save sharing</button>
+                    </form>
+                }
+            </section>
+        }
+    </div>
 
     @if (run.Status is "Queued" or "Running" or "WaitingForApproval")
     {

@@ -28,53 +28,62 @@
     <div class="section-heading">
         <div>
             <h2>Shared runs</h2>
-            <p class="muted">
+            <p class="section-lead">
                 Your teams: @(Model.MyGroups.Count == 0 ? "none" : string.Join(", ", Model.MyGroups)).
-                @(string.IsNullOrWhiteSpace(Model.Status) ? "Newest first" : $"Status: {Model.Status}"), @TeamModel.PageSize per page.
+                @(string.IsNullOrWhiteSpace(Model.Status) ? "Newest first" : $"Status: {UiStatus.RunLabel(Model.Status)}"), @TeamModel.PageSize per page.
             </p>
         </div>
+        <span class="badge badge-info">@Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
     </div>
 
     @if (Model.MyGroups.Count == 0)
     {
-        <p class="muted">You are not in a team, so no runs are shared with you.</p>
+        <div class="empty-state">
+            <div class="empty-state-title">No shared runs</div>
+            <p>You are not in a team, so no runs are shared with you.</p>
+        </div>
     }
     else
     {
-        <form method="get" class="inline-form">
-            <label>
-                Status
-                <select name="status">
-                    <option value="">Any</option>
+        <form method="get" class="filter-bar">
+            <div class="field">
+                <label for="team-status">Status</label>
+                <select id="team-status" name="status">
+                    <option value="">Any status</option>
                     @foreach (var status in TeamModel.Statuses)
                     {
                         if (string.Equals(status, Model.Status, StringComparison.OrdinalIgnoreCase))
                         {
-                            <option value="@status" selected>@status</option>
+                            <option value="@status" selected>@UiStatus.RunLabel(status)</option>
                         }
                         else
                         {
-                            <option value="@status">@status</option>
+                            <option value="@status">@UiStatus.RunLabel(status)</option>
                         }
                     }
                 </select>
-            </label>
-            <button class="btn btn-quiet btn-small" type="submit">Filter</button>
-            @if (Model.HasStatus)
-            {
-                <a class="btn btn-quiet btn-small" asp-page="/Team">Clear</a>
-            }
+            </div>
+            <div class="form-actions">
+                <button class="btn btn-quiet" type="submit">Filter</button>
+                @if (Model.HasStatus)
+                {
+                    <a class="btn btn-quiet" asp-page="/Team">Clear</a>
+                }
+            </div>
         </form>
 
         @if (Model.Runs.Count == 0)
         {
-            <p class="muted">
-                @(Model.PageIndex > 1
-                    ? "No runs on this page."
-                    : Model.HasStatus
-                        ? "No shared runs match this status. Clear the filter to see all shared runs."
-                        : "No runs have been shared with your teams yet.")
-            </p>
+            <div class="empty-state">
+                <div class="empty-state-title">No shared runs to show</div>
+                <p>
+                    @(Model.PageIndex > 1
+                        ? "No runs on this page."
+                        : Model.HasStatus
+                            ? "No shared runs match this status. Clear the filter to see all shared runs."
+                            : "No runs have been shared with your teams yet.")
+                </p>
+            </div>
         }
         else
         {
@@ -95,21 +104,25 @@
                         @foreach (var run in Model.Runs)
                         {
                             <tr>
-                                <td>@run.CreatedAt.ToString("u")</td>
+                                <td class="nowrap">@run.CreatedAt.ToString("u")</td>
                                 <td>
                                     <div class="identity-label">@ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)</div>
-                                    <div class="identity-id"><code title="@run.CreatedBy">@run.CreatedBy</code></div>
+                                    <div class="identity-id"><code title="@run.CreatedBy">@ActorDisplay.ShortId(run.CreatedBy)</code></div>
                                 </td>
                                 <td>
-                                    @foreach (var group in run.SharedGroups ?? Array.Empty<string>())
-                                    {
-                                        <span class="badge">@group</span>
-                                    }
+                                    <div class="badge-list">
+                                        @foreach (var group in run.SharedGroups ?? Array.Empty<string>())
+                                        {
+                                            <span class="badge badge-plain">@group</span>
+                                        }
+                                    </div>
                                 </td>
-                                <td>@run.Goal</td>
-                                <td>@run.Status</td>
-                                <td>@run.StepsUsed / @run.MaxSteps</td>
-                                <td><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
+                                <td class="goal-cell">@run.Goal</td>
+                                <td>
+                                    <span class="@UiStatus.BadgeClass(UiStatus.RunTone(run.Status))">@UiStatus.RunLabel(run.Status)</span>
+                                </td>
+                                <td><span class="step-meter">@run.StepsUsed / @run.MaxSteps</span></td>
+                                <td class="table-actions"><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
                             </tr>
                         }
                     </tbody>
@@ -117,7 +130,7 @@
             </div>
         }
 
-        <div class="inline-form">
+        <div class="pager">
             @if (Model.HasNewer)
             {
                 <a class="btn btn-quiet btn-small" asp-page="/Team" asp-route-pageNumber="@(Model.PageIndex - 1)"
@@ -125,7 +138,7 @@
             }
             @if (Model.PageIndex <= Model.PageCount)
             {
-                <span class="muted">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
+                <span class="muted small">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
             }
             @if (Model.HasOlder)
             {

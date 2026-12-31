@@ -4,6 +4,8 @@
     ViewData["Title"] = Model.Playbook is null ? "New playbook" : "Edit playbook";
     var playbook = Model.Playbook;
     var editable = playbook is null || playbook.Status == "Draft";
+    var statusLabel = playbook?.Status ?? "New draft";
+    var statusTone = playbook is null ? UiStatus.ToneWarn : UiStatus.PlaybookTone(playbook.Status);
 }
 
 @if (!string.IsNullOrWhiteSpace(Model.ErrorMessage))
@@ -14,7 +16,10 @@
 <section class="page-heading">
     <div>
         <span class="eyebrow">Administrator · incident playbook</span>
-        <h1>@(playbook is null ? "New playbook draft" : $"{playbook.Name} v{playbook.Version}")</h1>
+        <div class="status-title">
+            <h1>@(playbook is null ? "New playbook draft" : $"{playbook.Name} v{playbook.Version}")</h1>
+            <span class="@UiStatus.BadgeClass(statusTone) badge-lg">@statusLabel</span>
+        </div>
         <p class="muted">
             Playbooks are structured templates. They can only narrow the deployment tool allow-list;
             server-side approval, exact-call binding, execute-once dispatch and tenant isolation stay
@@ -24,179 +29,321 @@
     <a class="btn btn-quiet" asp-page="/Playbooks">Back to playbooks</a>
 </section>
 
-@if (Model.Validation is { } validation)
-{
-    <section class="card">
-        <h2>Validation: @(validation.Valid ? "Passed" : "Blocked")</h2>
-        @if (validation.Errors.Count > 0)
-        {
-            <div class="alert alert-error" role="alert">
-                <ul>
-                    @foreach (var error in validation.Errors)
+<div class="stack">
+    @if (Model.Validation is { } validation)
+    {
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Validation</h2>
+                    <p class="section-lead">Validation output contains no prompt text, secrets or incident data.</p>
+                </div>
+                <span class="@UiStatus.BadgeClass(validation.Valid ? UiStatus.ToneOk : UiStatus.ToneDanger) badge-lg">
+                    @(validation.Valid ? "Passed" : "Blocked")
+                </span>
+            </div>
+            @if (validation.Errors.Count > 0)
+            {
+                <div class="alert alert-error" role="alert">
+                    <span class="alert-title">Fix these issues before publishing</span>
+                    <ul class="validation-list">
+                        @foreach (var error in validation.Errors)
+                        {
+                            <li>@error</li>
+                        }
+                    </ul>
+                </div>
+            }
+            @if (validation.Checks.Count > 0)
+            {
+                <ul class="validation-list">
+                    @foreach (var check in validation.Checks)
                     {
-                        <li>@error</li>
+                        <li>@check</li>
                     }
                 </ul>
-            </div>
-        }
-        @if (validation.Checks.Count > 0)
-        {
-            <ul>
-                @foreach (var check in validation.Checks)
-                {
-                    <li>@check</li>
-                }
-            </ul>
-        }
-        <p class="muted">Validation output contains no prompt text, secrets or incident data.</p>
-    </section>
-}
-
-@if (Model.Preview is { } preview)
-{
-    <section class="card">
-        <h2>Dry-run preview</h2>
-        <p>
-            <span class="badge @(preview.SafeToPublish ? "badge-ok" : "badge-danger")">
-                @(preview.SafeToPublish ? "Safe to publish" : "Blocked")
-            </span>
-            <span class="badge">Writes executed: @(preview.WritesExecuted ? "yes" : "no")</span>
-        </p>
-        <p class="muted">The dry-run validates configuration only and never executes a tool.</p>
-        @if (preview.Errors.Count > 0)
-        {
-            <ul>
-                @foreach (var error in preview.Errors)
-                {
-                    <li>@error</li>
-                }
-            </ul>
-        }
-        <p><strong>Resolved goal:</strong> @preview.ResolvedGoal</p>
-        <p class="muted">
-            Allowed: @string.Join(", ", preview.AllowedTools) ·
-            Forbidden: @string.Join(", ", preview.ForbiddenTools) ·
-            Evidence: @string.Join(", ", preview.RequiredEvidenceSources) ·
-            Approval required: @string.Join(", ", preview.ApprovalRequiredTools) ·
-            Verification: @string.Join(", ", preview.VerificationTools)
-        </p>
-    </section>
-}
-
-@if (playbook is not null && !editable)
-{
-    <section class="card">
-        <h2>Published version (immutable)</h2>
-        <p>
-            <span class="badge @(playbook.Status == "Published" ? "badge-ok" : "badge-danger")">@playbook.Status</span>
-            Published @(playbook.PublishedAt?.ToString("u") ?? "—") by @(playbook.PublishedBy ?? "—").
-            Published versions cannot be edited. Create a new draft version to change the playbook.
-        </p>
-        <p><strong>Service:</strong> <code>@playbook.Service</code></p>
-        <p><strong>Goal template:</strong> @playbook.GoalTemplate</p>
-        <p><strong>Allowed tools:</strong> @string.Join(", ", playbook.AllowedTools)</p>
-        <p><strong>Required evidence:</strong> @string.Join(", ", playbook.RequiredEvidenceSources)</p>
-        <p><strong>Approval expectations:</strong> @string.Join(", ", playbook.ApprovalExpectations.Select(e => $"{e.Tool}={e.Mode}"))</p>
-        <p><strong>Verification steps:</strong></p>
-        <ul>
-            @foreach (var step in playbook.VerificationSteps)
-            {
-                <li><code>@step.Tool</code> — @step.Evidence</li>
             }
-        </ul>
-        @if (!string.IsNullOrWhiteSpace(playbook.ValidationSummary))
-        {
-            <p class="muted">Validation summary: @playbook.ValidationSummary</p>
-        }
-        @if (playbook.Status == "Published")
-        {
-            <div class="inline-form">
-                <form method="post" asp-page-handler="NewVersion" asp-route-id="@playbook.Id" class="inline-form">
-                    <button class="btn btn-primary" type="submit">Create new draft version</button>
-                </form>
-                <form method="post" asp-page-handler="Retire" asp-route-id="@playbook.Id" class="inline-form"
-                      data-confirm="Retire this published playbook? New runs cannot start from it afterwards.">
-                    <button class="btn btn-quiet" type="submit">Retire</button>
-                </form>
-            </div>
-        }
-    </section>
-}
+        </section>
+    }
 
-@if (editable)
-{
-    <section class="card">
-        <h2>Structured template</h2>
-        <p class="muted">
-            The goal template may use the <code>{service}</code> placeholder. Select only tools from
-            the deployment allow-list. Privileged tools always keep human approval; the form records
-            a <code>require_approval</code> expectation for each selected privileged tool.
-        </p>
-        <form method="post">
-            <input type="hidden" asp-for="Id" />
-            <div class="field">
-                <label asp-for="Name">Name</label>
-                <input type="text" asp-for="Name" maxlength="128" required />
+    @if (Model.Preview is { } preview)
+    {
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Dry-run preview</h2>
+                    <p class="section-lead">The dry-run validates configuration only and never executes a tool.</p>
+                </div>
+                <div class="badge-list">
+                    <span class="@UiStatus.BadgeClass(preview.SafeToPublish ? UiStatus.ToneOk : UiStatus.ToneDanger) badge-lg">
+                        @(preview.SafeToPublish ? "Safe to publish" : "Blocked")
+                    </span>
+                    <span class="badge @(preview.WritesExecuted ? "badge-danger" : "")">Writes executed: @(preview.WritesExecuted ? "yes" : "no")</span>
+                </div>
             </div>
-            <div class="field">
-                <label asp-for="Service">Service</label>
-                <input type="text" asp-for="Service" maxlength="128" required placeholder="payments-api" />
-            </div>
-            <div class="field">
-                <label asp-for="GoalTemplate">Goal template</label>
-                <textarea asp-for="GoalTemplate" rows="4" maxlength="2000" required></textarea>
-            </div>
-
-            <h3>Allowed tools</h3>
-            <p class="muted">Only tools marked allowed by the deployment can be selected.</p>
-            <div class="grid grid-3">
-                @foreach (var tool in Model.Tools)
-                {
-                    <label class="inline-form">
-                        <input type="checkbox" name="AllowedTools" value="@tool.Name"
-                               checked="@Model.AllowedTools.Contains(tool.Name, StringComparer.OrdinalIgnoreCase)"
-                               disabled="@(!tool.GloballyAllowed)" />
-                        <code>@tool.Name</code>
-                        @if (tool.RequiresApproval)
-                        {
-                            <span class="badge badge-warn">approval</span>
-                        }
-                        @if (!tool.GloballyAllowed)
-                        {
-                            <span class="badge badge-danger">globally disabled</span>
-                        }
-                    </label>
-                }
-            </div>
-
-            <h3>Required evidence sources</h3>
-            <p class="muted">Read-only allowed tools that must be observed before a privileged action or final answer.</p>
-            @foreach (var tool in Model.Tools.Where(tool => !tool.RequiresApproval && tool.GloballyAllowed))
+            @if (preview.Errors.Count > 0)
             {
-                <label class="inline-form">
-                    <input type="checkbox" name="RequiredEvidenceSources" value="@tool.Name"
-                           checked="@Model.RequiredEvidenceSources.Contains(tool.Name, StringComparer.OrdinalIgnoreCase)" />
-                    <code>@tool.Name</code>
-                </label>
+                <div class="alert alert-error" role="alert">
+                    <span class="alert-title">Dry-run errors</span>
+                    <ul class="validation-list">
+                        @foreach (var error in preview.Errors)
+                        {
+                            <li>@error</li>
+                        }
+                    </ul>
+                </div>
             }
-
-            <h3>Post-action verification steps</h3>
-            <p class="muted">
-                One read-only per line as <code>tool: expected evidence</code>. Required whenever the
-                playbook allows a privileged tool.
-            </p>
-            <textarea asp-for="VerificationStepsText" rows="4" maxlength="2000"
-                      placeholder="get_service_health: Read live service health after the action."></textarea>
-
-            <div class="inline-form" style="margin-top: 1rem;">
-                <button class="btn btn-primary" type="submit" asp-page-handler="Save">Save draft</button>
-                @if (playbook is not null)
-                {
-                    <button class="btn btn-quiet" type="submit" asp-page-handler="Validate">Validate</button>
-                    <button class="btn btn-quiet" type="submit" asp-page-handler="DryRun">Dry-run preview</button>
-                    <button class="btn btn-primary" type="submit" asp-page-handler="Publish">Publish</button>
-                }
+            <div class="meta-label">Resolved goal</div>
+            <p><strong>@preview.ResolvedGoal</strong></p>
+            <div class="playbook-facts">
+                <div>
+                    <div class="fact-label">Allowed tools</div>
+                    <div class="badge-list">
+                        @foreach (var tool in preview.AllowedTools)
+                        {
+                            <span class="badge badge-info badge-plain"><code>@tool</code></span>
+                        }
+                    </div>
+                </div>
+                <div>
+                    <div class="fact-label">Forbidden tools</div>
+                    <div class="badge-list">
+                        @foreach (var tool in preview.ForbiddenTools)
+                        {
+                            <span class="badge badge-danger badge-plain"><code>@tool</code></span>
+                        }
+                    </div>
+                </div>
+                <div>
+                    <div class="fact-label">Required evidence</div>
+                    <div class="badge-list">
+                        @foreach (var source in preview.RequiredEvidenceSources)
+                        {
+                            <span class="badge badge-plain"><code>@source</code></span>
+                        }
+                    </div>
+                </div>
+                <div>
+                    <div class="fact-label">Approval required</div>
+                    <div class="badge-list">
+                        @foreach (var tool in preview.ApprovalRequiredTools)
+                        {
+                            <span class="badge badge-warn badge-plain"><code>@tool</code></span>
+                        }
+                    </div>
+                </div>
+                <div>
+                    <div class="fact-label">Verification tools</div>
+                    <div class="badge-list">
+                        @foreach (var tool in preview.VerificationTools)
+                        {
+                            <span class="badge badge-plain"><code>@tool</code></span>
+                        }
+                    </div>
+                </div>
             </div>
-        </form>
-    </section>
-}
+        </section>
+    }
+
+    @if (playbook is not null && !editable)
+    {
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>@playbook.Status version (immutable)</h2>
+                    <p class="section-lead">
+                        Published @(playbook.PublishedAt?.ToString("u") ?? "—") by @(playbook.PublishedBy ?? "—").
+                        Published versions cannot be edited. Create a new draft version to change the playbook.
+                    </p>
+                </div>
+                <span class="@UiStatus.BadgeClass(UiStatus.PlaybookTone(playbook.Status)) badge-lg">@playbook.Status</span>
+            </div>
+            <div class="table-wrap">
+                <table class="detail-table">
+                    <tbody>
+                        <tr>
+                            <th>Service</th>
+                            <td><code>@playbook.Service</code></td>
+                        </tr>
+                        <tr>
+                            <th>Goal template</th>
+                            <td>@playbook.GoalTemplate</td>
+                        </tr>
+                        <tr>
+                            <th>Allowed tools</th>
+                            <td>
+                                <div class="badge-list">
+                                    @foreach (var tool in playbook.AllowedTools)
+                                    {
+                                        <span class="badge badge-info badge-plain"><code>@tool</code></span>
+                                    }
+                                </div>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Required evidence</th>
+                            <td>
+                                <div class="badge-list">
+                                    @foreach (var source in playbook.RequiredEvidenceSources)
+                                    {
+                                        <span class="badge badge-plain"><code>@source</code></span>
+                                    }
+                                </div>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Approval expectations</th>
+                            <td>
+                                <div class="badge-list">
+                                    @if (playbook.ApprovalExpectations.Count == 0)
+                                    {
+                                        <span class="muted">None</span>
+                                    }
+                                    else
+                                    {
+                                        @foreach (var expectation in playbook.ApprovalExpectations)
+                                        {
+                                            <span class="badge badge-warn badge-plain">@expectation.Tool = @expectation.Mode</span>
+                                        }
+                                    }
+                                </div>
+                            </td>
+                        </tr>
+                        <tr>
+                            <th>Verification steps</th>
+                            <td>
+                                @if (playbook.VerificationSteps.Count == 0)
+                                {
+                                    <span class="muted">None</span>
+                                }
+                                else
+                                {
+                                    <ul class="validation-list">
+                                        @foreach (var step in playbook.VerificationSteps)
+                                        {
+                                            <li><code>@step.Tool</code> — @step.Evidence</li>
+                                        }
+                                    </ul>
+                                }
+                            </td>
+                        </tr>
+                        @if (!string.IsNullOrWhiteSpace(playbook.ValidationSummary))
+                        {
+                            <tr>
+                                <th>Validation summary</th>
+                                <td class="muted">@playbook.ValidationSummary</td>
+                            </tr>
+                        }
+                    </tbody>
+                </table>
+            </div>
+            @if (playbook.Status == "Published")
+            {
+                <div class="form-actions">
+                    <form method="post" asp-page-handler="NewVersion" asp-route-id="@playbook.Id" class="inline-form">
+                        <button class="btn btn-primary" type="submit">Create new draft version</button>
+                    </form>
+                    <form method="post" asp-page-handler="Retire" asp-route-id="@playbook.Id" class="inline-form"
+                          data-confirm="Retire this published playbook? New runs cannot start from it afterwards.">
+                        <button class="btn btn-danger" type="submit">Retire</button>
+                    </form>
+                </div>
+            }
+        </section>
+    }
+
+    @if (editable)
+    {
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Structured template</h2>
+                    <p class="section-lead">
+                        The goal template may use the <code>{service}</code> placeholder. Select only tools from
+                        the deployment allow-list. Privileged tools always keep human approval; the form records
+                        a <code>require_approval</code> expectation for each selected privileged tool.
+                    </p>
+                </div>
+            </div>
+            <form method="post">
+                <input type="hidden" asp-for="Id" />
+                <div class="form-grid">
+                    <div class="field">
+                        <label asp-for="Name">Name</label>
+                        <input type="text" asp-for="Name" maxlength="128" required />
+                    </div>
+                    <div class="field">
+                        <label asp-for="Service">Service</label>
+                        <input type="text" asp-for="Service" maxlength="128" required placeholder="payments-api" />
+                    </div>
+                    <div class="field field-wide">
+                        <label asp-for="GoalTemplate">Goal template</label>
+                        <textarea asp-for="GoalTemplate" rows="4" maxlength="2000" required></textarea>
+                    </div>
+                </div>
+
+                <h3>Allowed tools</h3>
+                <p class="muted small">Only tools marked allowed by the deployment can be selected. Privileged tools keep human approval.</p>
+                <div class="check-grid">
+                    @foreach (var tool in Model.Tools)
+                    {
+                        <label class="check-card">
+                            <input type="checkbox" name="AllowedTools" value="@tool.Name"
+                                   checked="@Model.AllowedTools.Contains(tool.Name, StringComparer.OrdinalIgnoreCase)"
+                                   disabled="@(!tool.GloballyAllowed)" />
+                            <span class="check-card-body">
+                                <code>@tool.Name</code>
+                                @if (tool.RequiresApproval)
+                                {
+                                    <span class="badge badge-warn">approval</span>
+                                }
+                                @if (!tool.GloballyAllowed)
+                                {
+                                    <span class="badge badge-danger">globally disabled</span>
+                                }
+                            </span>
+                        </label>
+                    }
+                </div>
+
+                <div class="subsection">
+                    <h3>Required evidence sources</h3>
+                    <p class="muted small">Read-only allowed tools that must be observed before a privileged action or final answer.</p>
+                    <div class="check-list">
+                        @foreach (var tool in Model.Tools.Where(tool => !tool.RequiresApproval && tool.GloballyAllowed))
+                        {
+                            <label class="check-item">
+                                <input type="checkbox" name="RequiredEvidenceSources" value="@tool.Name"
+                                       checked="@Model.RequiredEvidenceSources.Contains(tool.Name, StringComparer.OrdinalIgnoreCase)" />
+                                <code>@tool.Name</code>
+                            </label>
+                        }
+                    </div>
+                </div>
+
+                <div class="subsection">
+                    <h3>Post-action verification steps</h3>
+                    <p class="muted small">
+                        One read-only per line as <code>tool: expected evidence</code>. Required whenever the
+                        playbook allows a privileged tool.
+                    </p>
+                    <div class="field">
+                        <label asp-for="VerificationStepsText">Verification steps</label>
+                        <textarea asp-for="VerificationStepsText" rows="4" maxlength="2000"
+                                  placeholder="get_service_health: Read live service health after the action."></textarea>
+                    </div>
+                </div>
+
+                <div class="form-actions">
+                    <button class="btn btn-quiet" type="submit" asp-page-handler="Save">Save draft</button>
+                    @if (playbook is not null)
+                    {
+                        <button class="btn btn-quiet" type="submit" asp-page-handler="Validate">Validate</button>
+                        <button class="btn btn-quiet" type="submit" asp-page-handler="DryRun">Dry-run preview</button>
+                        <button class="btn btn-primary" type="submit" asp-page-handler="Publish">Publish</button>
+                    }
+                </div>
+            </form>
+        </section>
+    }
+</div>

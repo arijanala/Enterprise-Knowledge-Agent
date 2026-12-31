@@ -21,7 +21,7 @@
     </div>
     @if (Model.IsAdministrator)
     {
-        <div class="inline-form">
+        <div class="page-heading-actions">
             <a class="btn btn-quiet" asp-page="/PlaybookEdit">New playbook draft</a>
             <form method="post" asp-page-handler="Starter" class="inline-form">
                 <button class="btn btn-quiet" type="submit">New starter draft</button>
@@ -30,85 +30,142 @@
     }
 </section>
 
-<section class="card">
-    <h2>Published playbooks</h2>
-    @if (Model.Published.Count == 0)
-    {
-        <p class="muted">No playbook is published in this tenant yet.</p>
-    }
-    else
-    {
-        @foreach (var playbook in Model.Published)
-        {
-            <div class="card card-muted">
-                <div class="section-heading">
-                    <div>
-                        <h3>@playbook.Name <span class="badge">v@(playbook.Version)</span></h3>
-                        <p class="muted">Service <code>@playbook.Service</code> · published @(playbook.PublishedAt?.ToString("u") ?? "—")</p>
-                    </div>
-                    <form method="post" asp-page-handler="Start" asp-route-id="@playbook.Id" class="inline-form">
-                        <button class="btn btn-primary" type="submit">Start run</button>
-                    </form>
-                </div>
-                <p>@playbook.GoalTemplate</p>
-                <p class="muted">
-                    Allowed tools: @string.Join(", ", playbook.AllowedTools) ·
-                    evidence: @string.Join(", ", playbook.RequiredEvidenceSources) ·
-                    verification: @string.Join(", ", playbook.VerificationSteps.Select(step => step.Tool))
-                </p>
-                @if (playbook.ApprovalExpectations.Count > 0)
-                {
-                    <p class="muted">
-                        Approval expectations:
-                        @string.Join(", ", playbook.ApprovalExpectations.Select(expectation => $"{expectation.Tool}={expectation.Mode}"))
-                    </p>
-                }
-            </div>
-        }
-    }
-</section>
-
-@if (Model.IsAdministrator)
-{
+<div class="stack">
     <section class="card">
-        <h2>All playbook versions</h2>
-        @if (Model.All.Count == 0)
+        <div class="section-heading">
+            <div>
+                <h2>Published playbooks</h2>
+                <p class="section-lead">Choose a template to start a bounded incident run. The run snapshots this exact version.</p>
+            </div>
+            <span class="badge badge-ok">@Model.Published.Count published</span>
+        </div>
+
+        @if (Model.Published.Count == 0)
         {
-            <p class="muted">No drafts or published playbooks yet. Create a draft or start from the starter template.</p>
+            <div class="empty-state">
+                <div class="empty-state-title">No published playbooks yet</div>
+                <p>No playbook is published in this tenant yet. Start a run from the workspace, or ask an administrator to publish one.</p>
+            </div>
         }
         else
         {
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Name</th>
-                            <th>Version</th>
-                            <th>Service</th>
-                            <th>Status</th>
-                            <th>Updated</th>
-                            <th></th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        @foreach (var playbook in Model.All)
-                        {
-                            <tr>
-                                <td>@playbook.Name</td>
-                                <td>v@(playbook.Version)</td>
-                                <td>@playbook.Service</td>
-                                <td>
-                                    <span class="badge @(playbook.Status == "Published" ? "badge-ok" : playbook.Status == "Retired" ? "badge-danger" : "badge-warn")">
-                                        @playbook.Status
-                                    </span>
-                                </td>
-                                <td>@playbook.UpdatedAt.ToString("u")</td>
-                                <td><a asp-page="/PlaybookEdit" asp-route-id="@playbook.Id">Open →</a></td>
-                            </tr>
-                        }
-                    </tbody>
-                </table>
-            </div>
+            @foreach (var playbook in Model.Published)
+            {
+                <div class="playbook-card">
+                    <div class="section-heading">
+                        <div>
+                            <h3>
+                                @playbook.Name
+                                <span class="badge badge-ok badge-plain">v@(playbook.Version)</span>
+                            </h3>
+                            <p class="meta-line">
+                                Service <code>@playbook.Service</code> · published @(playbook.PublishedAt?.ToString("u") ?? "—")
+                            </p>
+                        </div>
+                        <form method="post" asp-page-handler="Start" asp-route-id="@playbook.Id" class="inline-form">
+                            <button class="btn btn-primary" type="submit">Start run</button>
+                        </form>
+                    </div>
+                    <p>@playbook.GoalTemplate</p>
+                    <div class="playbook-facts">
+                        <div>
+                            <div class="fact-label">Allowed tools</div>
+                            <div class="badge-list">
+                                @foreach (var tool in playbook.AllowedTools)
+                                {
+                                    <span class="badge badge-info badge-plain"><code>@tool</code></span>
+                                }
+                            </div>
+                        </div>
+                        <div>
+                            <div class="fact-label">Required evidence</div>
+                            <div class="badge-list">
+                                @foreach (var source in playbook.RequiredEvidenceSources)
+                                {
+                                    <span class="badge badge-plain"><code>@source</code></span>
+                                }
+                            </div>
+                        </div>
+                        <div>
+                            <div class="fact-label">Verification steps</div>
+                            <div class="badge-list">
+                                @foreach (var step in playbook.VerificationSteps)
+                                {
+                                    <span class="badge badge-plain"><code>@step.Tool</code></span>
+                                }
+                            </div>
+                        </div>
+                        <div>
+                            <div class="fact-label">Approval expectations</div>
+                            <div class="badge-list">
+                                @if (playbook.ApprovalExpectations.Count == 0)
+                                {
+                                    <span class="muted small">None</span>
+                                }
+                                else
+                                {
+                                    @foreach (var expectation in playbook.ApprovalExpectations)
+                                    {
+                                        <span class="badge badge-warn badge-plain">@expectation.Tool = @expectation.Mode</span>
+                                    }
+                                }
+                            </div>
+                        </div>
+                    </div>
+                </div>
+            }
         }
     </section>
-}
+
+    @if (Model.IsAdministrator)
+    {
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>All playbook versions</h2>
+                    <p class="section-lead">Drafts, published versions and retired versions. Published versions are immutable.</p>
+                </div>
+                <a class="btn btn-quiet" asp-page="/PlaybookEdit">New draft</a>
+            </div>
+            @if (Model.All.Count == 0)
+            {
+                <div class="empty-state">
+                    <div class="empty-state-title">No playbook versions yet</div>
+                    <p>Create a draft or start from the starter template to see versions here.</p>
+                </div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>Name</th>
+                                <th>Version</th>
+                                <th>Service</th>
+                                <th>Status</th>
+                                <th>Updated</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                            @foreach (var playbook in Model.All)
+                            {
+                                <tr>
+                                    <td>@playbook.Name</td>
+                                    <td><span class="badge badge-plain">v@(playbook.Version)</span></td>
+                                    <td><code>@playbook.Service</code></td>
+                                    <td>
+                                        <span class="@UiStatus.BadgeClass(UiStatus.PlaybookTone(playbook.Status))">@playbook.Status</span>
+                                    </td>
+                                    <td>@playbook.UpdatedAt.ToString("u")</td>
+                                    <td class="table-actions"><a asp-page="/PlaybookEdit" asp-route-id="@playbook.Id">Open →</a></td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
+        </section>
+    }
+</div>

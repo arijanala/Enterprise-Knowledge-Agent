@@ -4,6 +4,14 @@
     var isAdmin = User.IsInRole("administrator");
     var tenant = User.FindFirst("tenant_id")?.Value;
     var displayName = User.FindFirst("name")?.Value ?? User.Identity?.Name ?? "Signed in";
+    var currentPage = ViewContext.RouteData.Values["page"] as string ?? "";
+    string NavClass(string page) => string.Equals(currentPage, page, StringComparison.OrdinalIgnoreCase)
+        ? "nav-link is-active" : "nav-link";
+    string? CurrentPage(string page) => string.Equals(currentPage, page, StringComparison.OrdinalIgnoreCase)
+        ? "page" : null;
+    var adminPages = new[] { "/Approvals", "/Documents", "/PlaybookEdit", "/ModelSettings", "/Audit" };
+    var inAdmin = adminPages.Any(page => string.Equals(currentPage, page, StringComparison.OrdinalIgnoreCase));
+    var adminNavClass = inAdmin ? "nav-link is-active" : "nav-link";
 }
 <!DOCTYPE html>
 <html lang="en">
@@ -11,39 +19,41 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>@ViewData["Title"] · KnowledgeAgent</title>
+    <link rel="icon" href="~/favicon.svg" type="image/svg+xml" />
     <link rel="stylesheet" href="~/css/site.css" asp-append-version="true" />
 </head>
 <body>
+    <a class="skip-link" href="#main">Skip to content</a>
     <header class="topbar">
         <div class="topbar-inner">
             <a class="brand" asp-page="/Index" aria-label="KnowledgeAgent home">
-                <span class="brand-mark" aria-hidden="true">K</span>
+                <span class="brand-mark" aria-hidden="true">KA</span>
                 <span class="brand-text">KnowledgeAgent</span>
             </a>
 
             @if (signedIn)
             {
                 <nav class="nav" aria-label="Main navigation">
-                    <a asp-page="/Index" class="nav-link">Workspace</a>
-                    <a asp-page="/Team" class="nav-link">Team</a>
-                    <a asp-page="/Incidents" class="nav-link">Incidents</a>
-                    <a asp-page="/Services" class="nav-link">Services</a>
-                    <a asp-page="/Playbooks" class="nav-link">Playbooks</a>
+                    <a asp-page="/Index" class="@NavClass("/Index")" aria-current="@CurrentPage("/Index")">Workspace</a>
+                    <a asp-page="/Team" class="@NavClass("/Team")" aria-current="@CurrentPage("/Team")">Team</a>
+                    <a asp-page="/Incidents" class="@NavClass("/Incidents")" aria-current="@CurrentPage("/Incidents")">Incidents</a>
+                    <a asp-page="/Services" class="@NavClass("/Services")" aria-current="@CurrentPage("/Services")">Services</a>
+                    <a asp-page="/Playbooks" class="@NavClass("/Playbooks")" aria-current="@CurrentPage("/Playbooks")">Playbooks</a>
                     @if (isAdmin)
                     {
                         @* A disclosure rather than a scripted menu: no JavaScript needed to open it. *@
                         <details class="nav-group" data-nav-group>
-                            <summary class="nav-link">Administration</summary>
+                            <summary class="@adminNavClass">Administration</summary>
                             <div class="nav-group-menu">
-                                <a asp-page="/Approvals" class="nav-link">Approvals</a>
-                                <a asp-page="/Documents" class="nav-link">Documents</a>
-                                <a asp-page="/PlaybookEdit" class="nav-link">Playbook editor</a>
-                                <a asp-page="/ModelSettings" class="nav-link">Model settings</a>
-                                <a asp-page="/Audit" class="nav-link">Audit</a>
+                                <a asp-page="/Approvals" class="@NavClass("/Approvals")" aria-current="@CurrentPage("/Approvals")">Approvals</a>
+                                <a asp-page="/Documents" class="@NavClass("/Documents")" aria-current="@CurrentPage("/Documents")">Documents</a>
+                                <a asp-page="/PlaybookEdit" class="@NavClass("/PlaybookEdit")" aria-current="@CurrentPage("/PlaybookEdit")">Playbook editor</a>
+                                <a asp-page="/ModelSettings" class="@NavClass("/ModelSettings")" aria-current="@CurrentPage("/ModelSettings")">Model settings</a>
+                                <a asp-page="/Audit" class="@NavClass("/Audit")" aria-current="@CurrentPage("/Audit")">Audit</a>
                             </div>
                         </details>
                     }
-                    <a asp-page="/Account" class="nav-link">Session</a>
+                    <a asp-page="/Account" class="@NavClass("/Account")" aria-current="@CurrentPage("/Account")">Session</a>
                 </nav>
             }
 
@@ -71,7 +81,7 @@
         </div>
     </header>
 
-    <main class="container">
+    <main class="container" id="main">
         @if (TempData["Message"] is string message)
         {
             <div class="alert alert-success" role="status">@message</div>

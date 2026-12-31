@@ -35,45 +35,54 @@
 @if (Model.Result is not null)
 {
     <section class="card">
-        <div class="page-heading">
+        <div class="section-heading">
             <div>
                 <h2>@(Model.Status is "resolved" ? "Resolved" : Model.Status is "all" ? "All" : "Open") tickets</h2>
-                <p class="muted">
-                    <span class="badge @(Model.IsExternal ? "badge-tenant" : "badge-ok")">Source: @Model.SourceLabel</span>
-                    <span class="badge @(Model.IsUnavailable ? "badge-danger" : Model.IsUnsupported ? "badge-warn" : "badge-ok")">@Model.AvailabilityLabel</span>
+                <p class="section-lead">
+                    @Model.Tickets.Count ticket(s) matching the filters, newest first.
                 </p>
-                <p class="muted">@Model.Tickets.Count ticket(s) matching the filters, newest first.</p>
+                <div class="badge-list mt-2">
+                    <span class="badge badge-tenant badge-plain">Source: @Model.SourceLabel</span>
+                    <span class="@UiStatus.BadgeClass(UiStatus.IncidentAvailabilityTone(Model.Result.Status))">@Model.AvailabilityLabel</span>
+                </div>
             </div>
-            <form method="get" class="inline-form">
-                <input type="search" name="service" value="@Model.Service" maxlength="128"
+        </div>
+
+        <form method="get" class="filter-bar">
+            <div class="field field-search">
+                <label for="incident-service">Service</label>
+                <input id="incident-service" type="search" name="service" value="@Model.Service" maxlength="128"
                        placeholder="Filter by service" />
-                <label>
-                    Status
-                    <select name="status">
-                        @foreach (var status in IncidentsModel.Statuses)
+            </div>
+            <div class="field">
+                <label for="incident-status">Status</label>
+                <select id="incident-status" name="status">
+                    @foreach (var status in IncidentsModel.Statuses)
+                    {
+                        if (status == Model.Status)
                         {
-                            if (status == Model.Status)
-                            {
-                                <option value="@status" selected>@status</option>
-                            }
-                            else
-                            {
-                                <option value="@status">@status</option>
-                            }
+                            <option value="@status" selected>@status</option>
                         }
-                    </select>
-                </label>
+                        else
+                        {
+                            <option value="@status">@status</option>
+                        }
+                    }
+                </select>
+            </div>
+            <div class="form-actions">
                 <button class="btn btn-quiet" type="submit">Filter</button>
                 @if (!string.IsNullOrWhiteSpace(Model.Service))
                 {
                     <a class="btn btn-quiet" asp-page="/Incidents" asp-route-status="@Model.Status">Clear service</a>
                 }
-            </form>
-        </div>
+            </div>
+        </form>
 
         @if (Model.IsUnavailable)
         {
             <div class="alert alert-error" role="alert">
+                <span class="alert-title">Ticketing unavailable</span>
                 @(Model.Result.Message ?? "The external ticketing system is unavailable.")
             </div>
         }
@@ -83,25 +92,28 @@
         }
         else if (Model.Tickets.Count == 0)
         {
-            <p class="muted">
-                @if (Model.IsExternal)
-                {
-                    @(string.IsNullOrWhiteSpace(Model.Service)
-                        ? "No open incidents in the external ticketing system."
-                        : "No open incidents in the external ticketing system for that service.")
-                }
-                else
-                {
-                    @(Model.Status switch
+            <div class="empty-state">
+                <div class="empty-state-title">No incidents to show</div>
+                <p>
+                    @if (Model.IsExternal)
                     {
-                        "resolved" => "No incidents have been resolved yet.",
-                        "all" => "No incident tickets have been opened in this tenant.",
-                        _ => string.IsNullOrWhiteSpace(Model.Service)
-                            ? "No open incidents. Ask the agent to open one when you find a problem."
-                            : "No open incidents for that service."
-                    })
-                }
-            </p>
+                        @(string.IsNullOrWhiteSpace(Model.Service)
+                            ? "No open incidents in the external ticketing system."
+                            : "No open incidents in the external ticketing system for that service.")
+                    }
+                    else
+                    {
+                        @(Model.Status switch
+                        {
+                            "resolved" => "No incidents have been resolved yet.",
+                            "all" => "No incident tickets have been opened in this tenant.",
+                            _ => string.IsNullOrWhiteSpace(Model.Service)
+                                ? "No open incidents. Ask the agent to open one when you find a problem."
+                                : "No open incidents for that service."
+                        })
+                    }
+                </p>
+            </div>
         }
         else
         {
@@ -133,10 +145,10 @@
                         @foreach (var ticket in Model.Tickets)
                         {
                             <tr>
-                                <td><code>@ticket.Reference</code></td>
-                                <td>@ticket.Service</td>
+                                <td class="nowrap"><code>@ticket.Reference</code></td>
+                                <td class="nowrap"><code>@ticket.Service</code></td>
                                 <td>
-                                    <span class="badge @(ticket.Severity is "SEV-1" or "SEV-2" ? "badge-danger" : "")">@ticket.Severity</span>
+                                    <span class="@UiStatus.BadgeClass(UiStatus.SeverityTone(ticket.Severity))">@ticket.Severity</span>
                                 </td>
                                 <td>@ticket.Summary</td>
                                 @if (!Model.IsExternal)
@@ -149,12 +161,14 @@
                                         else
                                         {
                                             <div class="identity-label">@ActorDisplay.Label(ticket.CreatedBy, ticket.CreatedByDisplayName)</div>
-                                            <div class="identity-id"><code title="@ticket.CreatedBy">@ticket.CreatedBy</code></div>
+                                            <div class="identity-id"><code title="@ticket.CreatedBy">@ActorDisplay.ShortId(ticket.CreatedBy)</code></div>
                                         }
                                     </td>
                                 }
-                                <td>@(ticket.CreatedAt is null ? "—" : ticket.CreatedAt.Value.ToString("u"))</td>
-                                <td><span class="badge @(ticket.Status == "resolved" ? "badge-ok" : "")">@ticket.Status</span></td>
+                                <td class="nowrap">@(ticket.CreatedAt is null ? "—" : ticket.CreatedAt.Value.ToString("u"))</td>
+                                <td>
+                                    <span class="@UiStatus.BadgeClass(UiStatus.TicketTone(ticket.Status))">@ticket.Status</span>
+                                </td>
                                 @if (!Model.IsExternal)
                                 {
                                     <td>
@@ -171,21 +185,21 @@
                                             else
                                             {
                                                 <div class="identity-label">@ActorDisplay.Label(ticket.ResolvedBy, ticket.ResolvedByDisplayName)</div>
-                                                <div class="identity-id"><code title="@ticket.ResolvedBy">@ticket.ResolvedBy</code></div>
+                                                <div class="identity-id"><code title="@ticket.ResolvedBy">@ActorDisplay.ShortId(ticket.ResolvedBy)</code></div>
                                             }
-                                            <div class="muted">@ticket.ResolvedAt.Value.ToString("u")</div>
+                                            <div class="muted small nowrap">@ticket.ResolvedAt.Value.ToString("u")</div>
                                         }
                                     </td>
                                 }
                                 @if (Model.IsAdministrator && !Model.IsExternal)
                                 {
-                                    <td>
+                                    <td class="table-actions">
                                         @if (ticket.CanResolve && ticket.Id is Guid ticketId)
                                         {
                                             <form method="post" asp-page-handler="Resolve" asp-route-id="@ticketId"
                                                   asp-route-service="@Model.Service" asp-route-status="@Model.Status"
                                                   data-confirm="Resolve this incident and remove it from the open queue?">
-                                                <button class="btn btn-quiet btn-small" type="submit">Resolve</button>
+                                                <button class="btn btn-danger btn-small" type="submit">Resolve</button>
                                             </form>
                                         }
                                     </td>

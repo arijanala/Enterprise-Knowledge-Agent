@@ -23,15 +23,15 @@
     <section class="grid grid-3">
         <article class="card">
             <h2>Plan, then act</h2>
-            <p>The agent picks a tool per step, observes the result and stops when its budget is spent.</p>
+            <p class="muted">The agent picks a tool per step, observes the result and stops when its budget is spent.</p>
         </article>
         <article class="card">
             <h2>Read only what you may read</h2>
-            <p>Retrieval rechecks PostgreSQL grants before a passage ever reaches the model.</p>
+            <p class="muted">Retrieval rechecks PostgreSQL grants before a passage ever reaches the model.</p>
         </article>
         <article class="card">
             <h2>Approve what changes</h2>
-            <p>Side-effecting tools block until a second person approves or rejects the call.</p>
+            <p class="muted">Side-effecting tools block until a second person approves or rejects the call.</p>
         </article>
     </section>
 
@@ -39,7 +39,7 @@
         <div class="section-heading">
             <div>
                 <h2>Demo accounts</h2>
-                <p class="muted">The local Keycloak realm ships with these development-only users.</p>
+                <p class="section-lead">The local Keycloak realm ships with these development-only users.</p>
             </div>
         </div>
         <div class="table-wrap">
@@ -57,28 +57,28 @@
                     <tr>
                         <td><code>alice</code></td>
                         <td><code>alice</code></td>
-                        <td>employee</td>
+                        <td><span class="badge">employee</span></td>
                         <td>engineering</td>
                         <td>Starts runs, reads engineering runbooks</td>
                     </tr>
                     <tr>
                         <td><code>bob</code></td>
                         <td><code>bob</code></td>
-                        <td>employee</td>
+                        <td><span class="badge">employee</span></td>
                         <td>hr</td>
                         <td>Cannot read engineering runbooks</td>
                     </tr>
                     <tr>
                         <td><code>admin</code></td>
                         <td><code>admin</code></td>
-                        <td>administrator</td>
+                        <td><span class="badge badge-admin badge-plain">administrator</span></td>
                         <td>—</td>
                         <td>Approves privileged tool calls</td>
                     </tr>
                     <tr>
                         <td><code>tenant-b-alice</code></td>
                         <td><code>alice</code></td>
-                        <td>employee</td>
+                        <td><span class="badge">employee</span></td>
                         <td>engineering</td>
                         <td>Tenant B isolation check</td>
                     </tr>
@@ -96,131 +96,176 @@ else
 
     <section class="page-heading">
         <div>
-            <span class="eyebrow">Signed in</span>
-            <h1>Agent workspace</h1>
+            <span class="eyebrow">Workspace</span>
+            <h1>Start an investigation or track a run</h1>
             <p class="muted">
                 Tenant <strong>@User.FindFirst("tenant_id")?.Value</strong> ·
                 roles <strong>@(string.Join(", ", User.FindAll("roles").Select(claim => claim.Value)))</strong>
             </p>
         </div>
-        <div class="inline-form">
-            <a class="btn btn-quiet" asp-page="/Team">Team workspace</a>
+        <div class="page-heading-actions">
             @if (Model.IsAdministrator)
             {
                 <a class="btn btn-quiet" asp-page="/Approvals">Approval inbox</a>
             }
+            <a class="btn btn-quiet" asp-page="/Team">Team workspace</a>
         </div>
     </section>
 
-    <section class="card">
-        <h2>Start a run</h2>
-        <p class="muted">
-            Describe the outcome, not the steps. The agent chooses tools, and a privileged action
-            pauses until an administrator approves it.
-        </p>
-        <form method="post">
-            <textarea asp-for="Goal" rows="3" required minlength="5" maxlength="2000"
-                      placeholder="payments-api is returning 503s. What should I check, and open a ticket."></textarea>
-            <button class="btn btn-primary" type="submit">Run agent</button>
-        </form>
-    </section>
-
-    <section class="card">
-        <div class="section-heading">
-            <div>
-                <h2>Recent runs</h2>
-                <p class="muted">
-                    @(Model.IsAdministrator ? "Every run in this tenant" : "Your runs in this tenant"),
-                    newest first, @IndexModel.PageSize per page. The total follows the filters, so it
-                    changes when you narrow them.
-                </p>
+    <div class="stack">
+        <section class="card start-card">
+            <div class="section-heading">
+                <div>
+                    <h2>Start a run</h2>
+                    <p class="section-lead">
+                        Describe the outcome, not the steps. The agent chooses tools, and a privileged action
+                        pauses until an administrator approves it.
+                    </p>
+                </div>
             </div>
-        </div>
+            <form method="post">
+                <div class="field">
+                    <label asp-for="Goal">What should the agent investigate or do?</label>
+                    <textarea asp-for="Goal" rows="3" required minlength="5" maxlength="2000"
+                              placeholder="payments-api is returning 503s. What should I check, and open a ticket."></textarea>
+                </div>
+                <div class="form-actions">
+                    <button class="btn btn-primary" type="submit">Run agent</button>
+                    <span class="field-hint">The run appears below and streams its steps as they happen.</span>
+                </div>
+            </form>
+        </section>
 
-        <form method="get" class="inline-form">
-            <label>
-                Status
-                <select name="status">
-                    <option value="">Any</option>
-                    @foreach (var status in IndexModel.Statuses)
+        <section class="quick-links" aria-label="Common destinations">
+            <a class="quick-link" asp-page="/Incidents">
+                <span class="quick-link-title">Incidents <span aria-hidden="true">→</span></span>
+                <span class="quick-link-text">Open tickets the agent created and their resolution state.</span>
+            </a>
+            <a class="quick-link" asp-page="/Playbooks">
+                <span class="quick-link-title">Playbooks <span aria-hidden="true">→</span></span>
+                <span class="quick-link-text">Start a bounded incident workflow from a published template.</span>
+            </a>
+            <a class="quick-link" asp-page="/Services">
+                <span class="quick-link-title">Services <span aria-hidden="true">→</span></span>
+                <span class="quick-link-text">The service catalog and health the agent reads during a run.</span>
+            </a>
+        </section>
+
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Recent runs</h2>
+                    <p class="section-lead">
+                        @(Model.IsAdministrator ? "Every run in this tenant" : "Your runs in this tenant"),
+                        newest first, @IndexModel.PageSize per page. The total follows the filters, so it
+                        changes when you narrow them.
+                    </p>
+                </div>
+            </div>
+
+            <form method="get" class="filter-bar">
+                <div class="field">
+                    <label for="index-status">Status</label>
+                    <select id="index-status" name="status">
+                        <option value="">Any status</option>
+                        @foreach (var status in IndexModel.Statuses)
+                        {
+                            if (string.Equals(status, Model.Status, StringComparison.OrdinalIgnoreCase))
+                            {
+                                <option value="@status" selected>@UiStatus.RunLabel(status)</option>
+                            }
+                            else
+                            {
+                                <option value="@status">@UiStatus.RunLabel(status)</option>
+                            }
+                        }
+                    </select>
+                </div>
+                <div class="field">
+                    <label for="index-from">From</label>
+                    <input id="index-from" type="date" name="from" value="@Model.From?.ToString("yyyy-MM-dd")" />
+                </div>
+                <div class="field">
+                    <label for="index-to">To</label>
+                    <input id="index-to" type="date" name="to" value="@Model.To?.ToString("yyyy-MM-dd")" />
+                </div>
+                <div class="form-actions">
+                    <button class="btn btn-quiet" type="submit">Filter</button>
+                    @if (Model.HasFilters)
                     {
-                        if (string.Equals(status, Model.Status, StringComparison.OrdinalIgnoreCase))
-                        {
-                            <option value="@status" selected>@status</option>
-                        }
-                        else
-                        {
-                            <option value="@status">@status</option>
-                        }
+                        <a class="btn btn-quiet" asp-page="/Index">Clear</a>
                     }
-                </select>
-            </label>
-            <label>From <input type="date" name="from" value="@Model.From?.ToString("yyyy-MM-dd")" /></label>
-            <label>To <input type="date" name="to" value="@Model.To?.ToString("yyyy-MM-dd")" /></label>
-            <button class="btn btn-quiet btn-small" type="submit">Filter</button>
-            @if (Model.HasFilters)
-            {
-                <a class="btn btn-quiet btn-small" asp-page="/Index">Clear</a>
-            }
-        </form>
+                </div>
+            </form>
 
-        @if (Model.Runs.Count == 0)
-        {
-            <p class="muted">
-                @(Model.PageIndex > 1
-                    ? "No runs on this page."
-                    : Model.HasFilters
-                        ? "No runs match these filters. Clear them to see the newest runs."
-                        : "No runs yet. Start one above.")
-            </p>
-        }
-        else
-        {
-            <div class="table-wrap">
-                <table>
-                    <thead>
-                        <tr>
-                            <th>Started</th>
-                            <th>Goal</th>
-                            <th>Status</th>
-                            <th>Steps</th>
-                            <th></th>
-                        </tr>
-                    </thead>
-                    <tbody>
-                        @foreach (var run in Model.Runs)
-                        {
+            @if (Model.Runs.Count == 0)
+            {
+                <div class="empty-state">
+                    <div class="empty-state-title">No runs to show</div>
+                    <p>
+                        @(Model.PageIndex > 1
+                            ? "No runs on this page."
+                            : Model.HasFilters
+                                ? "No runs match these filters. Clear them to see the newest runs."
+                                : "No runs yet. Start one above to see its timeline and status here.")
+                    </p>
+                </div>
+            }
+            else
+            {
+                <div class="table-wrap">
+                    <table>
+                        <thead>
                             <tr>
-                                <td>@run.CreatedAt.ToString("u")</td>
-                                <td>@run.Goal</td>
-                                <td>@run.Status</td>
-                                <td>@run.StepsUsed / @run.MaxSteps</td>
-                                <td><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
+                                <th>Started</th>
+                                <th>Goal</th>
+                                <th>Status</th>
+                                <th>Steps</th>
+                                <th>Started by</th>
+                                <th></th>
                             </tr>
-                        }
-                    </tbody>
-                </table>
-            </div>
-        }
+                        </thead>
+                        <tbody>
+                            @foreach (var run in Model.Runs)
+                            {
+                                <tr>
+                                    <td class="nowrap">@run.CreatedAt.ToString("u")</td>
+                                    <td class="goal-cell">@run.Goal</td>
+                                    <td>
+                                        <span class="@UiStatus.BadgeClass(UiStatus.RunTone(run.Status))">@UiStatus.RunLabel(run.Status)</span>
+                                    </td>
+                                    <td><span class="step-meter">@run.StepsUsed / @run.MaxSteps</span></td>
+                                    <td>
+                                        <div class="identity-label">@ActorDisplay.Label(run.CreatedBy, run.CreatedByDisplayName)</div>
+                                        <div class="identity-id"><code title="@run.CreatedBy">@ActorDisplay.ShortId(run.CreatedBy)</code></div>
+                                    </td>
+                                    <td class="table-actions"><a asp-page="/Run" asp-route-id="@run.Id">Open timeline →</a></td>
+                                </tr>
+                            }
+                        </tbody>
+                    </table>
+                </div>
+            }
 
-        <div class="inline-form">
-            @if (Model.HasNewer)
-            {
-                <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex - 1)"
-                   asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
-                   asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">← Newer runs</a>
-            }
-            @* A page past the end has no rows, so "Page 9 of 2" would only confuse; the Newer link is the way back. *@
-            @if (Model.PageIndex <= Model.PageCount)
-            {
-                <span class="muted">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
-            }
-            @if (Model.HasOlder)
-            {
-                <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex + 1)"
-                   asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
-                   asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">Older runs →</a>
-            }
-        </div>
-    </section>
+            <div class="pager">
+                @if (Model.HasNewer)
+                {
+                    <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex - 1)"
+                       asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
+                       asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">← Newer runs</a>
+                }
+                @* A page past the end has no rows, so "Page 9 of 2" would only confuse; the Newer link is the way back. *@
+                @if (Model.PageIndex <= Model.PageCount)
+                {
+                    <span class="muted small">Page @Model.PageIndex of @Model.PageCount · @Model.TotalCount run@(Model.TotalCount == 1 ? "" : "s")</span>
+                }
+                @if (Model.HasOlder)
+                {
+                    <a class="btn btn-quiet btn-small" asp-page="/Index" asp-route-pageNumber="@(Model.PageIndex + 1)"
+                       asp-route-status="@Model.Status" asp-route-from="@Model.From?.ToString("yyyy-MM-dd")"
+                       asp-route-to="@Model.To?.ToString("yyyy-MM-dd")">Older runs →</a>
+                }
+            </div>
+        </section>
+    </div>
 }

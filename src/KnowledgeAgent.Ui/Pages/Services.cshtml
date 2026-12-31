@@ -25,13 +25,16 @@
     <div class="section-heading">
         <div>
             <h2>Catalog</h2>
-            <p class="muted">@Model.Services.Count service(s) in this tenant.</p>
+            <p class="section-lead">@Model.Services.Count service(s) in this tenant.</p>
         </div>
     </div>
 
     @if (Model.Services.Count == 0)
     {
-        <p class="muted">No services are registered in this tenant.</p>
+        <div class="empty-state">
+            <div class="empty-state-title">No services registered</div>
+            <p>No services are registered in this tenant.</p>
+        </div>
     }
     else
     {
@@ -52,7 +55,7 @@
                         <tr>
                             <td><code>@service.Name</code></td>
                             <td>
-                                <span class="badge @ServicesModel.BadgeClass(service.Status)">@service.Status</span>
+                                <span class="@UiStatus.BadgeClass(UiStatus.ServiceTone(service.Status))">@service.Status</span>
                             </td>
                             <td>@service.Summary</td>
                             <td>@service.UpdatedAt.ToString("u")</td>
@@ -71,7 +74,7 @@
                 </tbody>
             </table>
         </div>
-        <p class="muted">
+        <p class="muted small mt-3">
             A restart time is recorded when an approved <code>restart_service</code> call executes. A run
             that is waiting for approval has not restarted anything yet.
         </p>

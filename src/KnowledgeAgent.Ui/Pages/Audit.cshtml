@@ -25,44 +25,53 @@
 </section>
 
 <section class="card">
-    <form method="get" class="page-heading">
+    <div class="section-heading">
         <div>
             <h2>Events</h2>
-            <p class="muted">
+            <p class="section-lead">
                 Showing the newest @Model.LoadedCount of up to @Model.Take events in this tenant.
                 The filter narrows those rows; it does not query the archive.
             </p>
         </div>
-        <div class="inline-form">
-            <input type="search" name="q" value="@Model.Q" maxlength="128"
+    </div>
+
+    <form method="get" class="filter-bar">
+        <div class="field field-search">
+            <label for="audit-q">Filter</label>
+            <input id="audit-q" type="search" name="q" value="@Model.Q" maxlength="128"
                    placeholder="Filter by action, actor, resource or trace id" />
-            <label>
-                Show
-                <select name="take">
-                    @foreach (var size in AuditModel.PageSizes)
+        </div>
+        <div class="field">
+            <label for="audit-take">Show</label>
+            <select id="audit-take" name="take">
+                @foreach (var size in AuditModel.PageSizes)
+                {
+                    if (size == Model.Take)
                     {
-                        if (size == Model.Take)
-                        {
-                            <option value="@size" selected>@size</option>
-                        }
-                        else
-                        {
-                            <option value="@size">@size</option>
-                        }
+                        <option value="@size" selected>@size events</option>
                     }
-                </select>
-            </label>
+                    else
+                    {
+                        <option value="@size">@size events</option>
+                    }
+                }
+            </select>
+        </div>
+        <div class="form-actions">
             <button class="btn btn-quiet" type="submit">Apply</button>
         </div>
     </form>
 
     @if (Model.Entries.Count == 0)
     {
-        <p class="muted">
-            @(Model.LoadedCount == 0
-                ? "No audit events have been recorded in this tenant yet."
-                : "No events match the filter in the rows loaded above.")
-        </p>
+        <div class="empty-state">
+            <div class="empty-state-title">No audit events to show</div>
+            <p>
+                @(Model.LoadedCount == 0
+                    ? "No audit events have been recorded in this tenant yet."
+                    : "No events match the filter in the rows loaded above.")
+            </p>
+        </div>
     }
     else
     {
@@ -82,17 +91,17 @@
                     @foreach (var entry in Model.Entries)
                     {
                         <tr>
-                            <td>@entry.CreatedAt.ToString("u")</td>
+                            <td class="nowrap">@entry.CreatedAt.ToString("u")</td>
                             <td>
                                 <div class="identity-label">@ActorDisplay.Label(entry.ActorId, entry.ActorDisplayName)</div>
-                                <div class="identity-id"><code title="@entry.ActorId">@entry.ActorId</code></div>
+                                <div class="identity-id"><code title="@entry.ActorId">@ActorDisplay.ShortId(entry.ActorId)</code></div>
                             </td>
-                            <td><span class="badge">@entry.Action</span></td>
+                            <td><span class="badge badge-plain">@entry.Action</span></td>
                             <td>
                                 <code>@entry.ResourceType</code>
                                 @if (!string.IsNullOrWhiteSpace(entry.ResourceId))
                                 {
-                                    <div class="muted">@entry.ResourceId</div>
+                                    <div class="muted small">@entry.ResourceId</div>
                                 }
                             </td>
                             <td>

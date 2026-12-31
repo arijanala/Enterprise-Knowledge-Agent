@@ -24,127 +24,169 @@
 
 @if (settings is null)
 {
-    <section class="card"><p class="muted">Model settings are not available.</p></section>
+    <section class="card">
+        <div class="empty-state">
+            <div class="empty-state-title">Model settings are not available</div>
+            <p>The API did not return the active model configuration.</p>
+        </div>
+    </section>
 }
 else
 {
-    <section class="card">
-        <h2>Active configuration</h2>
-        <div class="table-wrap">
-            <table>
-                <tbody>
-                    <tr>
-                        <th>Active model</th>
-                        <td>
-                            <code>@settings.ActiveModel</code>
-                            @if (settings.UsingDefaultModel)
-                            {
-                                <span class="badge badge-ok">default free model</span>
-                            }
-                        </td>
-                    </tr>
-                    <tr>
-                        <th>CLI / provider route</th>
-                        <td><code>@settings.CliRoute</code> → provider route <code>@settings.ProviderRoute</code></td>
-                    </tr>
-                    <tr>
-                        <th>Model configured</th>
-                        <td>@(settings.ModelConfigured ? "Yes" : "No")</td>
-                    </tr>
-                    <tr>
-                        <th>CLI reachable</th>
-                        <td>
-                            <span class="badge @(settings.CliReachable ? "badge-ok" : "badge-danger")">
-                                @(settings.CliReachable ? "Reachable" : "Not reachable")
-                            </span>
-                            @if (!string.IsNullOrWhiteSpace(settings.CliDetail))
-                            {
-                                <span class="muted">@settings.CliDetail</span>
-                            }
-                        </td>
-                    </tr>
-                    <tr>
-                        <th>Provider connectivity</th>
-                        <td>
-                            @if (settings.LastTest is null)
-                            {
-                                <span class="muted">Not tested yet. CLI reachability does not prove the provider can answer.</span>
-                            }
-                            else if (settings.LastTest.Status == "Success")
-                            {
-                                <span class="badge badge-ok">Confirmed by connection test</span>
-                            }
-                            else
-                            {
-                                <span class="badge badge-danger">@settings.LastTest.Status</span>
-                                <span class="muted">Last checked @settings.LastTest.TestedAt.ToString("u")</span>
-                            }
-                        </td>
-                    </tr>
-                </tbody>
-            </table>
-        </div>
-    </section>
+    <div class="stack">
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Active configuration</h2>
+                    <p class="section-lead">The model new runs will use and whether its provider route can answer.</p>
+                </div>
+            </div>
 
-    <section class="card">
-        <h2>Select an approved model</h2>
-        <form method="post" asp-page-handler="Select" class="inline-form">
-            <label>
-                Approved model
-                <select name="model">
-                    @foreach (var allowedModel in settings.AllowedModels)
+            <div class="stat-grid">
+                <div class="stat-card">
+                    <div class="stat-label">Active model</div>
+                    <div class="stat-value"><code>@settings.ActiveModel</code></div>
+                    @if (settings.UsingDefaultModel)
                     {
-                        if (string.Equals(allowedModel, settings.ActiveModel, StringComparison.OrdinalIgnoreCase))
+                        <span class="badge badge-ok">default free model</span>
+                    }
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">CLI reachable</div>
+                    <div class="stat-value">
+                        <span class="@UiStatus.BadgeClass(settings.CliReachable ? UiStatus.ToneOk : UiStatus.ToneDanger)">
+                            @(settings.CliReachable ? "Reachable" : "Not reachable")
+                        </span>
+                    </div>
+                    @if (!string.IsNullOrWhiteSpace(settings.CliDetail))
+                    {
+                        <div class="meta-line">@settings.CliDetail</div>
+                    }
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Provider connectivity</div>
+                    <div class="stat-value">
+                        @if (settings.LastTest is null)
                         {
-                            <option value="@allowedModel" selected>@allowedModel</option>
+                            <span class="badge">Not tested</span>
+                        }
+                        else if (settings.LastTest.Status == "Success")
+                        {
+                            <span class="badge badge-ok">Confirmed by connection test</span>
                         }
                         else
                         {
-                            <option value="@allowedModel">@allowedModel</option>
+                            <span class="@UiStatus.BadgeClass(UiStatus.TestTone(settings.LastTest.Status))">@settings.LastTest.Status</span>
                         }
+                    </div>
+                    @if (settings.LastTest is not null)
+                    {
+                        <div class="meta-line">Last checked @settings.LastTest.TestedAt.ToString("u")</div>
                     }
-                </select>
-            </label>
-            <button class="btn btn-primary" type="submit">Use for new runs</button>
-        </form>
-        <p class="muted">
-            The selection applies to new runs. Existing runs keep the model snapshotted on their record.
-            If a model fails or is rate-limited, the system does not switch models automatically.
-        </p>
-    </section>
-
-    <section class="card">
-        <h2>Test connection</h2>
-        <p class="muted">
-            Sends one harmless fixed prompt with no user or project data, bounded by the configured
-            model timeout. It reports success, rate limit, provider unavailable, malformed response or
-            timeout distinctly.
-        </p>
-        <form method="post" asp-page-handler="Test" class="inline-form">
-            <button class="btn btn-quiet" type="submit">Test connection</button>
-        </form>
-        @if (settings.LastTest is { } test)
-        {
-            <div class="evidence">
-                <div class="evidence-title">
-                    Latest test: @test.Status · @test.TestedAt.ToString("u")
+                    else
+                    {
+                        <div class="meta-line">CLI reachability does not prove the provider can answer.</div>
+                    }
                 </div>
-                <p>Model <code>@test.Model</code> · route <code>@test.Route</code></p>
-                <p>@test.Message</p>
             </div>
-        }
-        else
-        {
-            <p class="muted">No connection test has been run yet.</p>
-        }
-    </section>
 
-    <section class="card card-muted">
-        <h2>Provider notice</h2>
-        <p>@settings.Notice</p>
-        <p class="muted">
-            Model inference requires internet access. Built-in free models can change availability and
-            have usage limits; configure a local provider in OpenCode for offline inference.
-        </p>
-    </section>
+            <div class="table-wrap">
+                <table class="detail-table">
+                    <tbody>
+                        <tr>
+                            <th>CLI / provider route</th>
+                            <td><code>@settings.CliRoute</code> → provider route <code>@settings.ProviderRoute</code></td>
+                        </tr>
+                        <tr>
+                            <th>Model configured</th>
+                            <td>
+                                <span class="@UiStatus.BadgeClass(settings.ModelConfigured ? UiStatus.ToneOk : UiStatus.ToneWarn)">
+                                    @(settings.ModelConfigured ? "Yes" : "No")
+                                </span>
+                            </td>
+                        </tr>
+                    </tbody>
+                </table>
+            </div>
+        </section>
+
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Select an approved model</h2>
+                    <p class="section-lead">
+                        The selection applies to new runs. Existing runs keep the model snapshotted on their record.
+                        If a model fails or is rate-limited, the system does not switch models automatically.
+                    </p>
+                </div>
+            </div>
+            <form method="post" asp-page-handler="Select" class="filter-bar">
+                <div class="field field-search">
+                    <label for="approved-model">Approved model</label>
+                    <select id="approved-model" name="model">
+                        @foreach (var allowedModel in settings.AllowedModels)
+                        {
+                            if (string.Equals(allowedModel, settings.ActiveModel, StringComparison.OrdinalIgnoreCase))
+                            {
+                                <option value="@allowedModel" selected>@allowedModel</option>
+                            }
+                            else
+                            {
+                                <option value="@allowedModel">@allowedModel</option>
+                            }
+                        }
+                    </select>
+                </div>
+                <div class="form-actions">
+                    <button class="btn btn-primary" type="submit">Use for new runs</button>
+                </div>
+            </form>
+        </section>
+
+        <section class="card">
+            <div class="section-heading">
+                <div>
+                    <h2>Test connection</h2>
+                    <p class="section-lead">
+                        Sends one harmless fixed prompt with no user or project data, bounded by the configured
+                        model timeout. It reports success, rate limit, provider unavailable, malformed response or
+                        timeout distinctly.
+                    </p>
+                </div>
+            </div>
+            <form method="post" asp-page-handler="Test" class="action-row">
+                <button class="btn btn-quiet" type="submit">Test connection</button>
+                <span class="field-hint">No project or user data is sent.</span>
+            </form>
+            @if (settings.LastTest is { } test)
+            {
+                <div class="evidence mt-4">
+                    <div class="evidence-title">
+                        Latest test:
+                        <span class="@UiStatus.BadgeClass(UiStatus.TestTone(test.Status))">@test.Status</span>
+                        <span class="muted small">@test.TestedAt.ToString("u")</span>
+                    </div>
+                    <p class="meta-line">Model <code>@test.Model</code> · route <code>@test.Route</code></p>
+                    <p>@test.Message</p>
+                </div>
+            }
+            else
+            {
+                <p class="muted small mt-4">No connection test has been run yet.</p>
+            }
+        </section>
+
+        <section class="card card-muted">
+            <div class="section-heading">
+                <div>
+                    <h2>Provider notice</h2>
+                </div>
+            </div>
+            <p>@settings.Notice</p>
+            <p class="muted">
+                Model inference requires internet access. Built-in free models can change availability and
+                have usage limits; configure a local provider in OpenCode for offline inference.
+            </p>
+        </section>
+    </div>
 }
